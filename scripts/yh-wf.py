@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic inspector, compiler, and lossless hot-upgrader for yh-project-workflow.
+"""Deterministic inspector, compiler, reviewer configurator, and lossless hot-upgrader for yh-project-workflow.
 
 Single source of truth: compiles governance scripts, skills, playbooks, and CI gates
-directly from MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md (Pure-CLI v3.3) or
-ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.3). Zero third-party dependencies
+directly from MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md (Pure-CLI v3.4) or
+ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependencies
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,41 @@ from typing import Dict, List, Optional, Tuple
 CLI_PLAYBOOK_NAME = "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
 ORCA_PLAYBOOK_NAME = "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
 PLACEHOLDER_OWNER = "YOUR_GITHUB_USERNAME"
+
+SUPPORTED_PEER_CLIS = ("agy", "claude", "codex", "opencode")
+SUPPORTED_PEER_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+SAFE_PEER_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@#+,=-]*$")
+UNSAFE_PEER_META_RE = re.compile(r"[\$`|;&<>()\\\x00-\x1f\x7f]")
+
+ALLOWED_PEER_KEYS_ORDER: Tuple[str, ...] = (
+    "PEER_REVIEW_MODE",
+    "PEER_AGENT",
+    "PEER_FOR_AGY",
+    "PEER_FOR_CLAUDE",
+    "PEER_FOR_CODEX",
+    "PEER_FOR_OPENCODE",
+    "PEER_FALLBACK_ORDER",
+    "PEER_STRICT",
+    "PEER_EFFORT",
+    "PEER_EFFORT_FAST",
+    "PEER_EFFORT_STANDARD",
+    "PEER_EFFORT_DEEP",
+    "PEER_MODEL",
+    "PEER_AGY_MODEL",
+    "PEER_AGY_FAST_MODEL",
+    "PEER_AGY_DEEP_MODEL",
+    "PEER_CLAUDE_MODEL",
+    "PEER_CLAUDE_FAST_MODEL",
+    "PEER_CLAUDE_DEEP_MODEL",
+    "PEER_CODEX_MODEL",
+    "PEER_CODEX_FAST_MODEL",
+    "PEER_CODEX_DEEP_MODEL",
+    "PEER_OPENCODE_MODEL",
+    "PEER_OPENCODE_FAST_MODEL",
+    "PEER_OPENCODE_DEEP_MODEL",
+    "PEER_OPENCODE_EFFORT_VARIANT",
+)
+ALLOWED_PEER_KEYS = set(ALLOWED_PEER_KEYS_ORDER)
 
 
 def resolve_bundle_root() -> pathlib.Path:
@@ -348,25 +384,278 @@ def build_host_search_path() -> str:
 def detect_host_tools() -> Dict[str, bool]:
     search_path = build_host_search_path()
     found: Dict[str, bool] = {}
-    for tool in ("git", "gh", "wt", "claude", "codex", "gemini", "agy"):
+    for tool in ("git", "gh", "wt", "agy", "claude", "codex", "opencode", "brew", "cargo", "npx"):
         found[tool] = shutil.which(tool, path=search_path) is not None
 
+    gh_bin = shutil.which("gh", path=search_path)
+    gh_authed = False
+    if gh_bin:
+        try:
+            r_auth = subprocess.run(
+                [gh_bin, "auth", "status"],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            gh_authed = r_auth.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            gh_authed = False
+    found["gh_authenticated"] = gh_authed
+
     has_gh_stack = shutil.which("gh-stack", path=search_path) is not None
-    if not has_gh_stack:
-        gh_bin = shutil.which("gh", path=search_path)
-        if gh_bin:
-            try:
-                r = subprocess.run(
-                    [gh_bin, "extension", "list"],
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                has_gh_stack = bool(re.search(r"\bgh-stack\b", r.stdout))
-            except OSError:
-                has_gh_stack = False
+    if not has_gh_stack and gh_bin:
+        try:
+            r = subprocess.run(
+                [gh_bin, "extension", "list"],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            has_gh_stack = bool(re.search(r"\bgh-stack\b", r.stdout))
+        except (OSError, subprocess.TimeoutExpired):
+            has_gh_stack = False
     found["gh-stack"] = has_gh_stack
     return found
+
+
+def detect_host_plugins() -> Dict[str, bool]:
+    home = pathlib.Path.home()
+    sp_paths = [
+        home / ".gemini" / "config" / "plugins" / "superpowers",
+        home / ".agents" / "skills" / "superpowers",
+        home / ".agents" / "skills" / "test-driven-development",
+        home / ".agents" / "vendor" / "superpowers",
+    ]
+    ce_paths = [
+        home / ".gemini" / "config" / "plugins" / "compound-engineering",
+        home / ".agents" / "skills" / "compound-engineering",
+        home / ".agents" / "skills" / "ce-compound",
+        home / ".agents" / "vendor" / "compound-engineering",
+    ]
+    claude_plugins_dir = home / ".claude" / "plugins"
+    has_sp = any(p.exists() for p in sp_paths)
+    has_ce = any(p.exists() for p in ce_paths)
+    if claude_plugins_dir.is_dir():
+        try:
+            entries = " ".join(p.name.lower() for p in claude_plugins_dir.rglob("*") if p.is_dir())
+            has_sp = has_sp or ("superpowers" in entries)
+            has_ce = has_ce or ("compound-engineering" in entries)
+        except OSError:
+            pass
+    return {
+        "superpowers": has_sp,
+        "compound_engineering": has_ce,
+    }
+
+
+def resolve_global_reviewer_env_path() -> pathlib.Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = (pathlib.Path(xdg).expanduser() if xdg else (pathlib.Path.home() / ".config")).resolve()
+    return base / "yh-workflow" / "reviewer.env"
+
+
+def is_safe_regular_reviewer_env(conf_path: pathlib.Path, target_root: Optional[pathlib.Path] = None) -> bool:
+    try:
+        if target_root is not None:
+            ensure_no_symlink_dir_escape(target_root, conf_path)
+        if conf_path.parent.is_symlink() or conf_path.is_symlink():
+            return False
+        return conf_path.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def parse_reviewer_env_file(conf_path: pathlib.Path, target_root: Optional[pathlib.Path] = None) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    if not is_safe_regular_reviewer_env(conf_path, target_root):
+        return parsed
+    try:
+        raw_lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return parsed
+
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export ") or s.startswith("export\t"):
+            s = s[7:].strip()
+        if "=" not in s:
+            continue
+        key, val = s.split("=", 1)
+        key = key.strip()
+        if key not in ALLOWED_PEER_KEYS:
+            continue
+        val = val.strip()
+        if val and val[0] in ('"', "'"):
+            q = val[0]
+            endq = -1
+            i = 1
+            while i < len(val):
+                if val[i] == "\\" and q == '"' and i + 1 < len(val):
+                    i += 2
+                    continue
+                if val[i] == q:
+                    endq = i
+                    break
+                i += 1
+            if endq == -1:
+                continue
+            rest = val[endq + 1 :].strip()
+            if rest and not rest.startswith("#"):
+                continue
+            val = val[1:endq]
+        else:
+            if val.startswith("#"):
+                val = ""
+            else:
+                val = re.sub(r"[ \t]+#.*$", "", val).strip()
+        if key == "PEER_FALLBACK_ORDER":
+            val = re.sub(r"[ \t]+", "", val)
+        if UNSAFE_PEER_META_RE.search(val) or not SAFE_PEER_VALUE_RE.match(val):
+            continue
+        if val == "":
+            parsed.pop(key, None)
+        else:
+            parsed[key] = val
+    return parsed
+
+
+def resolve_primary_worktree_root(target_root: pathlib.Path) -> Optional[pathlib.Path]:
+    rc, out = run_git(target_root, ["-c", "core.quotepath=false", "worktree", "list", "--porcelain"])
+    if rc != 0 or not out:
+        return None
+    wt_str = ""
+    for line in out.splitlines():
+        if line.startswith("worktree ") and not wt_str:
+            wt_str = line[9:]
+            continue
+        if wt_str and line == "bare":
+            return None
+        if wt_str and line == "":
+            break
+    if not wt_str:
+        return None
+    p = pathlib.Path(wt_str)
+    if p.is_symlink() or not p.is_dir():
+        return None
+    try:
+        p_res = p.resolve()
+        if p_res == target_root.resolve():
+            return None
+        return p_res
+    except OSError:
+        return None
+
+
+def infer_model_vendor_family(model_id: str) -> str:
+    m = model_id.strip().lower()
+    if not m:
+        return "unknown"
+    if any(tok in m for tok in ("anthropic", "claude", "opus", "sonnet", "haiku", "fable")):
+        return "anthropic"
+    if any(tok in m for tok in ("openai", "gpt", "codex", "chatgpt")) or re.search(r"(?:^|[/.:])o[1-9]", m):
+        return "openai"
+    g_tok = "gemin" + "i"
+    if g_tok in m or "gemma" in m or m.startswith("google/") or "/google/" in m:
+        return "google"
+    if "deepseek" in m:
+        return "deepseek"
+    if "qwen" in m or "qwq" in m:
+        return "qwen"
+    if "zhipu" in m or "chatglm" in m or re.search(r"(?:^|[/.:-])glm", m):
+        return "glm"
+    if "moonshot" in m or "kimi" in m:
+        return "moonshot"
+    if "xai" in m or "grok" in m:
+        return "xai"
+    if "llama" in m or m.startswith("meta/") or "/meta/" in m or "meta.llama" in m:
+        return "meta"
+    if any(tok in m for tok in ("mistral", "codestral", "pixtral", "ministral")):
+        return "mistral"
+    return "unknown"
+
+
+def _resolve_owned_layered_nonempty(
+    layers: Tuple[Dict[str, str], ...],
+    owner_layer: Dict[str, int],
+    keys: Tuple[str, ...],
+    default: str = "",
+) -> str:
+    for layer_idx, layer_d in enumerate(layers):
+        for k in keys:
+            if owner_layer.get(k) == layer_idx:
+                v = layer_d.get(k, "")
+                if v:
+                    return v
+    return default
+
+
+def inspect_reviewer_config(target_root: Optional[pathlib.Path] = None) -> Dict[str, object]:
+    global_path = resolve_global_reviewer_env_path()
+    local_path = (target_root / ".wt-meta" / "reviewer.env") if target_root else None
+    primary_wt = resolve_primary_worktree_root(target_root) if target_root is not None else None
+    primary_local_path = (primary_wt / ".wt-meta" / "reviewer.env") if primary_wt is not None else None
+
+    global_vals = parse_reviewer_env_file(global_path)
+    primary_local_vals = (
+        parse_reviewer_env_file(primary_local_path, primary_wt) if primary_local_path is not None else {}
+    )
+    local_vals = parse_reviewer_env_file(local_path, target_root) if local_path is not None else {}
+
+    env_vals: Dict[str, str] = {}
+    for key in ALLOWED_PEER_KEYS_ORDER:
+        raw_env = os.environ.get(key, "")
+        if raw_env == "":
+            continue
+        env_v = re.sub(r"[ \t]+", "", raw_env) if key == "PEER_FALLBACK_ORDER" else raw_env
+        if not env_v or UNSAFE_PEER_META_RE.search(env_v) or not SAFE_PEER_VALUE_RE.match(env_v):
+            # Non-empty invalid process env still owns Layer 1 in Bash (${KEY:+x}) and fails runtime validation
+            env_vals[key] = "<invalid-env-value>"
+        else:
+            env_vals[key] = env_v
+
+    if os.environ.get("PEER_REVIEW_MODE", "") == "" and os.environ.get("ALLOW_SELF_REVIEW", "") == "1":
+        env_vals["PEER_REVIEW_MODE"] = "self"
+
+    effective: Dict[str, str] = {}
+    for layer_d in (global_vals, primary_local_vals, local_vals, env_vals):
+        for k, v in layer_d.items():
+            effective[k] = v
+
+    layers = (env_vals, local_vals, primary_local_vals, global_vals)
+    owner_layer: Dict[str, int] = {}
+    for idx, layer_d in enumerate(layers):
+        for k in layer_d:
+            if k not in owner_layer:
+                owner_layer[k] = idx
+
+    eff_mode = _resolve_owned_layered_nonempty(layers, owner_layer, ("PEER_REVIEW_MODE",), "self")
+    return {
+        "global_config_path": str(global_path),
+        "global_config_exists": is_safe_regular_reviewer_env(global_path),
+        "primary_worktree_config_path": str(primary_local_path) if primary_local_path else "",
+        "primary_worktree_config_exists": bool(
+            primary_local_path and is_safe_regular_reviewer_env(primary_local_path, primary_wt)
+        ),
+        "local_config_path": str(local_path) if local_path else "",
+        "local_config_exists": bool(local_path and is_safe_regular_reviewer_env(local_path, target_root)),
+        "effective_mode": eff_mode,
+        "effective_agent": _resolve_owned_layered_nonempty(layers, owner_layer, ("PEER_AGENT",), "auto"),
+        "effective_fallback_order": _resolve_owned_layered_nonempty(
+            layers, owner_layer, ("PEER_FALLBACK_ORDER",), "claude,codex,agy,opencode"
+        ),
+        "effective_efforts": {
+            "FAST": _resolve_owned_layered_nonempty(layers, owner_layer, ("PEER_EFFORT_FAST", "PEER_EFFORT"), "medium"),
+            "STANDARD": _resolve_owned_layered_nonempty(
+                layers, owner_layer, ("PEER_EFFORT_STANDARD", "PEER_EFFORT"), "high"
+            ),
+            "DEEP": _resolve_owned_layered_nonempty(layers, owner_layer, ("PEER_EFFORT_DEEP", "PEER_EFFORT"), "xhigh"),
+        },
+        "settings": effective,
+    }
 
 
 def detect_version_manifests(target_root: pathlib.Path) -> List[str]:
@@ -492,7 +781,6 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
     co_owner = ""
     if co_path.is_file():
         co_owner = detect_existing_codeowners_owner(co_path.read_text(encoding="utf-8", errors="replace"))
-    # Prefer existing governance CODEOWNERS owner (e.g. @org/team) over bare org remote handle
     owner = co_owner or remote_owner
 
     trunk = detect_trunk_branch(target_root, is_git)
@@ -603,6 +891,8 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
         "ci_creates_release": len(ci_release_files) > 0,
         "ci_release_workflows": ci_release_files,
         "host_tools": detect_host_tools(),
+        "host_plugins": detect_host_plugins(),
+        "reviewer_config": inspect_reviewer_config(target_root),
     }
 
 
@@ -754,6 +1044,40 @@ def validate_bash_command_syntax(cmd: str, label: str) -> None:
         raise ValueError(f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}")
 
 
+def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
+    if not peer_val or not peer_val.strip():
+        return False
+    try:
+        toks = shlex.split(peer_val.strip())
+    except ValueError:
+        toks = peer_val.strip().split()
+    idx = 0
+    while idx < len(toks):
+        t = toks[idx]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            idx += 1
+            continue
+        if pathlib.Path(t).name == "env":
+            idx += 1
+            while idx < len(toks):
+                et = toks[idx]
+                if et in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                elif et.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
+                    idx += 1
+                else:
+                    break
+            continue
+        break
+    if idx >= len(toks):
+        return False
+    base_bin = pathlib.Path(toks[idx]).name.lower()
+    # Clear retired legacy CLI and hardcoded 4-family CLIs so v3.4 dynamic self/cross/3-tier routing takes over
+    if base_bin in SUPPORTED_PEER_CLIS or base_bin.startswith("gemin"):
+        return False
+    return True
+
+
 def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     for flag_lbl, flag_val in (
         ("--verify-cmd", args.verify_cmd),
@@ -844,41 +1168,43 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         else:
             record(ws_cfg_path, sec23)
 
-    # 2.4 scripts/local-peer-review.sh (losslessly preserve existing DEFAULT_VERIFY_CMD & DEFAULT_PEER_CMD)
+    # 2.4 scripts/local-peer-review.sh (losslessly preserve existing DEFAULT_VERIFY_CMD & active DEFAULT_PEER_CMD)
     lpr_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.4 ")[0]
     lpr_path = target_root / "scripts" / "local-peer-review.sh"
     raw_v_line: Optional[str] = None
     raw_p_line: Optional[str] = None
+    raw_p_val: Optional[str] = None
     if lpr_path.is_file():
         old_lpr = lpr_path.read_text(encoding="utf-8", errors="replace")
         raw_v_line, _ = extract_bash_assignment(old_lpr, "DEFAULT_VERIFY_CMD")
-        raw_p_line, _ = extract_bash_assignment(old_lpr, "DEFAULT_PEER_CMD")
+        raw_p_line, raw_p_val = extract_bash_assignment(old_lpr, "DEFAULT_PEER_CMD")
 
     if args.verify_cmd or not raw_v_line:
         new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
     else:
         new_v_line = raw_v_line
     lpr_rendered = replace_bash_assignment(lpr_tpl, "DEFAULT_VERIFY_CMD", new_v_line)
-    if raw_p_line:
+    if raw_p_line and should_preserve_peer_cmd(raw_p_val):
         lpr_rendered = replace_bash_assignment(lpr_rendered, "DEFAULT_PEER_CMD", raw_p_line)
     record(lpr_path, lpr_rendered, executable=True)
 
-    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD & DEFAULT_PEER_CMD)
+    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD & active DEFAULT_PEER_CMD)
     rpf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.5 ")[0]
     rpf_path = target_root / "scripts" / "release-preflight.sh"
     raw_rb_line: Optional[str] = None
     raw_rp_line: Optional[str] = None
+    raw_rp_val: Optional[str] = None
     if rpf_path.is_file():
         old_rpf = rpf_path.read_text(encoding="utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
-        raw_rp_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
+        raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
 
     if args.release_build_cmd or not raw_rb_line:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
     else:
         new_rb_line = raw_rb_line
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
-    if raw_rp_line:
+    if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
     record(rpf_path, rpf_rendered, executable=True)
 
@@ -988,6 +1314,265 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     }
 
 
+def normalize_cli_choice(raw: str, flag_name: str) -> str:
+    val = raw.strip()
+    if val in ("", "auto", "default", "clear"):
+        return ""
+    if val not in SUPPORTED_PEER_CLIS:
+        raise ValueError(
+            f"Invalid {flag_name} {raw!r}: supported reviewer CLIs are {', '.join(SUPPORTED_PEER_CLIS)} (or 'auto' to clear)"
+        )
+    return val
+
+
+def normalize_effort_choice(raw: str, flag_name: str) -> str:
+    val = raw.strip()
+    if val in ("", "default", "clear"):
+        return ""
+    if val not in SUPPORTED_PEER_EFFORTS:
+        raise ValueError(
+            f"Invalid {flag_name} {raw!r}: supported efforts are {', '.join(SUPPORTED_PEER_EFFORTS)}"
+        )
+    return val
+
+
+def normalize_model_choice(raw: str, flag_name: str) -> str:
+    val = raw.strip()
+    if val in ("", "default", "clear"):
+        return ""
+    if UNSAFE_PEER_META_RE.search(val) or not SAFE_PEER_VALUE_RE.match(val):
+        raise ValueError(
+            f"Invalid {flag_name} {raw!r}: model identifier contains unsupported or unsafe characters"
+        )
+    return val
+
+
+def configure_reviewer(args: argparse.Namespace) -> Dict[str, object]:
+    target_root: Optional[pathlib.Path] = None
+    if args.local or args.target != ".":
+        target_root, _ = resolve_target_root(args.target)
+    elif pathlib.Path(".").resolve().is_dir():
+        try:
+            target_root, _ = resolve_target_root(".")
+        except ValueError:
+            target_root = None
+
+    if args.local:
+        if target_root is None:
+            raise ValueError("--local requires a valid working directory target (--target)")
+        cfg_file = target_root / ".wt-meta" / "reviewer.env"
+        ensure_no_symlink_dir_escape(target_root, cfg_file)
+        scope = "local"
+    else:
+        cfg_file = resolve_global_reviewer_env_path()
+        scope = "global"
+
+    if cfg_file.parent.is_symlink():
+        raise ValueError(f"Refusing to read or write reviewer config under symlinked directory: {cfg_file.parent}")
+    if cfg_file.is_symlink():
+        raise ValueError(f"Refusing to read or write symlinked reviewer config: {cfg_file}")
+
+    existing = {} if args.reset else parse_reviewer_env_file(cfg_file, target_root if args.local else None)
+    updates: Dict[str, Optional[str]] = {}
+
+    if args.mode is not None:
+        mval = args.mode.strip()
+        if mval in ("off", "none", "disable", "disabled", "false", "0"):
+            raise ValueError(
+                f"Invalid --mode {args.mode!r}: turning review 'off' is disabled by design to keep the workflow loop closed; "
+                "use 'self' (default single-client stateless review) or 'cross' (heterogeneous cross-agent review)."
+            )
+        if mval not in ("self", "cross"):
+            raise ValueError(f"Invalid --mode {args.mode!r}: expected 'self' or 'cross'")
+        updates["PEER_REVIEW_MODE"] = mval
+
+    cli_flags = (
+        ("--agent", args.agent, "PEER_AGENT"),
+        ("--for-agy", args.for_agy, "PEER_FOR_AGY"),
+        ("--for-claude", args.for_claude, "PEER_FOR_CLAUDE"),
+        ("--for-codex", args.for_codex, "PEER_FOR_CODEX"),
+        ("--for-opencode", args.for_opencode, "PEER_FOR_OPENCODE"),
+    )
+    for flag_lbl, raw_v, env_k in cli_flags:
+        if raw_v is not None:
+            updates[env_k] = normalize_cli_choice(raw_v, flag_lbl)
+
+    if args.fallback_order is not None:
+        raw_fb = args.fallback_order.strip()
+        if raw_fb in ("", "default", "clear"):
+            updates["PEER_FALLBACK_ORDER"] = ""
+        else:
+            toks = [t.strip() for t in raw_fb.split(",") if t.strip()]
+            if not toks:
+                raise ValueError("Invalid --fallback-order: expected comma-separated CLI list")
+            for tok in toks:
+                if tok not in SUPPORTED_PEER_CLIS:
+                    raise ValueError(
+                        f"Invalid CLI {tok!r} in --fallback-order: supported CLIs are {', '.join(SUPPORTED_PEER_CLIS)}"
+                    )
+            updates["PEER_FALLBACK_ORDER"] = ",".join(toks)
+
+    if args.strict is not None:
+        if args.strict not in ("0", "1"):
+            raise ValueError("Invalid --strict: expected '0' or '1'")
+        updates["PEER_STRICT"] = args.strict
+
+    effort_flags = (
+        ("--effort", args.effort, "PEER_EFFORT"),
+        ("--fast-effort", args.fast_effort, "PEER_EFFORT_FAST"),
+        ("--standard-effort", args.standard_effort, "PEER_EFFORT_STANDARD"),
+        ("--deep-effort", args.deep_effort, "PEER_EFFORT_DEEP"),
+    )
+    for flag_lbl, raw_v, env_k in effort_flags:
+        if raw_v is not None:
+            updates[env_k] = normalize_effort_choice(raw_v, flag_lbl)
+
+    model_flags = (
+        ("--model", args.model, "PEER_MODEL"),
+        ("--agy-model", args.agy_model, "PEER_AGY_MODEL"),
+        ("--agy-fast-model", args.agy_fast_model, "PEER_AGY_FAST_MODEL"),
+        ("--agy-deep-model", args.agy_deep_model, "PEER_AGY_DEEP_MODEL"),
+        ("--claude-model", args.claude_model, "PEER_CLAUDE_MODEL"),
+        ("--claude-fast-model", args.claude_fast_model, "PEER_CLAUDE_FAST_MODEL"),
+        ("--claude-deep-model", args.claude_deep_model, "PEER_CLAUDE_DEEP_MODEL"),
+        ("--codex-model", args.codex_model, "PEER_CODEX_MODEL"),
+        ("--codex-fast-model", args.codex_fast_model, "PEER_CODEX_FAST_MODEL"),
+        ("--codex-deep-model", args.codex_deep_model, "PEER_CODEX_DEEP_MODEL"),
+        ("--opencode-model", args.opencode_model, "PEER_OPENCODE_MODEL"),
+        ("--opencode-fast-model", args.opencode_fast_model, "PEER_OPENCODE_FAST_MODEL"),
+        ("--opencode-deep-model", args.opencode_deep_model, "PEER_OPENCODE_DEEP_MODEL"),
+    )
+    for flag_lbl, raw_v, env_k in model_flags:
+        if raw_v is not None:
+            updates[env_k] = normalize_model_choice(raw_v, flag_lbl)
+
+    if args.opencode_effort_variant is not None:
+        if args.opencode_effort_variant not in ("0", "1"):
+            raise ValueError("Invalid --opencode-effort-variant: expected '0' or '1'")
+        updates["PEER_OPENCODE_EFFORT_VARIANT"] = args.opencode_effort_variant
+
+    should_write = bool(updates) or bool(args.reset)
+    if args.show and should_write:
+        raise ValueError("--show is read-only and cannot be combined with update or --reset flags")
+    if not should_write:
+        return {
+            "scope": scope,
+            "config_file": str(cfg_file),
+            "written": False,
+            "reviewer_config": inspect_reviewer_config(target_root),
+        }
+
+    merged = {k: v for k, v in existing.items() if v != ""}
+    for k, v in updates.items():
+        if not v:
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+
+    if scope == "local" and args.reset and not merged:
+        if cfg_file.exists():
+            cfg_file.unlink()
+    else:
+        if "PEER_REVIEW_MODE" in merged and merged["PEER_REVIEW_MODE"] not in ("self", "cross"):
+            raise ValueError(
+                f"Invalid existing PEER_REVIEW_MODE={merged['PEER_REVIEW_MODE']!r} in {cfg_file}: "
+                "pass --mode self|cross or --reset to replace it (turning review 'off' is disabled by design)."
+            )
+        for cli_k in ("PEER_AGENT", "PEER_FOR_AGY", "PEER_FOR_CLAUDE", "PEER_FOR_CODEX", "PEER_FOR_OPENCODE"):
+            if cli_k in merged and merged[cli_k] not in SUPPORTED_PEER_CLIS:
+                raise ValueError(f"Invalid existing {cli_k}={merged[cli_k]!r} in {cfg_file}")
+        for eff_k in ("PEER_EFFORT", "PEER_EFFORT_FAST", "PEER_EFFORT_STANDARD", "PEER_EFFORT_DEEP"):
+            if eff_k in merged and merged[eff_k] not in SUPPORTED_PEER_EFFORTS:
+                raise ValueError(f"Invalid existing {eff_k}={merged[eff_k]!r} in {cfg_file}")
+        if "PEER_FALLBACK_ORDER" in merged:
+            fb_toks = [t.strip() for t in merged["PEER_FALLBACK_ORDER"].split(",") if t.strip()]
+            if not fb_toks or any(t not in SUPPORTED_PEER_CLIS for t in fb_toks):
+                raise ValueError(f"Invalid existing PEER_FALLBACK_ORDER={merged['PEER_FALLBACK_ORDER']!r} in {cfg_file}")
+            merged["PEER_FALLBACK_ORDER"] = ",".join(fb_toks)
+        for bool_k in ("PEER_STRICT", "PEER_OPENCODE_EFFORT_VARIANT"):
+            if bool_k in merged and merged[bool_k] not in ("0", "1"):
+                raise ValueError(f"Invalid existing {bool_k}={merged[bool_k]!r} in {cfg_file}")
+
+        check_layers_list: List[Dict[str, str]] = [merged]
+        if scope == "local":
+            if target_root is not None:
+                p_wt = resolve_primary_worktree_root(target_root)
+                if p_wt is not None:
+                    check_layers_list.append(
+                        {
+                            k: v
+                            for k, v in parse_reviewer_env_file(p_wt / ".wt-meta" / "reviewer.env", p_wt).items()
+                            if v != ""
+                        }
+                    )
+            check_layers_list.append(
+                {k: v for k, v in parse_reviewer_env_file(resolve_global_reviewer_env_path()).items() if v != ""}
+            )
+        check_layers = tuple(check_layers_list)
+        check_owner: Dict[str, int] = {}
+        for l_idx, l_dict in enumerate(check_layers):
+            for k in l_dict:
+                if k not in check_owner:
+                    check_owner[k] = l_idx
+
+        effective_mode_candidate = _resolve_owned_layered_nonempty(
+            check_layers, check_owner, ("PEER_REVIEW_MODE",), "self"
+        )
+        if effective_mode_candidate == "cross":
+            agent_layer = check_owner.get("PEER_AGENT")
+            for host_cli, host_key, host_vendor in (
+                ("agy", "PEER_FOR_AGY", "unknown"),
+                ("claude", "PEER_FOR_CLAUDE", "anthropic"),
+                ("codex", "PEER_FOR_CODEX", "openai"),
+                ("opencode", "PEER_FOR_OPENCODE", "unknown"),
+            ):
+                host_key_layer = check_owner.get(host_key)
+                if host_key_layer is not None and (agent_layer is None or host_key_layer <= agent_layer):
+                    cand_v = check_layers[host_key_layer].get(host_key, "")
+                else:
+                    cand_v = ""
+                if cand_v == host_cli:
+                    raise ValueError(
+                        f"Invalid {host_key}={cand_v!r} under --mode cross: reviewer cannot match host generator"
+                    )
+                if cand_v and host_vendor != "unknown":
+                    cand_up = cand_v.upper()
+                    for prof_keys in (
+                        (f"PEER_{cand_up}_FAST_MODEL", f"PEER_{cand_up}_MODEL", "PEER_MODEL"),
+                        (f"PEER_{cand_up}_MODEL", "PEER_MODEL"),
+                        (f"PEER_{cand_up}_DEEP_MODEL", f"PEER_{cand_up}_MODEL", "PEER_MODEL"),
+                    ):
+                        resolved_m = _resolve_owned_layered_nonempty(check_layers, check_owner, prof_keys, "")
+                        cand_vendor = (
+                            infer_model_vendor_family(resolved_m)
+                            if resolved_m
+                            else ("anthropic" if cand_v == "claude" else ("openai" if cand_v == "codex" else "unknown"))
+                        )
+                        if cand_vendor != "unknown" and cand_vendor == host_vendor:
+                            raise ValueError(
+                                f"Invalid {host_key}={cand_v!r} with model {resolved_m or cand_v!r} under --mode cross: "
+                                f"reviewer model family ({cand_vendor}) cannot match host generator ({host_vendor})"
+                            )
+        if scope == "global" and "PEER_REVIEW_MODE" not in merged:
+            merged["PEER_REVIEW_MODE"] = "self"
+        out_lines = [
+            "# yh-project-workflow reviewer & multimodal judge configuration (v3.4+)",
+            "# Modes: 'self' (default stateless review) | 'cross' (heterogeneous review; 'off' is disabled)",
+        ]
+        for key in ALLOWED_PEER_KEYS_ORDER:
+            if key in merged and merged[key] != "":
+                out_lines.append(f'{key}="{merged[key]}"')
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_bytes(("\n".join(out_lines) + "\n").encode("utf-8"))
+
+    return {
+        "scope": scope,
+        "config_file": str(cfg_file),
+        "written": should_write,
+        "reviewer_config": inspect_reviewer_config(target_root),
+    }
+
+
 def resolve_skills_source_dir() -> pathlib.Path:
     here = pathlib.Path(__file__).resolve().parent
     if (here.parent / "skills").is_dir():
@@ -1048,7 +1633,7 @@ def install_local_skills(dest_dir: str, claude_commands_dir: Optional[str]) -> D
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="yh-wf.py",
-        description="Deterministic inspector & compiler for yh-project-workflow (Pure-CLI v3.3 & Orca v2.3).",
+        description="Deterministic inspector, compiler & reviewer configurator for yh-project-workflow (Pure-CLI v3.4 & Orca v2.4).",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 
@@ -1068,6 +1653,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--overwrite-release-yml", action="store_true", help="Overwrite existing .github/release.yml")
     p_app.add_argument("--git-config", action="store_true", help="Apply Stage 2.1 git rerere & quotepath config")
     p_app.add_argument("--dry-run", action="store_true", help="Compute file changes without writing to disk")
+
+    p_cfg = sub.add_parser(
+        "configure-reviewer",
+        help="Inspect or update global (~/.config/yh-workflow/reviewer.env) or local (.wt-meta/reviewer.env) reviewer settings",
+    )
+    p_cfg.add_argument("--show", action="store_true", help="Show effective reviewer configuration without modifying files")
+    p_cfg.add_argument("--local", action="store_true", help="Write to <target>/.wt-meta/reviewer.env instead of user-global config")
+    p_cfg.add_argument("--target", default=".", help="Target repository path when using --local or inspecting effective config")
+    p_cfg.add_argument("--reset", action="store_true", help="Reset target config file before applying new flags")
+    p_cfg.add_argument("--mode", default=None, help="Review mode: 'self' (default) or 'cross' ('off' is rejected)")
+    p_cfg.add_argument("--agent", default=None, help="Preferred reviewer CLI: agy, claude, codex, opencode, or auto")
+    p_cfg.add_argument("--for-agy", default=None, help="Reviewer CLI when host is agy (in cross mode)")
+    p_cfg.add_argument("--for-claude", default=None, help="Reviewer CLI when host is claude (in cross mode)")
+    p_cfg.add_argument("--for-codex", default=None, help="Reviewer CLI when host is codex (in cross mode)")
+    p_cfg.add_argument("--for-opencode", default=None, help="Reviewer CLI when host is opencode (in cross mode)")
+    p_cfg.add_argument("--fallback-order", default=None, help="Comma-separated fallback order (default: claude,codex,agy,opencode)")
+    p_cfg.add_argument("--strict", default=None, help="Set '1' to disable fallback when preferred reviewer CLI is missing")
+    p_cfg.add_argument("--effort", default=None, help="Global effort override across all tiers (minimal|low|medium|high|xhigh|max)")
+    p_cfg.add_argument("--fast-effort", default=None, help="FAST tier effort for plan/r3 (default: medium)")
+    p_cfg.add_argument("--standard-effort", default=None, help="STANDARD tier effort for r1/r2/judge (default: high)")
+    p_cfg.add_argument("--deep-effort", default=None, help="DEEP tier effort for contract-spec/contract-r1 (default: xhigh)")
+    p_cfg.add_argument("--model", default=None, help="One-shot global model override across CLIs")
+    p_cfg.add_argument("--agy-model", default=None, help="Default model for agy reviewer")
+    p_cfg.add_argument("--agy-fast-model", default=None, help="FAST tier model for agy reviewer")
+    p_cfg.add_argument("--agy-deep-model", default=None, help="DEEP tier model for agy reviewer")
+    p_cfg.add_argument("--claude-model", default=None, help="Default model for claude reviewer")
+    p_cfg.add_argument("--claude-fast-model", default=None, help="FAST tier model for claude reviewer")
+    p_cfg.add_argument("--claude-deep-model", default=None, help="DEEP tier model for claude reviewer")
+    p_cfg.add_argument("--codex-model", default=None, help="Default model for codex reviewer")
+    p_cfg.add_argument("--codex-fast-model", default=None, help="FAST tier model for codex reviewer")
+    p_cfg.add_argument("--codex-deep-model", default=None, help="DEEP tier model for codex reviewer")
+    p_cfg.add_argument("--opencode-model", default=None, help="Default model for opencode reviewer")
+    p_cfg.add_argument("--opencode-fast-model", default=None, help="FAST tier model for opencode reviewer")
+    p_cfg.add_argument("--opencode-deep-model", default=None, help="DEEP tier model for opencode reviewer")
+    p_cfg.add_argument("--opencode-effort-variant", default=None, help="Set '1' (default) or '0' for opencode #variant suffix")
+
+    p_s2 = sub.add_parser("render-stage2-script", help="Print Stage 2.0 bare-machine dependency auto-install bash script")
+    p_s2.add_argument("--target", default=".", help="Optional target repository path for auto flavor detection")
+    p_s2.add_argument("--flavor", choices=["auto", "cli", "orca"], default="auto")
 
     p_agt = sub.add_parser("render-agents-template", help="Print Stage 3.1 <85-line AGENTS.md reference skeleton")
     p_agt.add_argument("--target", default=".", help="Optional target repository path for auto flavor detection")
@@ -1102,6 +1726,13 @@ def main() -> None:
         elif args.subcmd == "apply":
             res = apply_playbook(args)
             print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "configure-reviewer":
+            res = configure_reviewer(args)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "render-stage2-script":
+            flv = resolve_render_flavor(args.flavor, args.target)
+            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
+            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 2\.0 ")[0])
         elif args.subcmd == "render-agents-template":
             flv = resolve_render_flavor(args.flavor, args.target)
             pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")

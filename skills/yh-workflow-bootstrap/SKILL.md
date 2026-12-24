@@ -1,23 +1,23 @@
 ---
 name: yh-workflow-bootstrap
-description: Bootstrap a new or existing Git repository, or perform a lossless hot-upgrade of an existing v2.x/v3.x repository, to the latest yh-project-workflow multi-agent PR and release governance harness (Pure-CLI Worktrunk v3.3 or Orca Fleet v2.3). Use whenever the user invokes /yh-workflow-bootstrap or asks to initialize, install, or upgrade multi-agent PR governance, local-peer-review.sh, release-preflight.sh, /ship-stack, or /ship-release in a project.
+description: Bootstrap a new or existing Git repository on a bare or configured machine, or perform a lossless hot-upgrade of an existing v2.x/v3.x repository, to the latest yh-project-workflow multi-agent PR and release governance harness (Pure-CLI Worktrunk v3.4 or Orca Fleet v2.4). Use whenever the user invokes /yh-workflow-bootstrap or asks to initialize, install, configure reviewer agent/model/effort, or upgrade multi-agent PR governance, local-peer-review.sh, release-preflight.sh, /ship-stack, or /ship-release in a project.
 ---
 
 # yh-workflow-bootstrap
 
-Deterministically inspect, bootstrap, or hot-upgrade a target repository with the `yh-project-workflow` multi-agent PR governance and release verification harness (`Pure-CLI v3.3` or `Orca Fleet v2.3`) using the bundled `yh-wf.py` compiler instead of manually transcribing 4,500+ lines of shell scripts.
+Deterministically inspect, install missing host dependencies, configure reviewer models and thinking effort, bootstrap, or hot-upgrade a target repository with the `yh-project-workflow` multi-agent PR governance and release verification harness (`Pure-CLI v3.4` or `Orca Fleet v2.4`) using the bundled `yh-wf.py` compiler.
 
 ## When to Use
 
-- Initialize a brand-new repository or onboard an existing legacy repository to multi-agent Worktree isolation, local heterogeneous peer review (`scripts/local-peer-review.sh`), and 4D release verification (`scripts/release-preflight.sh`).
-- Losslessly hot-upgrade a repository already running `v2.x`, `v3.0`, `v3.1`, or `v3.2` (or Orca `v1.x` - `v2.2`) to the latest `v3.3` / `v2.3` while preserving custom verify/build commands, `Gate 5` ratchet scripts, `docs/PROJECT_CONTEXT.md`, and `CODEOWNERS`.
-- Audit a repository's current multi-agent governance posture (`AGENTS.md` line budget, dynamic versioning, and `docs/solutions/` discoverability).
+- Initialize a brand-new repository or onboard an existing legacy repository (including on a bare machine missing `wt`, `gh`, `gh-stack`, `Superpowers`, or `Compound Engineering`) to multi-agent Worktree isolation, local stateless peer review (`scripts/local-peer-review.sh`), and 4D release verification (`scripts/release-preflight.sh`).
+- Losslessly hot-upgrade a repository already running `v2.x`, `v3.0`, `v3.1`, `v3.2`, or `v3.3` (or Orca `v1.x` to `v2.3`) to the latest `v3.4` / `v2.4` while preserving custom verify/build commands, `Gate 5` ratchet scripts, `docs/PROJECT_CONTEXT.md`, and `CODEOWNERS`.
+- Configure or inspect the reviewer CLI (`agy`, `claude`, `codex`, `opencode`), review mode (`self` default vs `cross`; `off` is prohibited), per-CLI models, and 3-tier thinking effort (`FAST`, `STANDARD`, `DEEP`) via `yh-wf.py configure-reviewer`.
 
 ## Steps
 
 ### Step 1: Locate the Bundled `yh-wf.py` Compiler and Run Read-Only Inspection
 
-Do not write or modify any files in the target repository before the user confirms the Stage 1 inspection summary.
+Do not write or modify any files in the target repository or install global dependencies before the user confirms the Stage 1 inspection summary.
 
 1. Locate `yh-wf.py` using the first path that exists on disk:
 
@@ -25,7 +25,7 @@ Do not write or modify any files in the target repository before the user confir
    - `~/.agents/skills/yh-workflow-bootstrap/scripts/yh-wf.py` (fallback when invoked from flat `~/.claude/commands/yh-workflow-bootstrap.md`)
    - `<yh-project-workflow_repo_root>/scripts/yh-wf.py` (local Git checkout location)
 
-2. Run read-only inspection against the target repository directory (`--flavor auto` selects `orca` when `orca.yaml` exists and `cli` otherwise; pass `--flavor orca` or `--flavor cli` if the user requested a specific flavor):
+2. Run read-only inspection against the target repository directory (`--flavor auto` selects `orca` when `orca.yaml` exists and `cli` otherwise):
 
 ```bash
 python3 "<yh_wf_py_path>" inspect --target "<target_repo_dir>" --flavor auto
@@ -35,20 +35,36 @@ python3 "<yh_wf_py_path>" inspect --target "<target_repo_dir>" --flavor auto
 
 4. Present a concise confirmation summary (8 to 15 lines) to the user and wait for explicit confirmation (`确认` / `yes`):
 
-   - **Mode and Flavor**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.2 -> v3.3`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`.
-   - **Commands**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, and whether an existing custom `Gate 5` CI block will be preserved verbatim.
-   - **Lossless `AGENTS.md` Plan**: How existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines with dynamic versioning and 3-element `docs/solutions/` discoverability (`problem_type`, `module`, `tags`).
-   - **Release Mode**: Active version manifests detected and whether existing CI workflows already create GitHub Releases (`CI_CREATES_RELEASE`).
+   - **Mode and Flavor**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.3 -> v3.4`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`.
+   - **Host Dependencies & Auth Boundary**: Missing tools/plugins (`wt`, `gh`, `gh-stack`, `Superpowers`, `Compound Engineering`) that Stage 2.0 will auto-install after confirmation, and whether `gh_authenticated` is true. Strictly honor the install-only boundary: install missing packages automatically after confirmation, but never invoke `gh auth login` or client login flows on the user's behalf.
+   - **Reviewer Configuration**: Active review mode (`effective_mode`, defaulting to `self` single-client stateless review; optional `cross` heterogeneous review across `agy`, `claude`, `codex`, `opencode`; never `off`) and 3-tier effort (`FAST` / `STANDARD` / `DEEP`).
+   - **Commands & Lossless `AGENTS.md` Plan**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, custom `Gate 5` preservation, and how existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines.
 
-### Step 2: Run Deterministic Harness Compilation (`yh-wf.py apply`)
+### Step 2: Bare-Machine Dependency Auto-Install, Optional Reviewer Config, and `yh-wf.py apply`
 
 Once the user confirms:
 
-1. If the target repository is on `main` or `master` and already has commits, create a clean bootstrap or hot-upgrade branch first (`git checkout -b chore/agent-governance-bootstrap` or `git checkout -b chore/agent-governance-upgrade-v3.3`).
+1. If `inspect` showed missing host tools or global skills (`wt`, `gh`, `gh-stack`, `Superpowers`, or `Compound Engineering`), render and execute the idempotent Stage 2.0 installer script:
 
-2. If host tools (`wt`, `gh-stack`) are missing on a `cli` machine, check or install non-intrusively only as needed without overwriting existing user configs.
+```bash
+python3 "<yh_wf_py_path>" render-stage2-script --target "<target_repo_dir>" --flavor auto | bash
+```
 
-3. Execute `yh-wf.py apply` to deterministically extract and write all scripts, built-in `/ship-stack` and `/ship-release` skills, tactical playbooks (`01..05`), PR/release templates, `CODEOWNERS`, and `agent-pr-gate.yml` directly from the authoritative Playbook:
+   Note: Stage 2.0 installs `wt`, `gh`, `gh-stack` (only when `gh auth status` is already authenticated), and `Superpowers` + `Compound Engineering` (across `agy`, `claude`, `codex`, plus a zero-login HTTPS Git fallback into `~/.agents/skills/`). Never run `gh auth login` or interactive OAuth prompts.
+
+2. If the user asked to customize review mode (`self` or `cross`), preferred reviewer CLI (`agy`, `claude`, `codex`, `opencode`), per-CLI models, or 3-tier thinking effort (`FAST` / `STANDARD` / `DEEP`), persist it cleanly without touching Git-tracked files (`--local` writes `<repo>/.wt-meta/reviewer.env`, which linked worktrees automatically inherit live from the primary checkout; omitting `--local` writes `${XDG_CONFIG_HOME:-~/.config}/yh-workflow/reviewer.env`):
+
+```bash
+python3 "<yh_wf_py_path>" configure-reviewer \
+  --mode self \
+  --fast-effort medium \
+  --standard-effort high \
+  --deep-effort xhigh
+```
+
+3. If the target repository is on `main` or `master` and already has commits, create a clean bootstrap or hot-upgrade branch first (`git checkout -b chore/agent-governance-bootstrap` or `git checkout -b chore/agent-governance-upgrade-v3.4`).
+
+4. Execute `yh-wf.py apply` to deterministically extract and write all scripts, built-in `/ship-stack` and `/ship-release` skills, tactical playbooks (`01..05`), PR/release templates, `CODEOWNERS`, and `agent-pr-gate.yml`:
 
 ```bash
 python3 "<yh_wf_py_path>" apply \
@@ -61,7 +77,7 @@ python3 "<yh_wf_py_path>" apply \
   --release-build-cmd "<confirmed_release_build_cmd>"
 ```
 
-Note: During a `hot-upgrade`, omit `--verify-cmd` and `--release-build-cmd` unless the user asked to change them; `yh-wf.py apply` automatically preserves the existing `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, existing custom `CODEOWNERS` team rules, and the custom `Gate 5` steps in `.github/workflows/agent-pr-gate.yml`.
+Note: During a `hot-upgrade`, omit `--verify-cmd` and `--release-build-cmd` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while clearing any retired legacy `DEFAULT_PEER_CMD`.
 
 ### Step 3: Losslessly Merge Root `AGENTS.md` and `CLAUDE.md`
 
@@ -76,25 +92,26 @@ python3 "<yh_wf_py_path>" render-agents-template --target "<target_repo_dir>" --
 2. Perform a lossless 3-step merge:
 
    - Move detailed domain architecture, directory conventions, and business invariants from any long legacy `AGENTS.md` / `CLAUDE.md` into `docs/PROJECT_CONTEXT.md` (zero business rules deleted).
-   - Keep root `AGENTS.md` strictly under **85 lines**, fill in real commands, never hardcode a static project version string (instruct agents to read `package.json`, `Cargo.toml`, or `git describe --tags` dynamically), and include the 3-element `docs/solutions/` YAML frontmatter index rule (`problem_type`, `module`, `tags`) plus the prohibition on creating root `CONCEPTS.md` or opening standalone post-merge `AGENTS.md` PRs.
-   - Replace `CLAUDE.md` (if used) with a concise `@AGENTS.md` pointer so rules never diverge across tools.
+   - Keep root `AGENTS.md` strictly under **85 lines**, fill in real commands, never hardcode a static project version string, and include the 3-element `docs/solutions/` YAML frontmatter index rule (`problem_type`, `module`, `tags`) plus the prohibition on creating root `CONCEPTS.md` or opening standalone post-merge `AGENTS.md` PRs.
+   - Replace `CLAUDE.md` (if used) with a concise `@AGENTS.md` pointer so rules never diverge across `agy`, `claude`, `codex`, and `opencode`.
 
-### Step 4: Initialize Labels, Land the Governance PR, and Lock Dual Rulesets
+### Step 4: Commit Locally, and (When `gh` Is Authenticated) Land PR and Lock Rulesets
 
-1. Print the Stage 4.3 reference automation script from the Playbook to verify the exact label set, PR body `Declared File Bounds`, and branch/tag Ruleset JSON payloads:
+1. Print the Stage 4.3 reference automation script from the Playbook:
 
 ```bash
 python3 "<yh_wf_py_path>" render-stage4-script --target "<target_repo_dir>" --flavor auto
 ```
 
-2. Ensure all 10 governance labels exist idempotently (`contract-spine`, `breaking-change`, `refactor-pure`, `mechanical-codemod`, `allow-test-edit`, `allow-large-pr`, `allow-governance-edit`, `release-train`, `hotfix`, `escalate:human`).
+2. Run `/bin/bash -n scripts/local-peer-review.sh && /bin/bash -n scripts/release-preflight.sh` and `scripts/local-peer-review.sh status`, stage only the governance files, and commit them cleanly to the bootstrap/upgrade branch.
 
-3. Stage only the governance files, run `/bin/bash -n scripts/local-peer-review.sh scripts/release-preflight.sh`, commit, push the bootstrap/upgrade branch, and open a formal PR carrying `--label "allow-governance-edit"` and an explicit `### Declared File Bounds` list covering every touched file.
+3. Check `gh auth status`:
 
-4. Wait for CI (`governance-and-verify` and any existing project checks) to pass green, merge the PR cleanly into trunk, pull trunk locally, run `wt config approvals add --yes` (when `wt` is installed), and apply the idempotent branch + `v*` tag GitHub Rulesets (gracefully noting if GitHub Personal Free private repo tier skips server-side Rulesets).
+   - **If authenticated**: create the 10 governance labels idempotently, push the branch, open the `allow-governance-edit` PR with exact `Declared File Bounds`, wait for `governance-and-verify` CI green, merge into trunk, run `wt config approvals add --yes` (when `wt` is installed), and apply the branch + `v*` tag GitHub Rulesets.
+   - **If not authenticated**: never invoke `gh auth login`. Report that 100% of local governance files are compiled and committed on the branch, and print the single post-login command for the user to run after authenticating `gh` themselves.
 
 ## Gotchas
 
-- **Never transcribe `local-peer-review.sh` or `release-preflight.sh` manually by LLM generation**: Both scripts exceed 2,000 lines of hardened Bash + Python AST logic; always compile them via `yh-wf.py apply` so SHA-verified Playbook parity is preserved 100%.
-- **Preserve custom `Gate 5` steps on hot-upgrades**: Existing repositories often insert `actions/setup-node` or `rust-toolchain` steps between `Gate 4b` and `Gate 5` and use diff-ratchet test runners inside `Gate 5`. Let `yh-wf.py apply` preserve them automatically rather than passing `--gate5-cmd` unless explicitly replacing `Gate 5`.
-- **Never touch in-flight sibling Worktrees during a hot-upgrade**: Upgrading `main`/`master` via an `allow-governance-edit` PR leaves running feature Worktrees undisturbed.
+- **Never transcribe `local-peer-review.sh` or `release-preflight.sh` manually**: Always compile them via `yh-wf.py apply` so SHA-verified Playbook parity is preserved 100%.
+- **Never disable peer review (`off` is rejected)**: Keep `PEER_REVIEW_MODE="self"` as the default out-of-the-box single-client stateless loop, and switch to `PEER_REVIEW_MODE="cross"` only when cross-family heterogeneous CLI review is desired.
+- **Strict non-intervention on login**: Install CLIs and extensions automatically after Stage 1 confirmation, but always leave `gh auth login` and agent account sign-in to the user.

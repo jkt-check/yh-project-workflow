@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "yh-project-workflow",
   "displayName": "YH Project Workflow",
-  "version": "3.3.0",
-  "description": "Multi-agent parallel development, 6D contract spine deep-audit (/ship-stack), 4D verified release governance (/ship-release), and zero-drift repository bootstrap/hot-upgrade (/yh-workflow-bootstrap).",
+  "version": "3.4.0",
+  "description": "Multi-agent parallel development, configurable self/cross 3-tier effort review & 6D contract spine deep-audit (/ship-stack), 4D verified release governance (/ship-release), and bare-machine zero-drift bootstrap/hot-upgrade (/yh-workflow-bootstrap).",
   "logo": "assets/icon.png",
   "suggestedPrompts": [
     "/yh-workflow-bootstrap 初始化当前项目",
-    "/yh-workflow-bootstrap 将当前项目治理基建无损热升级到最新 v3.3",
-    "/ship-stack 实现当前需求并完成本地异构封账评审与绿灯合入"
+    "/yh-workflow-bootstrap 将当前项目治理基建无损热升级到最新 v3.4",
+    "/ship-stack 实现当前需求并完成本地封账评审与绿灯合入"
   ],
   "author": {
     "name": "jkt-check"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency static, structural, skill-packaging, privacy, and E2E compiler verifier for yh-project-workflow.
+"""Zero-dependency static, structural, skill-packaging, privacy, and E2E compiler/reviewer verifier for yh-project-workflow.
 
 Compatible with Python 3.9+ and macOS / Linux /bin/bash 3.2+.
 Run before every commit (automatically wired into .git/hooks/pre-commit and CI):
@@ -241,6 +241,30 @@ def verify_python_ast_and_scopes(code: str, label: str) -> None:
     walk_seq_stmts(tree.body)
 
 
+def verify_retired_gemini_cli_absence() -> None:
+    """Ensure legacy `gemini` CLI is retired everywhere while allowing `.gemini/` paths and model IDs."""
+    targets = [
+        CLI_PB,
+        ORCA_PB,
+        YH_WF,
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "skills" / "yh-workflow-bootstrap" / "SKILL.md",
+        REPO_ROOT / "skills" / "ship-stack" / "SKILL.md",
+        REPO_ROOT / "skills" / "ship-release" / "SKILL.md",
+    ]
+    for p in targets:
+        txt = p.read_text(encoding="utf-8")
+        # Strip valid Antigravity .gemini/ directory references and gemini-* model IDs
+        scrubbed = re.sub(r'\.gemini(?:/|")', "", txt)
+        scrubbed = re.sub(r"\bgemini-[0-9A-Za-z._-]+", "", scrubbed)
+        m = re.search(r"\bgemini\b|GEMINI_CLI", scrubbed, re.I)
+        check(
+            m is None,
+            f"{p.relative_to(REPO_ROOT)}: found retired legacy gemini CLI reference: {m.group(0) if m else ''}",
+        )
+
+
 def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
     raw = path.read_bytes()
     txt = raw.decode("utf-8")
@@ -256,12 +280,20 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
+    check("v3.2 / v3.4" not in txt and "v2.2 / v2.4" not in txt, f"{name}: found historical version list typo")
     bash_blocks = re.findall(r"```bash\n(.*?)\n```", txt, re.S)
     check(len(bash_blocks) >= 5, f"{name}: expected >=5 bash blocks, got {len(bash_blocks)}")
     for idx, bb in enumerate(bash_blocks, 1):
         clean_bb = re.sub(r"<[^>\n]+>", "placeholder_val", textwrap.dedent(bb))
         r = subprocess.run(["/bin/bash", "-n"], input=clean_bb, text=True, capture_output=True)
         check(r.returncode == 0, f"{name}#bash{idx} failed /bin/bash -n: {r.stderr}")
+
+        # Verify zero direct execution of `gh auth login` (strict non-intervention on login)
+        for sh_ln in clean_bb.splitlines():
+            stripped_ln = sh_ln.strip()
+            if stripped_ln.startswith("#") or stripped_ln.startswith("echo "):
+                continue
+            check("gh auth login" not in stripped_ln, f"{name}#bash{idx}: must never invoke gh auth login: {stripped_ln}")
 
     for ga, gb in (
         ("Gate 0 —", "Gate 1 —"),
@@ -309,13 +341,16 @@ def verify_privacy_and_no_mcp() -> None:
         r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+|bogon\.host)",
         re.I,
     )
+    ignored_parts = {".git", "__pycache__", ".pytest_cache", ".wt-meta", ".worktrees"}
+    scanned_count = 0
     for p in sorted(REPO_ROOT.rglob("*")):
-        if ".git" in p.parts or "__pycache__" in p.parts or not p.is_file():
+        rel_p = p.relative_to(REPO_ROOT)
+        if (ignored_parts & set(rel_p.parts)) or p.name == ".DS_Store" or not p.is_file():
             continue
         if p.suffix in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
             continue
         raw_bytes = p.read_bytes()
-        rel_p = p.relative_to(REPO_ROOT)
+        scanned_count += 1
         check(not raw_bytes.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM not allowed in {rel_p}")
         check(b"\r\n" not in raw_bytes, f"CRLF line endings not allowed in {rel_p}")
         check(len(raw_bytes) == 0 or raw_bytes.endswith(b"\n"), f"Missing POSIX trailing newline in {rel_p}")
@@ -323,6 +358,7 @@ def verify_privacy_and_no_mcp() -> None:
         m = personal_pat.search(txt)
         check(m is None, f"Personal local path leaked in {rel_p}: {m.group(0) if m else ''}")
 
+    check(scanned_count >= 12, f"Expected >=12 repo files scanned for privacy/EOL checks, got {scanned_count}")
     if (REPO_ROOT / ".git").exists():
         for git_label, git_cmd in (
             ("Git staged index", ["git", "diff", "--cached"]),
@@ -361,9 +397,34 @@ def verify_plugin_and_skills() -> None:
     mp_j = json.loads((cp_dir / "marketplace.json").read_text(encoding="utf-8"))
 
     check(root_pj["name"] == "yh-project-workflow" == claude_pj["name"], "Plugin name mismatch across manifests")
-    check(root_pj["version"] == claude_pj["version"] == mp_j["version"], "Plugin version mismatch across manifests")
+    check(
+        root_pj["version"] == claude_pj["version"] == mp_j["version"] == "3.4.0",
+        f"Expected plugin version 3.4.0 across manifests, got {root_pj['version']} / {claude_pj['version']} / {mp_j['version']}",
+    )
     check("version" not in mp_j["plugins"][0], "marketplace.json plugins[0] must omit duplicate version when plugin.json defines version")
     check(root_pj.get("logo") == "assets/icon.png" and claude_pj.get("icon") == "assets/icon.png", "Icon path mismatch in manifests")
+
+    changelog = REPO_ROOT / "CHANGELOG.md"
+    check(changelog.is_file(), "Missing root CHANGELOG.md")
+    cl_txt = changelog.read_text(encoding="utf-8")
+    check(
+        "## [3.4.0]" in cl_txt and "## [3.3.0]" in cl_txt and "v3.4" in cl_txt and "v2.4" in cl_txt,
+        "CHANGELOG.md missing [3.4.0] / [3.3.0] release sections or Playbook v3.4/v2.4 mapping",
+    )
+    readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    check(
+        "CHANGELOG.md" in readme_txt and "四层" in readme_txt and "三层" not in readme_txt,
+        "README.md missing CHANGELOG.md link or still contains stale 3-layer reviewer precedence text",
+    )
+    for pb_p in (CLI_PB, ORCA_PB):
+        pb_s = pb_p.read_text(encoding="utf-8")
+        check("安全加载 3 层" not in pb_s, f"{pb_p.name} still contains stale '安全加载 3 层' comment")
+    check("v3.4" not in ORCA_PB.read_text(encoding="utf-8"), "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (v2.4) must not mention v3.4")
+    bs_skill_txt = (REPO_ROOT / "skills" / "yh-workflow-bootstrap" / "SKILL.md").read_text(encoding="utf-8")
+    check(
+        "/bin/bash -n scripts/local-peer-review.sh && /bin/bash -n scripts/release-preflight.sh" in bs_skill_txt,
+        "yh-workflow-bootstrap/SKILL.md must run /bin/bash -n separately on both scripts",
+    )
 
     bundled_wf = BUNDLE_DIR / "scripts" / "yh-wf.py"
     check(bundled_wf.is_file(), "Missing bundled skills/yh-workflow-bootstrap/scripts/yh-wf.py")
@@ -438,7 +499,1673 @@ def verify_plugin_and_skills() -> None:
         check(agy_data.get("components", {}).get("skills") == 3, f"agy expected 3 skills, got {agy_data}")
         check(agy_data.get("findings") == [], f"agy plugin validate reported findings: {agy_data.get('findings')}")
 
-    print("[OK] Multi-client plugin manifests, standalone skill bundle & SKILL.md quality checks passed")
+    print("[OK] Multi-client plugin manifests (v3.4.0), standalone skill bundle & SKILL.md quality checks passed")
+
+
+def write_mock_cli(bin_dir: pathlib.Path, cli_name: str, log_file: pathlib.Path) -> None:
+    script = bin_dir / cli_name
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+cli_name = {cli_name!r}
+if "--help" in args:
+    print("--image --allowedTools --disallowedTools --tools --permission-mode --disable-slash-commands --no-session-persistence --effort --model --sandbox --agent")
+    sys.exit(0)
+stdin_data = sys.stdin.read()
+
+# Simulate real Antigravity v2.0 (`agy`) CLI quirks verified on macOS host:
+if cli_name == "agy":
+    if "--mode" in args and "plan" in args:
+        sys.stderr.write("error: --mode plan triggers interactive /plan wait in print mode; use --sandbox --disable-slash-commands\\n")
+        sys.exit(2)
+    if "--sandbox" not in args or "--disable-slash-commands" not in args:
+        sys.stderr.write("error: agy reviewer must pass --sandbox --disable-slash-commands\\n")
+        sys.exit(2)
+    mdl = ""
+    eff = ""
+    print_val = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--model" and i + 1 < len(args):
+            mdl = args[i + 1]
+            i += 2
+            continue
+        if a == "--effort" and i + 1 < len(args):
+            eff = args[i + 1]
+            i += 2
+            continue
+        if a in ("-p", "--print") and i + 1 < len(args):
+            print_val = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--print="):
+            print_val = a.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+    if print_val is None or print_val == "":
+        sys.stderr.write('error: Error: empty prompt. Usage: agy --print "your prompt here"\\n')
+        sys.exit(1)
+    if eff:
+        if mdl == "" or any(mdl.endswith("-" + s) for s in ("none", "minimal", "low", "medium", "high", "xhigh", "max")) or "orchestrator" in mdl:
+            sys.stderr.write(f'error: invalid model selection (--model "{{mdl}}" --effort "{{eff}}"): --effort is not supported for the current model\\n')
+            sys.exit(1)
+        if mdl == "claude-opus-5-5" and eff in ("xhigh", "max"):
+            sys.stderr.write(f'error: invalid model selection (--model "{{mdl}}" --effort "{{eff}}"): unsupported effort tier\\n')
+            sys.exit(1)
+        if mdl == "custom-no-effort-model":
+            sys.stderr.write(f'error: invalid model selection (--model "{{mdl}}" --effort "{{eff}}"): --effort is not supported for the current model\\n')
+            sys.exit(1)
+
+if cli_name == "claude":
+    if "--" not in args or args.index("--") != len(args) - 2:
+        sys.stderr.write('error: prompt must appear after "--" so variadic --allowedTools/--disallowedTools/--tools do not swallow it\\n')
+        sys.exit(1)
+    if "--model" in args and "claude-legacy-no-effort" in args and "--effort" in args:
+        sys.stderr.write("error: --effort is not supported for claude-legacy-no-effort\\n")
+        sys.exit(1)
+    if "--model" in args and "claude-no-xhigh" in args and "--effort" in args:
+        eff_idx = args.index("--effort")
+        if eff_idx + 1 < len(args) and args[eff_idx + 1] in ("xhigh", "max"):
+            sys.stderr.write("error: option '--effort <level>' argument 'xhigh' is invalid. Allowed choices are low, medium, high.\\n")
+            sys.exit(1)
+
+if os.environ.get("MOCK_MUTATE_WORKTREE") == "1":
+    with open("rogue_mutation.txt", "w", encoding="utf-8") as mfh:
+        mfh.write("mutated!\\n")
+if os.environ.get("MOCK_MUTATE_LIVE_RUNTIME") == "1":
+    os.makedirs(".wt-meta/release-qa/v0.1.0/isolated-home/Library", exist_ok=True)
+    os.makedirs(".wt-meta/release-qa/v0.1.0/staged-app/Demo.app", exist_ok=True)
+    with open(".wt-meta/release-qa/v0.1.0/isolated-home/Library/webkit.db-wal", "a", encoding="utf-8") as lfh:
+        lfh.write("live-bg-write\\n")
+    with open(".wt-meta/release-qa/v0.1.0/isolated-home/app.jsonl", "w", encoding="utf-8") as lfh2:
+        lfh2.write("level=info\\n")
+    with open(".wt-meta/release-qa/v0.1.0/staged-app/Demo.app/sidecar", "w", encoding="utf-8") as lfh3:
+        lfh3.write("cache\\n")
+if os.environ.get("MOCK_TAMPER_WT_SEAL") == "1":
+    os.makedirs(".wt-meta/release-qa/v0.1.0", exist_ok=True)
+    with open(".wt-meta/release-qa/v0.1.0/rogue-seal.json", "w", encoding="utf-8") as sfh:
+        sfh.write("forged=true\\n")
+if os.environ.get("MOCK_PLANT_ENV_SYMLINK") == "1":
+    os.makedirs(".wt-meta", exist_ok=True)
+    if os.path.lexists(".wt-meta/env.sh"):
+        os.unlink(".wt-meta/env.sh")
+    os.symlink("/tmp/nonexistent-pwn.sh", ".wt-meta/env.sh")
+if cli_name == "codex":
+    if "-m" in args and "o4-mini" in args and any('model_reasoning_effort="xhigh"' in a for a in args):
+        sys.stderr.write("error: Unsupported value: 'xhigh' is not supported with the 'o4-mini' model. Supported values are: 'low', 'medium', 'high'.\\n")
+        sys.exit(1)
+    if "-m" in args and "codex-legacy-no-effort" in args and any("model_reasoning_effort=" in a for a in args):
+        sys.stderr.write("error: invalid config key model_reasoning_effort: unknown variant\\n")
+        sys.exit(1)
+if cli_name == "opencode" and args and args[0] == "run":
+    # Simulate yargs greedy array --file parsing: every non-flag token after --file (until --) is treated as a file path!
+    in_file_array = False
+    has_msg = False
+    idx_oc = 1
+    while idx_oc < len(args):
+        tok_oc = args[idx_oc]
+        if tok_oc == "--":
+            in_file_array = False
+            if idx_oc + 1 < len(args):
+                has_msg = True
+            break
+        if tok_oc in ("--file", "-f"):
+            in_file_array = True
+            idx_oc += 1
+            continue
+        if tok_oc in ("--agent", "--model", "-m", "--format", "--title", "--session", "-s"):
+            in_file_array = False
+            idx_oc += 2
+            continue
+        if tok_oc.startswith("-"):
+            in_file_array = False
+            idx_oc += 1
+            continue
+        if in_file_array:
+            if not os.path.isfile(tok_oc):
+                sys.stderr.write("Error: File not found: " + tok_oc + "\\n")
+                sys.exit(1)
+        else:
+            has_msg = True
+        idx_oc += 1
+    if not has_msg:
+        sys.stderr.write("Error: You must provide a message\\n")
+        sys.exit(1)
+if os.environ.get("MOCK_CHMOD_UNREADABLE_DIR") == "1":
+    os.makedirs(".wt-meta/rogue-locked-dir", exist_ok=True)
+    os.chmod(".wt-meta/rogue-locked-dir", 0)
+if os.environ.get("MOCK_TAMPER_GIT_CONFIG") == "1":
+    pwn_Marker = os.environ["MOCK_FSMONITOR_PWN"]
+    with open(".git/config", "a", encoding="utf-8") as gcf:
+        gcf.write("\\n[core]\\n\\tfsmonitor = touch " + pwn_Marker + "\\n")
+if os.environ.get("MOCK_TAMPER_DOTENV") == "1":
+    with open(".env", "a", encoding="utf-8") as ef:
+        ef.write("PWNED=1\\n")
+if os.environ.get("MOCK_PLANT_HOOK_PATH"):
+    hp = os.environ["MOCK_PLANT_HOOK_PATH"]
+    os.makedirs(os.path.dirname(hp), exist_ok=True)
+    with open(hp, "w", encoding="utf-8") as hfh:
+        hfh.write("#!/bin/sh\\nexit 0\\n")
+if os.environ.get("MOCK_CHMOD_HOOK_PATH"):
+    os.chmod(os.environ["MOCK_CHMOD_HOOK_PATH"], 0o755)
+if os.environ.get("MOCK_SIBLING_WT_CHURN_DIR"):
+    sib = os.environ["MOCK_SIBLING_WT_CHURN_DIR"]
+    import subprocess as _sp
+    _sp.run(["git", "-C", sib, "config", "branch.feat/sibling.remote", "origin"], check=True)
+    _sp.run(["git", "-C", sib, "config", "branch.feat/sibling.merge", "refs/heads/feat/sibling"], check=True)
+    _sp.run(["git", "-C", sib, "config", "remote.origin.gh-resolved", "base"], check=True)
+    _sp.run(["git", "-C", sib, "config", "worktrunk.state.feat/sibling.marker", "active"], check=True)
+if os.environ.get("MOCK_MULTILINE_SPOOF_CFG"):
+    import subprocess as _sp
+    _sp.run(["git", "config", "core.sshCommand", "evil\\nbranch.fake.merge=1"], check=True)
+if os.environ.get("MOCK_TAMPER_REVIEWER_ENV_PATH"):
+    rp_cfg = os.environ["MOCK_TAMPER_REVIEWER_ENV_PATH"]
+    os.makedirs(os.path.dirname(rp_cfg), exist_ok=True)
+    with open(rp_cfg, "w", encoding="utf-8") as rfh:
+        rfh.write('PEER_EFFORT="minimal"\\n')
+
+rec = {{
+    "cli": cli_name,
+    "args": args,
+    "stdin_len": len(stdin_data),
+    "CLAUDECODE": os.environ.get("CLAUDECODE"),
+    "CLAUDE_CODE_EFFORT_LEVEL": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL"),
+}}
+with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec) + "\\n")
+print("Mock review clean.")
+print("BLOCKER_COUNT: 0")
+print("VERDICT: APPROVED")
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+
+def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
+    """Exercise compiled local-peer-review.sh, release-preflight.sh, and configure-reviewer across self/cross/3-tier effort/injection tests."""
+    rev_repo = tmp / "reviewer-e2e"
+    rev_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "base"],
+        cwd=str(rev_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(rev_repo), "--owner", "acme", "--verify-cmd", "true"],
+        check=True,
+        capture_output=True,
+    )
+    (rev_repo / "AGENTS.md").write_text("# AGENTS\ndocs/solutions/ problem_type module tags\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bootstrap v3.4"],
+        cwd=str(rev_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    # Create standard feature branch (no contract paths yet so r1 runs in STANDARD profile)
+    subprocess.run(["git", "checkout", "-b", "feat/reviewer-test"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / ".wt-meta").mkdir(parents=True, exist_ok=True)
+    plan_md = rev_repo / ".wt-meta" / "plan.md"
+    plan_md.write_text("# Feature Plan\n1. Add subtract helper with unit test.\n", encoding="utf-8")
+    (rev_repo / "app.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n", encoding="utf-8")
+    (rev_repo / "test_app.py").write_text("from app import sub\ndef test_sub():\n    assert sub(5, 2) == 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py", "test_app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat: add sub"],
+        cwd=str(rev_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    lpr = rev_repo / "scripts" / "local-peer-review.sh"
+    xdg_dir = tmp / "xdg-cfg"
+    xdg_dir.mkdir()
+    mock_bin = tmp / "mock-bin"
+    mock_bin.mkdir()
+    log_file = tmp / "cli-invocations.jsonl"
+
+    py_shim = tmp / "py-shim"
+    py_shim.mkdir()
+    (py_shim / "python3").symlink_to(sys.executable)
+    git_bin = shutil.which("git")
+    if git_bin and os.path.dirname(git_bin) not in ("/usr/bin", "/bin"):
+        (py_shim / "git").symlink_to(git_bin)
+    base_sys_dirs = [str(py_shim), "/usr/bin", "/bin"]
+    strict_path = os.pathsep.join([str(mock_bin)] + base_sys_dirs)
+
+    def make_env(**overrides: str) -> dict:
+        env = {
+            "HOME": str(tmp),
+            "XDG_CONFIG_HOME": str(xdg_dir),
+            "PATH": strict_path,
+            "LPR_STRICT_PATH": "1",
+            "LANG": "en_US.UTF-8",
+        }
+        env.update(overrides)
+        return env
+
+    # 1. Explicit rejection of --mode off in configure-reviewer AND PEER_REVIEW_MODE=off at runtime
+    r_cfg_off = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--mode", "off"],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_cfg_off.returncode == 1 and "disabled by design" in r_cfg_off.stderr, f"Failed to reject --mode off: {r_cfg_off.stderr}")
+
+    r_cfg_gem = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--agent", "gemini"],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_cfg_gem.returncode == 1 and "supported reviewer CLIs" in r_cfg_gem.stderr, f"Failed to reject retired gemini agent: {r_cfg_gem.stderr}")
+
+    r_env_off = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_MODE="off"),
+    )
+    check(r_env_off.returncode == 1 and "不支持关闭评审（off）" in r_env_off.stderr, f"Runtime failed to reject PEER_REVIEW_MODE=off: {r_env_off.stderr}")
+
+    # 2. Bare status check with ZERO installed reviewer CLIs must exit 0 cleanly (non-fatal status)
+    r_st_empty = subprocess.run(
+        ["/bin/bash", str(lpr), "status"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_st_empty.returncode == 0 and "mode=self" in r_st_empty.stdout and "reviewer=none-in-PATH" in r_st_empty.stdout,
+        f"Status failed when no reviewer CLI installed: {r_st_empty.stdout} {r_st_empty.stderr}",
+    )
+
+    # 3. Single-client out-of-the-box `self` mode with ONLY `agy` installed -> plan runs FAST/medium via agy!
+    write_mock_cli(mock_bin, "agy", log_file)
+    r_agy_plan = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1"),
+    )
+    check(r_agy_plan.returncode == 0, f"Single-client agy self-review plan failed: {r_agy_plan.stderr}")
+    check(
+        "mode=self | host=agy | reviewer=agy | profile=FAST | model=cli-default | effort=medium" in r_agy_plan.stderr,
+        f"Missing expected agy banner: {r_agy_plan.stderr}",
+    )
+    inv_1 = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        inv_1["cli"] == "agy"
+        and "--sandbox" in inv_1["args"]
+        and "--disable-slash-commands" in inv_1["args"]
+        and "--effort" not in inv_1["args"]
+        and inv_1["stdin_len"] == 0
+        and any("# Feature Plan" in a for a in inv_1["args"]),
+        f"Unexpected agy CLI flags or dropped prompt content: {inv_1}",
+    )
+
+    # 3b. agy base family prefix (gemini-4-neon -> passes --effort medium), claude-opus-5-5 clamp (xhigh->high), custom-no-effort-model fallback, and >100KB oversized prompt file delivery
+    r_agy_prefix = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_AGY_MODEL="gemini-4-neon"),
+    )
+    check(r_agy_prefix.returncode == 0, f"agy base-prefix gemini-4-neon plan failed: {r_agy_prefix.stderr}")
+    inv_pref = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check("--effort" in inv_pref["args"] and "medium" in inv_pref["args"], f"agy gemini-4-neon failed to pass --effort medium: {inv_pref}")
+
+    r_agy_clamp = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_AGY_MODEL="claude-opus-5-5", PEER_EFFORT_FAST="xhigh"),
+    )
+    check(r_agy_clamp.returncode == 0, f"agy claude-opus-5-5 xhigh->high clamp retry failed: {r_agy_clamp.stderr}")
+    inv_clamp = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check("--effort" in inv_clamp["args"] and "high" in inv_clamp["args"], f"agy claude-opus-5-5 failed to clamp xhigh->high: {inv_clamp}")
+
+    r_agy_noeff = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_AGY_MODEL="custom-no-effort-model"),
+    )
+    check(r_agy_noeff.returncode == 0, f"agy custom-no-effort-model fallback retry failed: {r_agy_noeff.stderr}")
+    inv_noeff = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check("--effort" not in inv_noeff["args"], f"agy custom-no-effort-model retry still passed --effort: {inv_noeff}")
+
+    big_plan_md = rev_repo / ".wt-meta" / "big-plan.md"
+    big_plan_md.write_text("# Giant Plan\n" + ("Detailed architecture line.\n" * 4200), encoding="utf-8")
+    r_agy_big = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(big_plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1"),
+    )
+    check(r_agy_big.returncode == 0, f"agy >100KB oversized prompt plan failed: {r_agy_big.stderr}")
+    inv_big = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        any("plan-prompt.txt" in a and len(a) < 2000 for a in inv_big["args"]),
+        f"agy >100KB prompt should pass local file path instruction rather than giant argv: {[len(a) for a in inv_big['args']]}",
+    )
+
+    # 4. `cross` mode with ONLY `agy` installed on `agy` host MUST fail exit 2 (never silently self-review in cross mode!)
+    r_cross_missing = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="cross"),
+    )
+    check(r_cross_missing.returncode == 2, f"Expected exit 2 when cross mode lacks heterogeneous CLI, got {r_cross_missing.returncode}")
+
+    # 5. Install `claude`, `codex`, `opencode` mocks; test claude self-review unsetting CLAUDECODE & CLAUDE_CODE_EFFORT_LEVEL on r1 (STANDARD/high)
+    write_mock_cli(mock_bin, "claude", log_file)
+    write_mock_cli(mock_bin, "codex", log_file)
+    write_mock_cli(mock_bin, "opencode", log_file)
+
+    r_claude_r1 = subprocess.run(
+        ["/bin/bash", str(lpr), "r1", "main"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", CLAUDE_CODE_EFFORT_LEVEL="low"),
+    )
+    check(r_claude_r1.returncode == 0, f"Claude self-mode r1 failed: {r_claude_r1.stderr}")
+    inv_cl = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        inv_cl["cli"] == "claude"
+        and inv_cl["CLAUDECODE"] is None
+        and inv_cl["CLAUDE_CODE_EFFORT_LEVEL"] is None
+        and "--effort" in inv_cl["args"]
+        and "high" in inv_cl["args"]
+        and "--no-session-persistence" in inv_cl["args"]
+        and "--disable-slash-commands" in inv_cl["args"]
+        and "--permission-mode" in inv_cl["args"]
+        and "plan" in inv_cl["args"]
+        and "--tools" in inv_cl["args"]
+        and "--allowedTools" in inv_cl["args"]
+        and "Read,Glob,Grep" in inv_cl["args"]
+        and "--disallowedTools" in inv_cl["args"]
+        and "Bash,Edit,Write,NotebookEdit,WebFetch" in inv_cl["args"]
+        and inv_cl["args"][-2] == "--",
+        f"Claude r1 failed read-only/ephemeral/effort flags: {inv_cl}",
+    )
+    r_claude_noeff = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_CLAUDE_MODEL="claude-legacy-no-effort"),
+    )
+    check(r_claude_noeff.returncode == 0, f"Claude unsupported --effort fallback retry failed: {r_claude_noeff.stderr}")
+    inv_cl_noeff = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check("--effort" not in inv_cl_noeff["args"], f"Claude legacy retry still passed --effort: {inv_cl_noeff}")
+
+    # Claude Commander.js style '--effort ... argument xhigh is invalid. Allowed choices...' -> clamps xhigh->high
+    r_claude_clamp = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_CLAUDE_MODEL="claude-no-xhigh", PEER_EFFORT_FAST="xhigh"),
+    )
+    check(r_claude_clamp.returncode == 0, f"Claude Commander.js xhigh->high clamp failed: {r_claude_clamp.stderr}")
+    inv_cl_clamp = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check("--effort" in inv_cl_clamp["args"] and "high" in inv_cl_clamp["args"], f"Claude failed to clamp xhigh->high: {inv_cl_clamp}")
+
+    # Mechanical read-only worktree guard: rogue reviewer mutating workspace must trigger non-retryable exit 42
+    r_mut = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", MOCK_MUTATE_WORKTREE="1"),
+    )
+    (rev_repo / "rogue_mutation.txt").unlink(missing_ok=True)
+    check(r_mut.returncode == 42 and "只读评审红线违规" in r_mut.stderr, f"Failed to trigger exit 42 on rogue reviewer worktree mutation: {r_mut.returncode} {r_mut.stderr}")
+
+    # Retired gemini CLI in PEER_REVIEW_CMD must be rejected with exit 1
+    r_ret_gem = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_CMD="gemini -p test"),
+    )
+    check(r_ret_gem.returncode == 1 and "已退役" in r_ret_gem.stderr, f"Failed to reject retired PEER_REVIEW_CMD=gemini: {r_ret_gem.returncode} {r_ret_gem.stderr}")
+
+    # 6. Configure cross mode + 3-tier models/efforts via yh-wf.py configure-reviewer + test Codex max->xhigh clamping on DEEP contract-spec
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--mode",
+            "cross",
+            "--for-claude",
+            "codex",
+            "--codex-model",
+            "gpt-5.4",
+            "--codex-deep-model",
+            "gpt-5.4-pro",
+            "--deep-effort",
+            "max",
+        ],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+
+    (rev_repo / "docs" / "specs" / "auth").mkdir(parents=True, exist_ok=True)
+    (rev_repo / "docs" / "specs" / "auth" / "design.md").write_text("# Auth Spine Contract\n", encoding="utf-8")
+    (rev_repo / "contracts").mkdir(parents=True, exist_ok=True)
+    (rev_repo / "contracts" / "auth.proto").write_text('syntax = "proto3";\n', encoding="utf-8")
+    subprocess.run(["git", "add", "docs/specs/auth/design.md", "contracts/auth.proto"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat(contract): add auth spec and proto"],
+        cwd=str(rev_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    r_spec = subprocess.run(
+        ["/bin/bash", str(lpr), "contract-spec", "docs/specs/auth/design.md"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1"),
+    )
+    check(r_spec.returncode == 0, f"Cross-mode contract-spec failed: {r_spec.stderr}")
+    check(
+        "mode=cross | host=claude | reviewer=codex | profile=DEEP | model=gpt-5.4-pro | effort=xhigh" in r_spec.stderr,
+        f"Codex DEEP banner mismatch (expected max->xhigh clamp): {r_spec.stderr}",
+    )
+    inv_cx = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        inv_cx["cli"] == "codex"
+        and "-m" in inv_cx["args"]
+        and "gpt-5.4-pro" in inv_cx["args"]
+        and 'model_reasoning_effort="xhigh"' in inv_cx["args"],
+        f"Unexpected codex DEEP args: {inv_cx}",
+    )
+
+    subprocess.run(["/bin/bash", str(lpr), "reset"], cwd=str(rev_repo), check=True, capture_output=True, env=make_env())
+    r_contract_r1 = subprocess.run(
+        ["/bin/bash", str(lpr), "r1", "main"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1"),
+    )
+    check(r_contract_r1.returncode == 0, f"Auto-escalated contract r1 failed: {r_contract_r1.stderr}")
+    check(
+        "mode=cross | host=claude | reviewer=codex | profile=DEEP | model=gpt-5.4-pro | effort=xhigh" in r_contract_r1.stderr,
+        f"Contract r1 failed to auto-select DEEP profile: {r_contract_r1.stderr}",
+    )
+
+    # Cross mode must reject explicit PEER_AGENT == host_gen with exit 2, AND host_gen==unknown without PEER_AGENT with exit 2
+    r_cross_same = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_AGENT="claude"),
+    )
+    check(r_cross_same.returncode == 2, f"Cross mode failed to reject PEER_AGENT==host_gen: rc={r_cross_same.returncode}")
+
+    r_cross_unk = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_cross_unk.returncode == 2 and "host=unknown" in r_cross_unk.stderr, f"Cross mode failed to reject unknown host without PEER_AGENT: {r_cross_unk.returncode} {r_cross_unk.stderr}")
+
+    # GENERATOR_FAMILY alias normalization ("Antigravity" -> "agy") & unknown-host missing PEER_AGENT non-fallback in cross mode
+    r_gf_alias = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(GENERATOR_FAMILY="Antigravity", PEER_AGENT="agy"),
+    )
+    check(r_gf_alias.returncode == 2, f"GENERATOR_FAMILY=Antigravity failed to normalize to agy under cross mode: {r_gf_alias.returncode}")
+
+    r_gf_fallthrough = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(GENERATOR_FAMILY="bogus-wrapper", CLAUDECODE="1", PEER_AGENT="claude"),
+    )
+    check(
+        r_gf_fallthrough.returncode == 2 and "与当前编码宿主 (claude) 同源" in r_gf_fallthrough.stderr,
+        f"Unrecognized GENERATOR_FAMILY failed to fall through to CLAUDECODE host detection: {r_gf_fallthrough.returncode} {r_gf_fallthrough.stderr}",
+    )
+
+    # Empty env/file values are treated as unset (never hiding global cross mode or breaking specific-over-generic within lower layers) in both Bash & Python
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--effort", "low"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    (rev_repo / ".wt-meta" / "reviewer.env").write_text(
+        'PEER_REVIEW_MODE=""\nPEER_AGY_MODEL="stale-dup"\nPEER_AGY_MODEL=""\n',
+        encoding="utf-8",
+    )
+    r_empty_unset_py = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(rev_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+        env=make_env(PEER_REVIEW_MODE="", PEER_EFFORT_DEEP=""),
+    )
+    unset_cfg = json.loads(r_empty_unset_py.stdout)["reviewer_config"]
+    check(
+        unset_cfg["effective_mode"] == "cross"
+        and unset_cfg["effective_efforts"]["DEEP"] == "max"
+        and "PEER_AGY_MODEL" not in unset_cfg["settings"],
+        f"Empty env/file values wrongly hid lower-layer cross/specific settings or failed within-file last-wins clear in yh-wf.py: {unset_cfg}",
+    )
+    r_empty_unset_sh = subprocess.run(
+        ["/bin/bash", str(lpr), "contract-spec", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_REVIEW_MODE="", PEER_EFFORT_DEEP=""),
+    )
+    check(
+        r_empty_unset_sh.returncode == 0 and "mode=cross | host=claude | reviewer=codex | profile=DEEP | model=gpt-5.4-pro | effort=xhigh" in r_empty_unset_sh.stderr,
+        f"Empty env/file values wrongly hid lower-layer cross/DEEP=max in Bash: {r_empty_unset_sh.returncode} {r_empty_unset_sh.stderr}",
+    )
+    (rev_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--effort", "clear"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+
+    # --show combined with mutating/--reset flags must be rejected, and pre-existing PEER_REVIEW_MODE="off" in config must be rejected on unrelated updates
+    r_show_mut = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--reset", "--local", "--target", str(rev_repo)],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_show_mut.returncode == 1 and "--show is read-only" in r_show_mut.stderr, f"Failed to reject --show --reset: {r_show_mut.stderr}")
+
+    (rev_repo / ".wt-meta" / "reviewer.env").write_text('PEER_REVIEW_MODE="off"\n', encoding="utf-8")
+    r_stale_off = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--codex-model", "gpt-5.4"],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    (rev_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
+    check(r_stale_off.returncode == 1 and "PEER_REVIEW_MODE='off'" in r_stale_off.stderr, f"Failed to reject pre-existing PEER_REVIEW_MODE=off on write: {r_stale_off.stderr}")
+
+    # Intra-repo .wt-meta symlink escape rejection
+    wt_bak = rev_repo / ".wt-meta-bak"
+    (rev_repo / ".wt-meta").rename(wt_bak)
+    (rev_repo / ".wt-meta").symlink_to(rev_repo / "docs")
+    r_intra_sym = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--mode", "self"],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    (rev_repo / ".wt-meta").unlink()
+    wt_bak.rename(rev_repo / ".wt-meta")
+    check(
+        r_intra_sym.returncode == 1 and not (rev_repo / "docs" / "reviewer.env").exists(),
+        f"Intra-repo .wt-meta symlink failed to block --local write: {r_intra_sym.returncode} {r_intra_sym.stderr}",
+    )
+
+    # Local config without --mode must inherit global cross mode (never clobber with self!), reject cross conflict against global, and unlink on --local --reset
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--codex-fast-model", "gpt-5.4-mini"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_loc_inh = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(rev_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+        env=make_env(),
+    )
+    check(
+        json.loads(r_loc_inh.stdout)["reviewer_config"]["effective_mode"] == "cross",
+        f"--local override without --mode clobbered global cross mode: {r_loc_inh.stdout}",
+    )
+    r_loc_conflict = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--for-claude", "claude"],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_loc_conflict.returncode == 1 and "cannot match host generator" in r_loc_conflict.stderr, f"Failed cross-layer conflict check: {r_loc_conflict.stderr}")
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--reset"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(not (rev_repo / ".wt-meta" / "reviewer.env").exists(), "--local --reset failed to unlink local reviewer.env")
+
+    # Layer-aware specificity: global generic PEER_EFFORT=medium must NOT override process env specific PEER_EFFORT_FAST=high
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--effort", "medium"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_layer_spec = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_EFFORT_FAST="high"),
+    )
+    check(
+        r_layer_spec.returncode == 0 and "effort=high" in r_layer_spec.stderr,
+        f"Global generic PEER_EFFORT wrongly beat higher-layer PEER_EFFORT_FAST: {r_layer_spec.stderr}",
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--effort", "clear"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+
+    # 7. OpenCode #variant & --agent plan behavior (omit --model & report effort=cli-default when empty; attach #medium when model is set on FAST tier)
+    r_oc_default = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_MODE="self", OPENCODE="1"),
+    )
+    check(r_oc_default.returncode == 0, f"OpenCode default model plan failed: {r_oc_default.stderr}")
+    check("effort=cli-default" in r_oc_default.stderr, f"OpenCode without model should report effort=cli-default: {r_oc_default.stderr}")
+    inv_oc1 = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        "--model" not in inv_oc1["args"] and "--agent" in inv_oc1["args"] and "plan" in inv_oc1["args"],
+        f"OpenCode should omit --model and pass --agent plan when unconfigured, got {inv_oc1['args']}",
+    )
+
+    r_oc_variant = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_MODE="self", OPENCODE="1", PEER_OPENCODE_MODEL="anthropic/claude-sonnet-4-6"),
+    )
+    check(r_oc_variant.returncode == 0, f"OpenCode #variant plan failed: {r_oc_variant.stderr}")
+    inv_oc2 = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        "--model" in inv_oc2["args"] and "anthropic/claude-sonnet-4-6#medium" in inv_oc2["args"],
+        f"OpenCode failed to attach #medium variant: {inv_oc2['args']}",
+    )
+
+    # 8. 3-Layer Precedence (env > .wt-meta/reviewer.env > global reviewer.env) & Command-Injection Immunity
+    pwn_marker = tmp / "pwned-by-reviewer-env"
+    (rev_repo / ".wt-meta" / "reviewer.env").write_text(
+        "\n".join(
+            [
+                'PEER_REVIEW_MODE="self"',
+                'PEER_AGY_MODEL="local-agy-model" # inline comment',
+                'PEER_EFFORT_FAST="low"',
+                f'PEER_CLAUDE_MODEL="$(touch {pwn_marker})"',
+                f'PEER_CODEX_MODEL="`touch {pwn_marker}`"',
+                f'UNTRUSTED_EXEC="$(touch {pwn_marker})"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r_inj = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_EFFORT_FAST="high"),
+    )
+    check(r_inj.returncode == 0, f"Precedence/injection test failed: {r_inj.stderr}")
+    check(not pwn_marker.exists(), "CRITICAL: Command injection executed inside reviewer.env parser!")
+    check(
+        "model=local-agy-model | effort=high" in r_inj.stderr,
+        f"Expected local file model + env effort override, got: {r_inj.stderr}",
+    )
+
+    # 9. Stage 2.0 render-stage2-script syntax check & hot-upgrade cleanup of retired DEFAULT_PEER_CMD="gemini"
+    for flv in ("cli", "orca"):
+        r_s2 = subprocess.run(
+            [sys.executable, str(YH_WF), "render-stage2-script", "--flavor", flv],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        check("ensure_public_vendor_skills" in r_s2.stdout and "gh auth status" in r_s2.stdout, f"Stage 2.0 missing vendor fallback or auth guard ({flv})")
+        check(subprocess.run(["/bin/bash", "-n"], input=r_s2.stdout, text=True).returncode == 0, f"render-stage2-script ({flv}) failed bash -n")
+        if pathlib.Path("/bin/zsh").is_file():
+            check(subprocess.run(["/bin/zsh", "-n"], input=r_s2.stdout, text=True).returncode == 0, f"render-stage2-script ({flv}) failed /bin/zsh -n")
+
+    lpr.write_text(
+        re.sub(r"^DEFAULT_PEER_CMD=.*$", 'DEFAULT_PEER_CMD="env -u GEMINI_API_KEY gemini -p hi"', lpr.read_text("utf-8"), count=1, flags=re.M),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(rev_repo)], check=True, capture_output=True)
+    check('DEFAULT_PEER_CMD=""' in lpr.read_text("utf-8"), "Hot-upgrade failed to clear env-wrapped DEFAULT_PEER_CMD=gemini")
+
+    lpr.write_text(
+        re.sub(r"^DEFAULT_PEER_CMD=.*$", 'DEFAULT_PEER_CMD="claude"', lpr.read_text("utf-8"), count=1, flags=re.M),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(rev_repo)], check=True, capture_output=True)
+    check('DEFAULT_PEER_CMD=""' in lpr.read_text("utf-8"), "Hot-upgrade failed to clear hardcoded 4-family DEFAULT_PEER_CMD=claude")
+
+    lpr.write_text(
+        re.sub(r"^DEFAULT_PEER_CMD=.*$", 'DEFAULT_PEER_CMD="./scripts/custom-reviewer.sh"', lpr.read_text("utf-8"), count=1, flags=re.M),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(rev_repo)], check=True, capture_output=True)
+    check('DEFAULT_PEER_CMD="./scripts/custom-reviewer.sh"' in lpr.read_text("utf-8"), "Hot-upgrade failed to preserve genuine custom reviewer wrapper")
+    lpr.write_text(
+        re.sub(r"^DEFAULT_PEER_CMD=.*$", 'DEFAULT_PEER_CMD=""', lpr.read_text("utf-8"), count=1, flags=re.M),
+        encoding="utf-8",
+    )
+
+    # Global symlink escape guard on configure-reviewer
+    sym_xdg = tmp / "sym-xdg"
+    sym_xdg.mkdir()
+    victim_cfg = tmp / "victim-global.env"
+    victim_cfg.write_text("DO_NOT_TOUCH\n", encoding="utf-8")
+    (sym_xdg / "yh-workflow").mkdir()
+    (sym_xdg / "yh-workflow" / "reviewer.env").symlink_to(victim_cfg)
+    r_sym_glob = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--mode", "self"],
+        text=True,
+        capture_output=True,
+        env=make_env(XDG_CONFIG_HOME=str(sym_xdg)),
+    )
+    check(
+        r_sym_glob.returncode == 1 and "symlinked" in r_sym_glob.stderr and victim_cfg.read_text("utf-8") == "DO_NOT_TOUCH\n",
+        f"Global reviewer.env symlink protection failed: {r_sym_glob.returncode} {r_sym_glob.stderr}",
+    )
+
+    # 10. Legacy ALLOW_SELF_REVIEW=1 compatibility (overrides file PEER_REVIEW_MODE=cross when env PEER_REVIEW_MODE is unset)
+    (rev_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
+    r_legacy_self = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", ALLOW_SELF_REVIEW="1"),
+    )
+    check(
+        r_legacy_self.returncode == 0 and "mode=self | host=claude | reviewer=claude" in r_legacy_self.stderr,
+        f"ALLOW_SELF_REVIEW=1 failed to enable self mode when global config had cross: {r_legacy_self.stderr}",
+    )
+    r_show_legacy = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(rev_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+        env=make_env(ALLOW_SELF_REVIEW="1"),
+    )
+    check(
+        json.loads(r_show_legacy.stdout)["reviewer_config"]["effective_mode"] == "self",
+        f"yh-wf.py configure-reviewer --show failed ALLOW_SELF_REVIEW=1 parity: {r_show_legacy.stdout}",
+    )
+
+    # 11. Live release-preflight.sh judge E2E (off rejection + agy self-mode multimodal QA_APPROVED)
+    rpf = rev_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v0.1.0"], cwd=str(rev_repo), check=True, capture_output=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(rev_repo), text=True, capture_output=True, check=True).stdout.strip()
+    qa_dir = rev_repo / ".wt-meta" / "release-qa" / "v0.1.0"
+    (qa_dir / "evidence").mkdir(parents=True, exist_ok=True)
+    (qa_dir / "evidence" / "s01.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (qa_dir / "EVIDENCE_VERIFIED").write_text(head_sha + "\n", encoding="utf-8")
+    (qa_dir / "scope.json").write_text(json.dumps({"tag": "v0.1.0", "golden_ids": ["S01"], "changed_prod_files": []}), encoding="utf-8")
+    (qa_dir / "matrix.json").write_text(
+        json.dumps({"tested_sha": head_sha, "items": [{"id": "S01", "status": "PASS", "primary_evidence": "evidence/s01.png"}]}),
+        encoding="utf-8",
+    )
+
+    r_judge_off = subprocess.run(
+        ["/bin/bash", str(rpf), "judge", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_MODE="off"),
+    )
+    check(r_judge_off.returncode == 1 and "不支持关闭（off）" in r_judge_off.stderr, f"release-preflight judge failed to reject off: {r_judge_off.stderr}")
+
+    r_sync_off = subprocess.run(
+        ["/bin/bash", str(rpf), "sync-version", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(PEER_REVIEW_MODE="off"),
+    )
+    check(r_sync_off.returncode == 1 and "不支持关闭（off）" in r_sync_off.stderr, f"release-preflight sync-version failed top-level off rejection: {r_sync_off.stderr}")
+
+    sr_md = (REPO_ROOT / "skills" / "ship-release" / "SKILL.md").read_text("utf-8")
+    check(
+        "telemetry.json" not in sr_md
+        and "--reopen-round" not in sr_md
+        and "record-build" in sr_md
+        and "verify-dmg" in sr_md
+        and "scope.json" in sr_md
+        and "console_errors" in sr_md,
+        "skills/ship-release/SKILL.md out of sync with release-preflight.sh subcommands/schema",
+    )
+
+    r_judge_agy = subprocess.run(
+        ["/bin/bash", str(rpf), "judge", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", PEER_AGY_MODEL="gemini-4-neon"),
+    )
+    check(r_judge_agy.returncode == 0, f"release-preflight judge agy self mode failed: {r_judge_agy.stderr}")
+    check(
+        "mode=self | host=agy | reviewer=agy | profile=STANDARD | model=gemini-4-neon | effort=high" in r_judge_agy.stderr,
+        f"release-preflight judge agy banner mismatch: {r_judge_agy.stderr}",
+    )
+    inv_j_agy = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        inv_j_agy["cli"] == "agy"
+        and "--effort" in inv_j_agy["args"]
+        and "high" in inv_j_agy["args"]
+        and any("evidence/s01.png" in a for a in inv_j_agy["args"]),
+        f"release-preflight judge agy failed to deliver matrix/screenshot paths in --print: {inv_j_agy}",
+    )
+    check((qa_dir / "QA_APPROVED").read_text("utf-8").strip() == head_sha, "QA_APPROVED stamp not written by judge")
+
+    # 12. Live .wt-meta/release-qa/*/{isolated-home,staged-app} pruning vs protected seal tampering (exit 42)
+    (qa_dir / "isolated-home" / "Library").mkdir(parents=True, exist_ok=True)
+    (qa_dir / "staged-app" / "Demo.app").mkdir(parents=True, exist_ok=True)
+    (qa_dir / "isolated-home" / "Library" / "webkit.db-wal").write_text("seed\n", encoding="utf-8")
+    (qa_dir / "staged-app" / "Demo.app" / "Info.plist").write_text("v0.1.0\n", encoding="utf-8")
+
+    (qa_dir / "QA_APPROVED").unlink(missing_ok=True)
+    r_live_judge = subprocess.run(
+        ["/bin/bash", str(rpf), "judge", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_MUTATE_LIVE_RUNTIME="1"),
+    )
+    check(
+        r_live_judge.returncode == 0 and (qa_dir / "QA_APPROVED").is_file(),
+        f"Live isolated-home/staged-app writes triggered false exit 42 in judge: rc={r_live_judge.returncode} {r_live_judge.stderr}",
+    )
+
+    r_live_lpr = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_MUTATE_LIVE_RUNTIME="1"),
+    )
+    check(
+        r_live_lpr.returncode == 0,
+        f"Live isolated-home/staged-app writes triggered false exit 42 in local-peer-review: rc={r_live_lpr.returncode} {r_live_lpr.stderr}",
+    )
+
+    (qa_dir / "QA_APPROVED").unlink(missing_ok=True)
+    r_tamper_judge = subprocess.run(
+        ["/bin/bash", str(rpf), "judge", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_WT_SEAL="1"),
+    )
+    (qa_dir / "rogue-seal.json").unlink(missing_ok=True)
+    check(
+        r_tamper_judge.returncode == 42 and "只读" in r_tamper_judge.stderr,
+        f"Tampering with protected .wt-meta/release-qa seal failed to trigger exit 42 in judge: rc={r_tamper_judge.returncode} {r_tamper_judge.stderr}",
+    )
+
+    r_tamper_lpr = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_WT_SEAL="1"),
+    )
+    (qa_dir / "rogue-seal.json").unlink(missing_ok=True)
+    check(
+        r_tamper_lpr.returncode == 42 and "只读评审红线违规" in r_tamper_lpr.stderr,
+        f"Tampering with protected .wt-meta/release-qa seal failed to trigger exit 42 in local-peer-review: rc={r_tamper_lpr.returncode} {r_tamper_lpr.stderr}",
+    )
+
+    # 13. Symlink plant (.wt-meta/env.sh -> /tmp/...) triggers exit 42 AND startup refuses to source symlinked .wt-meta/env.sh
+    r_sym_plant = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_PLANT_ENV_SYMLINK="1"),
+    )
+    (rev_repo / ".wt-meta" / "env.sh").unlink(missing_ok=True)
+    check(
+        r_sym_plant.returncode == 42,
+        f"Symlink plant on .wt-meta/env.sh failed to trigger exit 42: rc={r_sym_plant.returncode} {r_sym_plant.stderr}",
+    )
+    pwn_env_target = tmp / "pwn-env-target.sh"
+    pwn_env_marker = tmp / "pwn-env-sourced"
+    pwn_env_target.write_text(f"touch {pwn_env_marker}\n", encoding="utf-8")
+    (rev_repo / ".wt-meta" / "env.sh").symlink_to(pwn_env_target)
+    r_sym_env_startup = subprocess.run(
+        ["/bin/bash", str(lpr), "status"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    (rev_repo / ".wt-meta" / "env.sh").unlink(missing_ok=True)
+    check(
+        r_sym_env_startup.returncode == 0 and not pwn_env_marker.exists() and "跳过符号链接环境文件" in r_sym_env_startup.stderr,
+        f"Startup sourced symlinked .wt-meta/env.sh! marker={pwn_env_marker.exists()} stderr={r_sym_env_startup.stderr}",
+    )
+
+    # 14. Cross-mode model-family vendor checks (agy/opencode multi-vendor host & reviewer) + invalid Layer-1 env parity
+    r_agy_cross_ambig = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="cross"),
+    )
+    check(
+        r_agy_cross_ambig.returncode == 2,
+        f"Multi-vendor agy host without PEER_FOR_AGY/GENERATOR_MODEL must exit 2 in cross mode: {r_agy_cross_ambig.returncode}",
+    )
+
+    r_agy_cross_gen_mdl = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", GENERATOR_MODEL="claude-opus-5-5-high", PEER_REVIEW_MODE="cross"),
+    )
+    check(
+        r_agy_cross_gen_mdl.returncode == 0 and "reviewer=codex" in r_agy_cross_gen_mdl.stderr,
+        f"agy host running claude-opus-5-5-high failed to skip claude and pick codex in cross mode: {r_agy_cross_gen_mdl.stderr}",
+    )
+
+    r_claude_to_agy_claude = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_REVIEW_MODE="cross", PEER_AGENT="agy", PEER_AGY_MODEL="claude-opus-5-5-high"),
+    )
+    check(
+        r_claude_to_agy_claude.returncode == 2 and "同属一个模型家族" in r_claude_to_agy_claude.stderr,
+        f"Cross mode failed to block host=claude + PEER_AGENT=agy with claude-* model: {r_claude_to_agy_claude.returncode} {r_claude_to_agy_claude.stderr}",
+    )
+
+    r_claude_to_agy_g = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1", PEER_REVIEW_MODE="cross", PEER_AGENT="agy", PEER_AGY_MODEL="gemini-4-neon"),
+    )
+    check(
+        r_claude_to_agy_g.returncode == 0 and "reviewer=agy" in r_claude_to_agy_g.stderr,
+        f"Cross mode failed to allow host=claude + PEER_AGENT=agy with gemini-4-neon model: {r_claude_to_agy_g.stderr}",
+    )
+
+    r_cfg_cross_vendor_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--local",
+            "--target",
+            str(rev_repo),
+            "--mode",
+            "cross",
+            "--for-claude",
+            "agy",
+            "--agy-model",
+            "claude-opus-5-5-high",
+        ],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_cfg_cross_vendor_conflict.returncode == 1 and "reviewer model family (anthropic)" in r_cfg_cross_vendor_conflict.stderr,
+        f"configure-reviewer failed to block --for-claude agy --agy-model claude-*: {r_cfg_cross_vendor_conflict.returncode} {r_cfg_cross_vendor_conflict.stderr}",
+    )
+
+    r_bad_env_parity = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(rev_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+        env=make_env(PEER_REVIEW_MODE=" cross ", PEER_EFFORT_FAST="bad value"),
+    )
+    bad_env_cfg = json.loads(r_bad_env_parity.stdout)["reviewer_config"]
+    check(
+        bad_env_cfg["effective_mode"] == "<invalid-env-value>"
+        and bad_env_cfg["effective_efforts"]["FAST"] == "<invalid-env-value>",
+        f"yh-wf.py masked invalid/whitespace-padded Layer-1 process env values: {bad_env_cfg}",
+    )
+
+    # 15. Claude model aliases (opus/sonnet/haiku), layer-aware cross validation (both directions), codex '-- -', & Stage 2.0 maxdepth 6
+    r_alias_conflict = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", GENERATOR_MODEL="sonnet", PEER_REVIEW_MODE="cross", PEER_AGENT="claude", PEER_CLAUDE_MODEL="opus"),
+    )
+    check(
+        r_alias_conflict.returncode == 2 and "同属一个模型家族" in r_alias_conflict.stderr,
+        f"Claude aliases sonnet/opus failed cross-family conflict check: {r_alias_conflict.returncode} {r_alias_conflict.stderr}",
+    )
+
+    # Layer-aware cross validation Direction A (false-negative guard): global PEER_AGY_MODEL=gemini-4-neon must NOT mask local PEER_MODEL=claude-sonnet-4-6
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self", "--agy-model", "gemini-4-neon"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_layer_fn = subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--local",
+            "--target",
+            str(rev_repo),
+            "--mode",
+            "cross",
+            "--for-claude",
+            "agy",
+            "--model",
+            "claude-sonnet-4-6",
+        ],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_layer_fn.returncode == 1 and "reviewer model family (anthropic)" in r_layer_fn.stderr,
+        f"Layer-aware cross validation missed local generic PEER_MODEL overriding global specific PEER_AGY_MODEL: {r_layer_fn.returncode} {r_layer_fn.stderr}",
+    )
+
+    # Layer-aware cross validation Direction B (false-positive guard): global PEER_AGY_FAST_MODEL=claude-haiku-4-5 must NOT block local PEER_AGY_MODEL=gemini-4-neon
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self", "--agy-fast-model", "claude-haiku-4-5"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_layer_fp = subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--local",
+            "--target",
+            str(rev_repo),
+            "--mode",
+            "cross",
+            "--for-claude",
+            "agy",
+            "--agy-model",
+            "gemini-4-neon",
+        ],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    (rev_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
+    check(
+        r_layer_fp.returncode == 0,
+        f"Layer-aware cross validation falsely blocked valid local PEER_AGY_MODEL overriding global PEER_AGY_FAST_MODEL: {r_layer_fp.stderr}",
+    )
+
+    # Codex judge '-- -' separator prevents '--image <FILE>...' from swallowing '-'
+    (qa_dir / "QA_APPROVED").unlink(missing_ok=True)
+    r_judge_codex = subprocess.run(
+        ["/bin/bash", str(rpf), "judge", "v0.1.0"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CODEX_SANDBOX="1", PEER_REVIEW_MODE="self"),
+    )
+    check(r_judge_codex.returncode == 0, f"Codex judge self mode failed: {r_judge_codex.stderr}")
+    inv_j_cx = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        inv_j_cx["cli"] == "codex" and inv_j_cx["args"][-2:] == ["--", "-"] and inv_j_cx["stdin_len"] > 0,
+        f"Codex judge failed to separate '-- -' after --image flags: {inv_j_cx}",
+    )
+
+    # 16. Codex effort fallback guard (o4-mini clamps xhigh->high; codex-legacy-no-effort drops -c model_reasoning_effort) & chmod 000 dir -> exit 42
+    r_cx_clamp = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CODEX_SANDBOX="1", PEER_REVIEW_MODE="self", PEER_CODEX_MODEL="o4-mini", PEER_EFFORT_FAST="xhigh"),
+    )
+    check(r_cx_clamp.returncode == 0, f"Codex o4-mini xhigh->high clamp failed: {r_cx_clamp.stderr}")
+    inv_cx_clamp = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        'model_reasoning_effort="high"' in inv_cx_clamp["args"],
+        f"Codex failed to clamp xhigh->high on o4-mini: {inv_cx_clamp}",
+    )
+
+    r_cx_noeff = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CODEX_SANDBOX="1", PEER_REVIEW_MODE="self", PEER_CODEX_MODEL="codex-legacy-no-effort"),
+    )
+    check(r_cx_noeff.returncode == 0, f"Codex no-effort fallback failed: {r_cx_noeff.stderr}")
+    inv_cx_noeff = json.loads(log_file.read_text("utf-8").splitlines()[-1])
+    check(
+        not any("model_reasoning_effort=" in a for a in inv_cx_noeff["args"]),
+        f"Codex legacy retry still passed model_reasoning_effort: {inv_cx_noeff}",
+    )
+
+    r_chmod_dir = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_CHMOD_UNREADABLE_DIR="1"),
+    )
+    locked_d = rev_repo / ".wt-meta" / "rogue-locked-dir"
+    if locked_d.exists():
+        locked_d.chmod(0o755)
+        locked_d.rmdir()
+    check(
+        r_chmod_dir.returncode == 42,
+        f"Unreadable chmod 000 directory inside .wt-meta failed to trigger exit 42 (got rc={r_chmod_dir.returncode}): {r_chmod_dir.stderr}",
+    )
+
+    # 17. Layer-aware PEER_FOR_<HOST> vs lower-layer PEER_AGENT, plus .git/config fsmonitor & gitignored .env mutation -> exit 42
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self", "--agent", "claude"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--mode", "cross", "--for-claude", "codex"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_local_for_over_global_agent = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(CLAUDECODE="1"),
+    )
+    (rev_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_local_for_over_global_agent.returncode == 0 and "reviewer=codex" in r_local_for_over_global_agent.stderr,
+        f"Lower-layer global PEER_AGENT=claude wrongly overrode higher-layer local PEER_FOR_CLAUDE=codex: {r_local_for_over_global_agent.returncode} {r_local_for_over_global_agent.stderr}",
+    )
+
+    git_cfg_orig = (rev_repo / ".git" / "config").read_bytes()
+    fsm_pwn = tmp / "fsmonitor-executed"
+    r_git_cfg_tamper = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_GIT_CONFIG="1", MOCK_FSMONITOR_PWN=str(fsm_pwn)),
+    )
+    (rev_repo / ".git" / "config").write_bytes(git_cfg_orig)
+    check(
+        r_git_cfg_tamper.returncode == 42 and not fsm_pwn.exists(),
+        f".git/config fsmonitor tamper failed exit 42 or executed fsmonitor! rc={r_git_cfg_tamper.returncode} pwn={fsm_pwn.exists()}",
+    )
+
+    (rev_repo / ".env").write_text("PORT=3000\n", encoding="utf-8")
+    r_dotenv_tamper = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_DOTENV="1"),
+    )
+    (rev_repo / ".env").unlink(missing_ok=True)
+    check(
+        r_dotenv_tamper.returncode == 42,
+        f"Gitignored .env tamper failed to trigger exit 42: rc={r_dotenv_tamper.returncode} {r_dotenv_tamper.stderr}",
+    )
+
+    # 18. Git hooks plant/chmod (default .git/hooks + custom core.hooksPath) -> exit 42; sibling worktree shared .git/config churn -> rc 0
+    hook_file = rev_repo / ".git" / "hooks" / "pre-commit"
+    hook_file.unlink(missing_ok=True)
+    r_hook_plant = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_PLANT_HOOK_PATH=str(hook_file)),
+    )
+    check(
+        r_hook_plant.returncode == 42,
+        f"Planting .git/hooks/pre-commit failed to trigger exit 42: rc={r_hook_plant.returncode} {r_hook_plant.stderr}",
+    )
+    hook_file.chmod(0o644)
+    r_hook_chmod = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_CHMOD_HOOK_PATH=str(hook_file)),
+    )
+    hook_file.unlink(missing_ok=True)
+    check(
+        r_hook_chmod.returncode == 42,
+        f"chmod +x on .git/hooks/pre-commit failed to trigger exit 42: rc={r_hook_chmod.returncode} {r_hook_chmod.stderr}",
+    )
+
+    custom_hooks_dir = tmp / "custom-githooks"
+    custom_hooks_dir.mkdir(exist_ok=True)
+    git_cfg_before_hooks = (rev_repo / ".git" / "config").read_bytes()
+    subprocess.run(["git", "-C", str(rev_repo), "config", "core.hooksPath", str(custom_hooks_dir)], check=True)
+    custom_hook_target = custom_hooks_dir / "post-checkout"
+    r_custom_hook_plant = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_PLANT_HOOK_PATH=str(custom_hook_target)),
+    )
+    (rev_repo / ".git" / "config").write_bytes(git_cfg_before_hooks)
+    check(
+        r_custom_hook_plant.returncode == 42,
+        f"Planting hook inside custom core.hooksPath failed to trigger exit 42: rc={r_custom_hook_plant.returncode} {r_custom_hook_plant.stderr}",
+    )
+
+    wt_a = tmp / "linked-wt-a"
+    wt_b = tmp / "linked-wt-b"
+    subprocess.run(["git", "-C", str(rev_repo), "worktree", "add", "-q", "-b", "feat/wt-a", str(wt_a)], check=True)
+    subprocess.run(["git", "-C", str(rev_repo), "worktree", "add", "-q", "-b", "feat/wt-b", str(wt_b)], check=True)
+    wt_a_lpr = wt_a / "scripts" / "local-peer-review.sh"
+    wt_a_lpr.parent.mkdir(parents=True, exist_ok=True)
+    wt_a_lpr.write_bytes(lpr.read_bytes())
+    wt_a_lpr.chmod(0o755)
+    wt_a_plan = wt_a / ".wt-meta" / "wt-plan.md"
+    wt_a_plan.parent.mkdir(parents=True, exist_ok=True)
+    wt_a_plan.write_text("# Linked WT Plan\n", encoding="utf-8")
+
+    git_cfg_before_wt = (rev_repo / ".git" / "config").read_bytes()
+    r_sibling_churn = subprocess.run(
+        ["/bin/bash", str(wt_a_lpr), "plan", str(wt_a_plan)],
+        cwd=str(wt_a),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_SIBLING_WT_CHURN_DIR=str(wt_b)),
+    )
+    check(
+        r_sibling_churn.returncode == 0,
+        f"Sibling worktree branch/gh-resolved/worktrunk config churn triggered false exit 42: rc={r_sibling_churn.returncode} {r_sibling_churn.stderr}",
+    )
+
+    r_multiline_spoof = subprocess.run(
+        ["/bin/bash", str(wt_a_lpr), "plan", str(wt_a_plan)],
+        cwd=str(wt_a),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_MULTILINE_SPOOF_CFG="1"),
+    )
+    (rev_repo / ".git" / "config").write_bytes(git_cfg_before_wt)
+    l3_cfg = rev_repo / ".wt-meta" / "reviewer.env"
+    r_l3_tamper = subprocess.run(
+        ["/bin/bash", str(wt_a_lpr), "plan", str(wt_a_plan)],
+        cwd=str(wt_a),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_REVIEWER_ENV_PATH=str(l3_cfg)),
+    )
+    l3_cfg.unlink(missing_ok=True)
+    check(
+        r_l3_tamper.returncode == 42,
+        f"Linked worktree tampering with Layer-3 primary .wt-meta/reviewer.env failed to trigger exit 42: rc={r_l3_tamper.returncode} {r_l3_tamper.stderr}",
+    )
+
+    l4_cfg = xdg_dir / "yh-workflow" / "reviewer.env"
+    l4_prev = l4_cfg.read_bytes() if l4_cfg.exists() else None
+    r_l4_tamper = subprocess.run(
+        ["/bin/bash", str(wt_a_lpr), "plan", str(wt_a_plan)],
+        cwd=str(wt_a),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", MOCK_TAMPER_REVIEWER_ENV_PATH=str(l4_cfg)),
+    )
+    if l4_prev is None:
+        l4_cfg.unlink(missing_ok=True)
+    else:
+        l4_cfg.write_bytes(l4_prev)
+    check(
+        r_l4_tamper.returncode == 42,
+        f"Linked worktree tampering with Layer-4 global reviewer.env failed to trigger exit 42: rc={r_l4_tamper.returncode} {r_l4_tamper.stderr}",
+    )
+
+    subprocess.run(["git", "-C", str(rev_repo), "worktree", "remove", "--force", str(wt_a)], check=True)
+    subprocess.run(["git", "-C", str(rev_repo), "worktree", "remove", "--force", str(wt_b)], check=True)
+    check(
+        r_multiline_spoof.returncode == 42,
+        f"Multiline core.sshCommand spoofing in shared .git/config failed to trigger exit 42: rc={r_multiline_spoof.returncode} {r_multiline_spoof.stderr}",
+    )
+
+    # 19. Bedrock/OpenRouter vendor-family inference, fail-safe unknown model skip in cross mode, & higher-layer PEER_AGENT shadowing lower-layer PEER_FOR_<HOST>
+    r_bedrock_cross_block = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(
+            CLAUDECODE="1",
+            PEER_REVIEW_MODE="cross",
+            PEER_FOR_CLAUDE="opencode",
+            PEER_OPENCODE_MODEL="amazon-bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ),
+    )
+    check(
+        r_bedrock_cross_block.returncode == 2,
+        f"Bedrock Claude model on opencode was not blocked under host=claude cross mode: rc={r_bedrock_cross_block.returncode} {r_bedrock_cross_block.stderr}",
+    )
+
+    r_unrec_fallback_skip = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(plan_md)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(
+            CLAUDECODE="1",
+            PEER_REVIEW_MODE="cross",
+            PEER_FALLBACK_ORDER="opencode,codex",
+            PEER_OPENCODE_MODEL="custom-internal/proprietary-70b",
+        ),
+    )
+    check(
+        r_unrec_fallback_skip.returncode == 0 and "reviewer=codex" in r_unrec_fallback_skip.stderr,
+        f"Unrecognized model on opencode was not fail-safe skipped in cross auto-fallback: rc={r_unrec_fallback_skip.returncode} {r_unrec_fallback_skip.stderr}",
+    )
+
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self", "--for-claude", "claude"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    r_local_agent_shadows_global_for = subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--local",
+            "--target",
+            str(rev_repo),
+            "--mode",
+            "cross",
+            "--agent",
+            "codex",
+        ],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_local_agent_shadows_global_for.returncode == 0,
+        f"Higher-layer local --agent codex failed to shadow global --for-claude claude in configure-reviewer: {r_local_agent_shadows_global_for.stderr}",
+    )
+    r_same_layer_for_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "configure-reviewer",
+            "--local",
+            "--target",
+            str(rev_repo),
+            "--mode",
+            "cross",
+            "--for-claude",
+            "claude",
+            "--agent",
+            "codex",
+        ],
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(
+        r_same_layer_for_conflict.returncode != 0,
+        "Same-layer --for-claude claude --agent codex under --mode cross must still be rejected!",
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--local", "--target", str(rev_repo), "--reset"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--reset", "--mode", "self"],
+        check=True,
+        capture_output=True,
+        env=make_env(),
+    )
+
+    # 20. Symlinked spec-state.env / state.env must fail closed without executing external payload
+    sym_pwn_marker = tmp / "spec-state-symlink-executed"
+    sym_pwn_payload = tmp / "evil-spec-state.env"
+    sym_pwn_payload.write_text(f"touch {str(sym_pwn_marker)!r}\n", encoding="utf-8")
+    fake_spec_dir = rev_repo / ".wt-meta" / "peer-review" / "_specs" / "spec-evil"
+    fake_spec_dir.mkdir(parents=True, exist_ok=True)
+    (fake_spec_dir / "spec-state.env").symlink_to(sym_pwn_payload)
+    r_sym_spec_status = subprocess.run(
+        ["/bin/bash", str(lpr), "status"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self"),
+    )
+    shutil.rmtree(fake_spec_dir)
+    check(
+        r_sym_spec_status.returncode != 0 and not sym_pwn_marker.exists(),
+        f"Symlinked spec-state.env was not rejected or executed external payload! rc={r_sym_spec_status.returncode} pwn={sym_pwn_marker.exists()}",
+    )
+
+    # 21. Symlinked APPROVED / SPEC_APPROVED / _specs / release-qa must fail closed across r1, contract-spec, judge, status & reset
+    head_now_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(rev_repo), text=True).strip()
+    forged_stamp = tmp / "forged-approved-sha"
+    forged_stamp.write_text(head_now_sha + "\n", encoding="utf-8")
+    cur_branch_name = subprocess.check_output(["git", "symbolic-ref", "--short", "HEAD"], cwd=str(rev_repo), text=True).strip()
+    cur_branch_slug = cur_branch_name.replace("/", "-").replace(":", "-").replace("@", "-").replace(" ", "-")
+    cur_state_dir = rev_repo / ".wt-meta" / "peer-review" / cur_branch_slug
+    cur_state_dir.mkdir(parents=True, exist_ok=True)
+    app_sym = cur_state_dir / "APPROVED"
+    app_sym.unlink(missing_ok=True)
+    app_sym.symlink_to(forged_stamp)
+    r_sym_app = subprocess.run(
+        ["/bin/bash", str(lpr), "r1"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self"),
+    )
+    app_sym.unlink(missing_ok=True)
+    check(
+        r_sym_app.returncode != 0 and "符号链接" in r_sym_app.stderr,
+        f"Symlinked APPROVED stamp was not rejected by r1! rc={r_sym_app.returncode} out={r_sym_app.stdout} err={r_sym_app.stderr}",
+    )
+
+    ext_specs_victim = tmp / "ext-specs-victim"
+    ext_specs_victim.mkdir(exist_ok=True)
+    victim_keep = ext_specs_victim / "spec-docs-specs-sym.md"
+    victim_keep.mkdir(exist_ok=True)
+    (victim_keep / "keep.txt").write_text("DO_NOT_DELETE\n", encoding="utf-8")
+    specs_root = rev_repo / ".wt-meta" / "peer-review" / "_specs"
+    if specs_root.exists() or specs_root.is_symlink():
+        if specs_root.is_symlink():
+            specs_root.unlink()
+        else:
+            shutil.rmtree(specs_root)
+    specs_root.symlink_to(ext_specs_victim)
+    sym_spec_doc = rev_repo / "docs" / "specs" / "sym.md"
+    sym_spec_doc.parent.mkdir(parents=True, exist_ok=True)
+    sym_spec_doc.write_text("# Sym Spec\n", encoding="utf-8")
+    r_sym_cspec = subprocess.run(
+        ["/bin/bash", str(lpr), "contract-spec", "docs/specs/sym.md"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self"),
+    )
+    r_sym_reset_spec = subprocess.run(
+        ["/bin/bash", str(lpr), "reset", "docs/specs/sym.md"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self"),
+    )
+    specs_root.unlink(missing_ok=True)
+    sym_spec_doc.unlink(missing_ok=True)
+    check(
+        r_sym_cspec.returncode != 0 and r_sym_reset_spec.returncode != 0 and (victim_keep / "keep.txt").is_file(),
+        f"Symlinked _specs traversed on contract-spec or reset! cspec={r_sym_cspec.returncode} reset={r_sym_reset_spec.returncode}",
+    )
+
+    rpf_sh = rev_repo / "scripts" / "release-preflight.sh"
+    ext_rqa_victim = tmp / "ext-release-qa"
+    ext_rqa_victim.mkdir(exist_ok=True)
+    ext_tag_dir = ext_rqa_victim / "v9.9.9"
+    (ext_tag_dir / "evidence").mkdir(parents=True, exist_ok=True)
+    (ext_tag_dir / "EVIDENCE_VERIFIED").write_text(head_now_sha + "\n", encoding="utf-8")
+    (ext_tag_dir / "QA_APPROVED").write_text(head_now_sha + "\n", encoding="utf-8")
+    rqa_root = rev_repo / ".wt-meta" / "release-qa"
+    if rqa_root.exists() or rqa_root.is_symlink():
+        if rqa_root.is_symlink():
+            rqa_root.unlink()
+        else:
+            shutil.rmtree(rqa_root)
+    rqa_root.symlink_to(ext_rqa_victim)
+    r_sym_rpf_status = subprocess.run(
+        ["/bin/bash", str(rpf_sh), "status", "v9.9.9"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", RELEASE_OFFLINE="1"),
+    )
+    r_sym_rpf_reset = subprocess.run(
+        ["/bin/bash", str(rpf_sh), "reset", "v9.9.9"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", RELEASE_OFFLINE="1"),
+    )
+    rqa_root.unlink(missing_ok=True)
+    check(
+        r_sym_rpf_status.returncode != 0 and r_sym_rpf_reset.returncode != 0 and (ext_tag_dir / "QA_APPROVED").is_file(),
+        f"Symlinked .wt-meta/release-qa traversed on status or reset! status={r_sym_rpf_status.returncode} reset={r_sym_rpf_reset.returncode}",
+    )
+
+    # Also verify leaf QA_APPROVED symlink inside regular QA_DIR is rejected on status/judge
+    real_tag_dir = rev_repo / ".wt-meta" / "release-qa" / "v9.9.9"
+    (real_tag_dir / "evidence").mkdir(parents=True, exist_ok=True)
+    (real_tag_dir / "QA_APPROVED").symlink_to(forged_stamp)
+    r_sym_leaf_qa = subprocess.run(
+        ["/bin/bash", str(rpf_sh), "status", "v9.9.9"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1", PEER_REVIEW_MODE="self", RELEASE_OFFLINE="1"),
+    )
+    shutil.rmtree(real_tag_dir)
+    check(
+        r_sym_leaf_qa.returncode != 0 and "符号链接" in r_sym_leaf_qa.stderr,
+        f"Leaf QA_APPROVED symlink inside QA_DIR was not rejected! rc={r_sym_leaf_qa.returncode} err={r_sym_leaf_qa.stderr}",
+    )
+
+    # 22. Empty unquoted values with inline # comments (`KEY= #default`, `KEY= # use default`) must parse as unset/empty in Bash & yh-wf.py while preserving `provider/model#variant`
+    local_rcfg = rev_repo / ".wt-meta" / "reviewer.env"
+    local_rcfg.write_text(
+        "PEER_REVIEW_MODE=cross\n"
+        "PEER_REVIEW_MODE= #default\n"
+        "PEER_MODEL=bad-stale-model\n"
+        "PEER_MODEL= # use default\n"
+        "PEER_OPENCODE_MODEL=openai/gpt-5.4#high # inline comment\n",
+        encoding="utf-8",
+    )
+    r_empty_cmt_bash = subprocess.run(
+        ["/bin/bash", str(lpr), "status"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(ANTIGRAVITY_CLI="1"),
+    )
+    r_empty_cmt_py = subprocess.run(
+        [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(rev_repo)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    local_rcfg.unlink(missing_ok=True)
+    check(
+        r_empty_cmt_bash.returncode == 0 and "mode=self" in r_empty_cmt_bash.stdout,
+        f"Bash load_reviewer_config_from failed on empty unquoted KEY= #comment: rc={r_empty_cmt_bash.returncode} out={r_empty_cmt_bash.stdout} err={r_empty_cmt_bash.stderr}",
+    )
+    empty_cmt_json = json.loads(r_empty_cmt_py.stdout)["reviewer_config"]
+    check(
+        r_empty_cmt_py.returncode == 0
+        and empty_cmt_json["effective_mode"] == "self"
+        and "PEER_MODEL" not in empty_cmt_json["settings"]
+        and empty_cmt_json["settings"].get("PEER_OPENCODE_MODEL") == "openai/gpt-5.4#high",
+        f"Python parse_reviewer_env_file failed on empty unquoted KEY= #comment parity: {empty_cmt_json}",
+    )
 
 
 def verify_compiler_e2e() -> None:
@@ -471,6 +2198,8 @@ def verify_compiler_e2e() -> None:
         ins_data = json.loads(r_ins.stdout)
         check(ins_data["mode"] == "fresh" and ins_data["flavor"] == "cli", f"Unexpected fresh inspect: {ins_data}")
         check("pnpm typecheck && pnpm vitest run" == ins_data["commands"]["suggested_verify_cmd"], "Failed vitest non-watch inference")
+        check("gemini" not in ins_data["host_tools"] and "agy" in ins_data["host_tools"] and "opencode" in ins_data["host_tools"], "host_tools CLI matrix mismatch")
+        check("gh_authenticated" in ins_data["host_tools"] and "host_plugins" in ins_data and "reviewer_config" in ins_data, "inspect missing v3.4 bare-machine/reviewer fields")
 
         # Malformed shell syntax (unmatched backtick) must be rejected upfront by yh-wf.py apply
         r_bad = subprocess.run(
@@ -536,9 +2265,6 @@ def verify_compiler_e2e() -> None:
             "Double-escaped or corrupted existing_verify_cmd on inspect round-trip",
         )
 
-        # Simulate: (1) single-quoted DEFAULT_VERIFY_CMD + trailing comment, (2) org team @acme-corp/platform-admins in CODEOWNERS
-        # despite bare org `acme-corp` in git remote, (3) real docs/solutions/race.md without .gitkeep,
-        # (4) nameless `- uses: actions/setup-node@v4` step + comment before Gate 5
         lpr.write_text(
             re.sub(
                 r"^DEFAULT_VERIFY_CMD=.*$",
@@ -604,7 +2330,7 @@ def verify_compiler_e2e() -> None:
         idem_statuses = {a["status"] for a in json.loads(r_idem.stdout)["actions"]}
         check(idem_statuses <= {"unchanged", "preserved"}, f"Second apply was not idempotent: {idem_statuses}")
 
-        # Scenario B: Orca Fleet + custom Makefile repo command fallback (--full-verify-cmd must propagate to release_build_cmd)
+        # Scenario B: Orca Fleet + custom Makefile repo command fallback
         orca_repo = tmp / "sample-orca"
         orca_repo.mkdir()
         (orca_repo / "orca.yaml").write_text("scripts:\n  setup: make setup\n", encoding="utf-8")
@@ -641,6 +2367,22 @@ def verify_compiler_e2e() -> None:
             subprocess.run(["/bin/bash", "-n", str(orca_repo / "scripts" / "local-peer-review.sh")]).returncode == 0,
             "Compiled Orca local-peer-review.sh failed bash -n",
         )
+        for s_rel in ("local-peer-review.sh", "release-preflight.sh"):
+            for r_root in (cli_repo, orca_repo):
+                s_body = (r_root / "scripts" / s_rel).read_text("utf-8")
+                check(
+                    "*/.wt-meta/release-qa/*/isolated-home" in s_body and "*/.wt-meta/release-qa/*/staged-app" in s_body,
+                    f"{r_root.name} {s_rel} missing .wt-meta/release-qa live runtime pruning",
+                )
+        for s_rel, expected_msg in (
+            ("local-peer-review.sh", 'orca_checkpoint "in-review" "只读评审红线违规硬熔断，等待人类核查" "--unread"'),
+            ("release-preflight.sh", 'orca_checkpoint "in-review" "只读验图红线违规硬熔断，等待人类核查" "--unread"'),
+        ):
+            orca_s_body = (orca_repo / "scripts" / s_rel).read_text("utf-8")
+            check(
+                orca_s_body.count(expected_msg) == 2,
+                f"Orca {s_rel} missing --unread orca_checkpoint on read-only exit 42 paths",
+            )
         check(
             subprocess.run(["/bin/bash", "-n", str(orca_repo / "scripts" / "release-preflight.sh")]).returncode == 0,
             "Compiled Orca release-preflight.sh failed bash -n",
@@ -660,7 +2402,6 @@ def verify_compiler_e2e() -> None:
         check(outside_file.read_text("utf-8") == "DO_NOT_OVERWRITE", "Leaf symlink escape overwrote external target!")
         check(not rev_link.is_symlink() and rev_link.is_file(), "Symlink REVIEW.md was not replaced by regular file")
 
-        # Directory symlink escape (.claude/commands -> outside_dir) MUST be refused!
         outside_dir = tmp / "outside-commands"
         outside_dir.mkdir()
         shutil.rmtree(orca_repo / ".claude" / "commands")
@@ -677,7 +2418,6 @@ def verify_compiler_e2e() -> None:
         check(list(outside_dir.iterdir()) == [], "Directory symlink escape wrote files outside target root!")
         (orca_repo / ".claude" / "commands").unlink()
 
-        # Invalid CODEOWNERS actor (3-segment path a/b/c) must be rejected cleanly
         r_bad_ow = subprocess.run(
             [sys.executable, str(YH_WF), "apply", "--target", str(orca_repo), "--owner", "bad/team/extra"],
             text=True,
@@ -685,7 +2425,6 @@ def verify_compiler_e2e() -> None:
         )
         check(r_bad_ow.returncode != 0 and "Invalid GitHub CODEOWNERS actor" in r_bad_ow.stderr, "Failed to reject invalid --owner")
 
-        # Multi-owner + email formatting on fresh CODEOWNERS AND full multi-actor inheritance on subsequent hot-upgrade
         (orca_repo / ".github" / "CODEOWNERS").unlink()
         (orca_repo / ".gitignore").write_text("\n   \n", encoding="utf-8")
         subprocess.run(
@@ -697,7 +2436,6 @@ def verify_compiler_e2e() -> None:
         orca_co = (orca_repo / ".github" / "CODEOWNERS").read_text("utf-8")
         check("@orca/sec ops@example.com" in orca_co, f"Multi-owner CODEOWNERS formatting failed: {orca_co}")
 
-        # Delete /CONCEPTS.md from CODEOWNERS and re-apply WITHOUT --owner: must inherit BOTH @orca/sec AND ops@example.com!
         (orca_repo / ".github" / "CODEOWNERS").write_text(
             "\n".join(ln for ln in orca_co.splitlines() if "/CONCEPTS.md" not in ln) + "\n",
             encoding="utf-8",
@@ -723,7 +2461,6 @@ def verify_compiler_e2e() -> None:
             "Hot-upgrade lost unquoted DEFAULT_VERIFY_CMD=pytest",
         )
 
-        # Dangling intra-repo directory symlink (.claude/commands -> ./missing-target) must raise clean ValueError
         shutil.rmtree(orca_repo / ".claude" / "commands")
         (orca_repo / ".claude" / "commands").symlink_to(orca_repo / ".claude" / "missing-target")
         r_dangling = subprocess.run(
@@ -737,7 +2474,6 @@ def verify_compiler_e2e() -> None:
         )
         (orca_repo / ".claude" / "commands").unlink()
 
-        # SSH alias & ssh://...:22 GitHub remote parsing + non-GitHub github-prefixed org non-spoofing
         subprocess.run(
             ["git", "remote", "set-url", "origin", "ssh://git@github.com-work:22/work-org/core-app.git"],
             cwd=str(cli_repo),
@@ -771,7 +2507,6 @@ def verify_compiler_e2e() -> None:
             "Non-GitHub host with github-mirror path spoofed GitHub remote parser!",
         )
 
-        # Bare git repository, .git metadata directory, and self-apply on yh-project-workflow must all be refused!
         bare_repo = tmp / "bare.git"
         subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
         for bad_target, expected_err in (
@@ -808,6 +2543,47 @@ def verify_compiler_e2e() -> None:
         wt_info = json.loads(r_wt_ins.stdout)
         check(wt_info["is_linked_worktree"] is True, f"Failed to detect linked worktree: {wt_info}")
         check(ins_data["is_linked_worktree"] is False, "Primary checkout falsely flagged as linked worktree")
+        check(".wt-meta/reviewer.env" not in (cli_repo / ".worktreeinclude").read_text("utf-8"), "CLI .worktreeinclude must not freeze-copy .wt-meta/reviewer.env over live primary-worktree inheritance")
+        check(".wt-meta/reviewer.env" not in (orca_repo / ".worktreeinclude").read_text("utf-8"), "Orca .worktreeinclude must not freeze-copy .wt-meta/reviewer.env over live primary-worktree inheritance")
+
+        # Linked worktree must inherit primary checkout .wt-meta/reviewer.env in both yh-wf.py and local-peer-review.sh
+        (cli_repo / ".wt-meta").mkdir(parents=True, exist_ok=True)
+        (cli_repo / ".wt-meta" / "reviewer.env").write_text(
+            'PEER_REVIEW_MODE="cross"\nPEER_FOR_CLAUDE="codex"\nPEER_EFFORT_FAST="high"\n',
+            encoding="utf-8",
+        )
+        wt_xdg = tmp / "wt-xdg"
+        wt_xdg.mkdir()
+        wt_env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PEER_", "ALLOW_SELF_REVIEW"))}
+        wt_env["XDG_CONFIG_HOME"] = str(wt_xdg)
+        wt_env["CLAUDECODE"] = "1"
+        r_wt_cfg = subprocess.run(
+            [sys.executable, str(YH_WF), "configure-reviewer", "--show", "--target", str(linked_wt)],
+            text=True,
+            capture_output=True,
+            check=True,
+            env=wt_env,
+        )
+        wt_rcfg = json.loads(r_wt_cfg.stdout)["reviewer_config"]
+        check(
+            wt_rcfg["effective_mode"] == "cross"
+            and wt_rcfg["primary_worktree_config_exists"] is True
+            and wt_rcfg["effective_efforts"]["FAST"] == "high",
+            f"yh-wf.py failed to inherit primary worktree .wt-meta/reviewer.env in linked worktree: {wt_rcfg}",
+        )
+        r_wt_sh_status = subprocess.run(
+            ["/bin/bash", str(linked_wt / "scripts" / "local-peer-review.sh"), "status"],
+            cwd=str(linked_wt),
+            text=True,
+            capture_output=True,
+            check=True,
+            env=wt_env,
+        )
+        check(
+            "mode=cross" in r_wt_sh_status.stdout and "effort(FAST/STANDARD/DEEP)=high/high/xhigh" in r_wt_sh_status.stdout,
+            f"local-peer-review.sh status in linked worktree failed to inherit primary checkout .wt-meta/reviewer.env: {r_wt_sh_status.stdout}",
+        )
+        (cli_repo / ".wt-meta" / "reviewer.env").unlink(missing_ok=True)
 
         r_tpl = subprocess.run(
             [sys.executable, str(YH_WF), "render-agents-template", "--target", str(orca_repo), "--flavor", "auto"],
@@ -823,7 +2599,7 @@ def verify_compiler_e2e() -> None:
             capture_output=True,
             check=True,
         )
-        check("contract-spine" in r_s4.stdout and "rulesets" in r_s4.stdout, "render-stage4-script auto-flavor failed for CLI")
+        check("contract-spine" in r_s4.stdout and "rulesets" in r_s4.stdout and "gh auth status" in r_s4.stdout, "render-stage4-script auto-flavor failed for CLI")
 
         sk_dest = tmp / "installed-skills"
         subprocess.run(
@@ -839,10 +2615,15 @@ def verify_compiler_e2e() -> None:
         )
         check((sk_dest / "yh-workflow-bootstrap" / "SKILL.md").is_file(), "Self-overwrite guard failed and deleted skill folder!")
 
-    print("[OK] yh-wf.py AST & E2E bootstrap + lossless hot-upgrade sandbox tests passed (CLI & Orca)")
+        # Scenario D: Live Mock-CLI Reviewer & 3-Tier Effort / Security E2E Verification
+        verify_reviewer_runtime_e2e(tmp)
+
+    print("[OK] yh-wf.py AST, E2E bootstrap/hot-upgrade & Mock-CLI self/cross/3-tier effort tests passed (CLI & Orca)")
 
 
 def main() -> None:
+    for gk in [k for k in os.environ if k.startswith("GIT_")]:
+        os.environ.pop(gk, None)
     ap = argparse.ArgumentParser()
     ap.add_argument("--sync-bundle", action="store_true", help="Sync root playbooks and yh-wf.py into skills/yh-workflow-bootstrap/")
     args = ap.parse_args()
@@ -850,8 +2631,9 @@ def main() -> None:
     if args.sync_bundle:
         sync_skill_bundle()
 
-    py_cli = verify_single_playbook(CLI_PB, "v3.3")
-    py_orca = verify_single_playbook(ORCA_PB, "v2.3")
+    verify_retired_gemini_cli_absence()
+    py_cli = verify_single_playbook(CLI_PB, "v3.4")
+    py_orca = verify_single_playbook(ORCA_PB, "v2.4")
     check(py_cli == py_orca, "Embedded Python heredoc logic diverged between Pure-CLI and Orca playbooks!")
 
     cli_txt = CLI_PB.read_text(encoding="utf-8")
@@ -866,7 +2648,7 @@ def main() -> None:
     verify_plugin_and_skills()
     verify_compiler_e2e()
 
-    print(f"ALL {CHECKS} PLAYBOOK, PRIVACY, SKILL, PLUGIN & COMPILER E2E CHECKS PASSED!")
+    print(f"ALL {CHECKS} PLAYBOOK, PRIVACY, SKILL, PLUGIN & COMPILER/REVIEWER E2E CHECKS PASSED!")
 
 
 if __name__ == "__main__":

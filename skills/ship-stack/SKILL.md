@@ -1,16 +1,16 @@
 ---
 name: ship-stack
-description: Execute an autonomous multi-agent feature, bugfix, refactoring, or contract-spine delivery pipeline from an isolated Worktree or Orca Workspace through tiered plan/contract-spec review, 4-point left-shift TDD, pre-seal headless compound knowledge capture, R1-R2-R3 monotonic local peer review, and CI green merge. Use whenever the user invokes /ship-stack or asks to implement and land a PR or stacked PRs end-to-end.
+description: Execute an autonomous multi-agent feature, bugfix, refactoring, or contract-spine delivery pipeline from an isolated Worktree or Orca Workspace through tiered plan/contract-spec review, 4-point left-shift TDD, pre-seal headless compound knowledge capture, R1-R2-R3 monotonic local stateless peer review (default self mode or optional cross mode across agy, claude, codex, opencode with 3-tier thinking effort), and CI green merge. Use whenever the user invokes /ship-stack or asks to implement and land a PR or stacked PRs end-to-end.
 ---
 
 # ship-stack
 
-Deliver a feature, bugfix, refactoring wave, or `contract-spine` change end-to-end from an isolated Worktree or Orca Workspace to trunk with local heterogeneous peer review (`scripts/local-peer-review.sh`) and automated CI landing.
+Deliver a feature, bugfix, refactoring wave, or `contract-spine` change end-to-end from an isolated Worktree or Orca Workspace to trunk with local stateless peer review (`scripts/local-peer-review.sh`, supporting default `self` single-client stateless review and opt-in `cross` heterogeneous review across `agy`, `claude`, `codex`, and `opencode` with `FAST` / `STANDARD` / `DEEP` effort tiers) and automated CI landing.
 
 ## When to Use
 
 - The user invokes `/ship-stack <requirement>` to build, review, and merge a single PR (`<= 250` net core LOC) or a stacked PR chain (`>= 2` layers via `gh stack`).
-- Implementing a shared interface, schema, migration, or IPC boundary (`contract-spine`) requiring 6-dimensional deep audit (`contract-spec` and `contract-r1`) and human final sign-off (`posture:stack-ready`).
+- Implementing a shared interface, schema, migration, or IPC boundary (`contract-spine`) requiring 6-dimensional deep audit (`contract-spec` and `contract-r1` at `DEEP` effort) and human final sign-off (`posture:stack-ready`).
 - Fixing bugs via Red-Test-First TDD and capturing non-trivial root-cause learnings in `docs/solutions/` inside the same PR before local review sealing.
 
 ## Steps
@@ -35,8 +35,8 @@ Deliver a feature, bugfix, refactoring wave, or `contract-spine` change end-to-e
 
    - **Single-layer PR** (`<= 250` net core LOC): keep as 1 PR; do not split cohesive logic into artificial micro-layers.
    - **Stacked PRs** (`> 250` net core LOC): decompose into `>= 2` independently green layers (150-250 core LOC per layer, hard cap 400 core LOC; `tests/`, `*.test.*`, `*_test.*` are exempt from Gate 4 LOC budget).
-   - **Single-domain change**: write `<plan.md>` and run `scripts/local-peer-review.sh plan <plan.md>` (exempt for unambiguous `< 30` LOC hotfixes).
-   - **Cross-module contract, shared schema, IPC capability, or Wave 0 design (`docs/specs/<module>/design.md`)**: never use the 30s `plan` check; run `scripts/local-peer-review.sh contract-spec <design.md>` (and `contract-spec-r2` / `contract-spec-r3` if needed) until `SPEC_APPROVED` is issued.
+   - **Single-domain change**: write `<plan.md>` and run `scripts/local-peer-review.sh plan <plan.md>` (`FAST` effort 30s check; exempt for unambiguous `< 30` LOC hotfixes).
+   - **Cross-module contract, shared schema, IPC capability, or Wave 0 design (`docs/specs/<module>/design.md`)**: never use the 30s `plan` check; run `scripts/local-peer-review.sh contract-spec <design.md>` (`DEEP` effort, plus `contract-spec-r2` / `contract-spec-r3` if needed) until `SPEC_APPROVED` is issued.
 
 ### Step 2: 4-Point Left-Shift TDD, Pre-Seal Knowledge Capture, and Monotonic Review (`r1 -> r2 -> r3`)
 
@@ -46,7 +46,7 @@ Zero-prompt autonomy rule: Adding missing unit/regression tests, covering boolea
 
    - **Dual-state coverage**: test both enabled/disabled and non-null/`null` paths for every new flag, enum, or optional parameter.
    - **Deterministic concurrency assertions**: assert exact call counts before releasing blocking gates on locks, busy slots, or deduplicated pollers (never rely on `sleep` timing guesses).
-   - **Contract golden tests**: any DTO, IPC command, Proto/OpenAPI schema, Newtype invariant, or DB migration must ship in the same commit with round-trip serialization golden tests and missing-field backward-compatibility tests, and run `scripts/local-peer-review.sh contract-r1`.
+   - **Contract golden tests**: any DTO, IPC command, Proto/OpenAPI schema, Newtype invariant, or DB migration must ship in the same commit with round-trip serialization golden tests and missing-field backward-compatibility tests, and run `scripts/local-peer-review.sh contract-r1` (`DEEP` effort).
    - **Review-fix test coupling**: every logic or boundary fix in `r2`/`r3` must include its corresponding regression test in the same incremental commit.
 
 2. **Pre-seal in-PR knowledge capture (only for non-trivial root causes)**:
@@ -69,7 +69,7 @@ done
 
 3. Run local sealed convergence:
 
-   - **Single-layer**: commit and run `scripts/local-peer-review.sh r1` (or `contract-r1`). On exit code `1`, commit incremental fixes (never `--amend`) and run `scripts/local-peer-review.sh r2`. If `r2` unlocks monotonic `r3` (exit code `1`), fix remaining tail items in a new commit and run `scripts/local-peer-review.sh r3` to earn `APPROVED`. Retry directly on exit code `3` (CLI rate limit/transient error). Stop immediately on exit code `42`.
+   - **Single-layer**: commit and run `scripts/local-peer-review.sh r1` (`STANDARD` effort, or `DEEP` under `contract-r1`). On exit code `1`, commit incremental fixes (never `--amend`) and run `scripts/local-peer-review.sh r2`. If `r2` unlocks monotonic `r3` (exit code `1`), fix remaining tail items in a new commit and run `scripts/local-peer-review.sh r3` (`FAST` effort) to earn `APPROVED`. Retry directly on exit code `3` (CLI rate limit/transient error). Stop immediately on exit code `42`.
    - **Multi-layer stack (`>= 2` layers)**: run `gh stack init "$BASE_BRANCH"` on layer 1 and converge `r1 -> r2 (-> r3)`. For layer 2+, run `gh stack add "${BASE_BRANCH}-l2"`, commit, and pass the immediate parent branch to `scripts/local-peer-review.sh r1 <parent_branch>` (subsequent `r2`/`r3` take no branch arg).
 
 ### Step 3: Submit Open PRs with Declared File Bounds
@@ -91,4 +91,5 @@ Run `gh stack sync --prune` for multi-layer stacks, leave the working tree clean
 ## Gotchas
 
 - **Never `--amend` between `r1`, `r2`, and `r3`**: `local-peer-review.sh` verifies incremental commit progression against the sealed `r1` SHA; amending breaks incremental diff verification.
+- **Never attempt `PEER_REVIEW_MODE=off`**: Peer review defaults to `self` (fresh stateless subprocess of the installed client) so single-subscription machines always close the loop; configure `cross` or custom models/efforts in `~/.config/yh-workflow/reviewer.env` or `.wt-meta/reviewer.env` (never edit tracked governance scripts to hardcode personal preferences).
 - **Include every touched path in `Declared File Bounds`**: CI `Gate 2` performs byte-exact UTF-8 path checking against `BASE_SHA..HEAD_SHA`; forgetting a test file or `docs/solutions/...` entry will fail `Gate 2`.
