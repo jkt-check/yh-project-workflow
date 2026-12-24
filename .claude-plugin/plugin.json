@@ -1,0 +1,20 @@
+{
+  "name": "yh-project-workflow",
+  "version": "3.3.0",
+  "description": "Multi-agent parallel development, 6D contract spine deep-audit (/ship-stack), 4D verified release governance (/ship-release), and zero-drift repository bootstrap/hot-upgrade (/yh-workflow-bootstrap).",
+  "icon": "assets/icon.png",
+  "author": {
+    "name": "jkt-check"
+  },
+  "license": "MIT",
+  "keywords": [
+    "multi-agent",
+    "worktree",
+    "worktrunk",
+    "orca",
+    "pr-governance",
+    "stacked-prs",
+    "release-automation",
+    "code-review"
+  ]
+}

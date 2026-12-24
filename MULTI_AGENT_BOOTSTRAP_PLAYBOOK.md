@@ -1,0 +1,5543 @@
+# 多 Agent 并行研发与 PR 全生命周期治理：项目自举母版（Pure-CLI 终极收敛版 v3.3）
+
+> **致接收本文档的编程 Agent（Initializer Agent 执行指令）**
+> 你现在担任当前代码仓库的 **初始化建制智能体（Initializer Agent）**。
+> **核心铁律**：本文档是用于“一次性搭建环境、无损改造存量 `AGENTS.md` 并编译仓库内置 `/ship-stack` 与 `/ship-release` 双技能”的**自举编译器母版**，**严禁将本文档原封不动直接复制为仓库根目录的 `AGENTS.md`**。
+> 请严格按照「第二部分：四阶段自举执行协议」，先执行**阶段 1 只读探测**（含扫描存量 `AGENTS.md` / `CLAUDE.md` / `.cursorrules` 及识别是否属于旧版 `v2.x` / `v3.0` / `v3.1` / `v3.2` 增量热升级或同版本补丁热刷新）并输出 15 行以内的《改造确认单》；收到人类回复“确认”后，**由你全自动一气呵成完成阶段 2–4 的全部文件落盘、存量规范无损拆解融合、仓库内置 `/ship-stack` 与 `/ship-release` 技能生成、GitHub 标签创建、基建 PR 盯绿合入及分支/Tag 双 Ruleset 锁仓**，严禁把建标签、推分支、调 API 等机械命令甩给人类手敲！
+
+## 一、 v3.3 架构总览：一次自举固化，分层契约六维深审、经验同车沉淀 `/ship-stack` 与封版实机验收 `/ship-release` 全自动闭环
+
+v3.3 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊柱契约 `contract-spec` / `contract-r1` 六维深审 + CI `Gate 4b` 防夹带） + 本地异构封账单调收敛（R1 → R2 → 收敛态 R3 零请示收口） + 单层/多层智能分流自动级联合入（`/ship-stack`）」** 的基础上，全新补齐生产交付最后一公里——**「瞬态 `release/vX.Y.Z` 快照隔离 + 四维完备性实机『一图一测』+ 3 轮带异构代码评审的自动修 Bug 自愈 + 自适应双路径打标回流 + `.dmg`/二进制草稿挂包转正（`/ship-release`）」**。建制完成后即可将本母版束之高阁：
+
+| 架构层级 | 采用组件 | 核心职责与协作边界 | 安装与就绪校验命令 |
+| :--- | :--- | :--- | :--- |
+| **物理隔离与缓存层** | **Worktrunk (`wt`)** | 外部平级目录建树（`../<repo>.<branch>`，含日常 `feat/*` 与瞬态封版 `release/vX.Y.Z`）、按三类客户端精准拉起、macOS APFS 写时复制秒级共享缓存、`hash_port` 端口防撞、`.worktreeinclude` `.env` 注入与发完即焚回收 | `brew install worktrunk && wt config shell install`（阶段 4.3 自动执行 `wt config approvals add --yes`） |
+| **堆叠分支拓扑层** | **GitHub `gh-stack`** | `>= 2` 层任务通过 `gh stack init <当前分支>` 纳管第 1 层、`gh stack add` 叠加后续层、`gh stack submit --auto --open` 非交互式创建正式 PR 栈、`gh stack merge` 与 `gh stack sync` 自动级联变基 | 阶段 2.0 自动补装 `gh extension install github/gh-stack`（需 `gh` >= 2.90 且 `gh auth status` 已登录） |
+| **编码与双内置入口层** | **Superpowers + `/ship-stack` + `/ship-release`** | Superpowers 驱动红绿重构 TDD / `systematic-debugging`；仓库内置 `/ship-stack`（日常需求全自动滚入主干）与 `/ship-release`（封版实机一图一测、自动修 Bug 与发 Release） | 阶段 1 自动巡检，缺失则阶段 2.0 自动全局补装 `obra/superpowers`；双技能自动写入仓库 |
+| **左移分层对抗评审层** | **`scripts/local-peer-review.sh` + 异构 CLI** | 自动跳过当前编码模型家族（防自审），限流异常免扣轮次；**双轨严宽分流**：单域日常需求走 `plan` 30 秒微审 + `r1`（封顶 5 条），**跨模块架构蓝图走 `contract-spec` 有状态深审拿 `SPEC_APPROVED` 印章、共享契约/Schema/IPC 代码走 `contract-r1`（或由 `r1` 自动升档）六维契约深审（封顶 8 条 + 强制序列化/Schema 黄金单测）**；`r2` 收敛时静默续行 `r3` 免重置收口，发散或契约冲突触发退出码 `42` 熔断 | 宿主机安装至少 2 类不同家族 CLI（如 `codex` + `claude` / `gemini` / `opencode`） |
+| **发版预检与四维一图一测完备性层** | **`scripts/release-preflight.sh` + `/ce-dogfood` / 实机驱动** | 锚定 `FREEZE_SHA` 物理隔绝并发窜版；自适应同步多语言清单（或纯 Go/脚本零清单直发）；强制执行**双向 Diff 零孤儿文件追溯 + 常驻黄金主干 + 重载持久化验证 + 纯标准库 PNG 像素熵防白屏/防重图 + 遥测零报错 + 异构多模态裁判验图**，未过项最多 3 轮自愈 | Python 3.9+ 标准库零依赖；macOS 支持 `hdiutil` 验 `.dmg` 与 Tauri `isolated-test` 进程内免 TCC 截图 |
+| **滚动排水与不可变发布层** | **Compound Engineering (`EveryInc` v3.x) + `gh release`** | `/ce-babysit-pr` 自动盯绿滚动合入；`/ce-dogfood` / `/ce-test-browser` 驱动 Web 实机走查；发版按 `main` 是否漂移自适应双路径打 Annotated Tag，`--draft` 挂齐 `.dmg` 等产物后转正公开，配合分支 + `v*` Tag 双 Ruleset 物理防篡改 | 阶段 2.0 自动全局补装 `EveryInc/compound-engineering-plugin`；阶段 4.3 自动装配双 Ruleset |
+
+### Compound Engineering、`gh-stack` 与 `gh release` 真实官方参数速查表（严禁拼写伪参数）
+
+> **核心避坑说明**：
+> 1. `EveryInc/compound-engineering-plugin` 源码中**不存在** `auto-pipeline: true` 或 `continuous-rebase: enabled`。
+> 2. `gh stack submit` 在非交互式终端**必须带 `--auto --open`**（缺 `--auto` 会在 PTY 下阻塞等输入标题；缺 `--open` 会默认建成 Draft PR 导致 `ce-babysit-pr` 跳过巡航）。
+> 3. GitHub 仅在栈内包含 **`>= 2` 个 PR** 时才创建远端受管 `Stack` 对象；**`<= 250` 行的单层独立 PR** 直接 `gh pr create` + `/ce-babysit-pr` + `gh pr merge --squash`。
+> 4. GitHub Actions 内使用默认 `GITHUB_TOKEN` 推送的 Tag **不会**触发下游 `on: push: tags:` 打包流水线；因此必须由本地已认证 CLI 单枚推送 Annotated Tag `git push origin refs/tags/vX.Y.Z`，再用 `gh release create vX.Y.Z --verify-tag --draft --generate-notes --notes "<摘要>"`（切勿将 `--notes-file` 与 `--generate-notes` 混用），待 `.dmg`/二进制资产挂齐后再 `gh release edit vX.Y.Z --draft=false` 转正（天然兼容 GitHub Immutable Releases）。
+
+| 目标动作 | 真实官方精确命令 | 底层机制与硬约束 |
+| :--- | :--- | :--- |
+| **多层栈：纳管当前分支为栈底** | `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` | 非交互式直接纳管 `wt` 已创建的当前分支作为 Layer 1，避免产生孤儿分支 |
+| **本地分层封账审查（常规 vs 脊柱契约深审）** | 常规 `scripts/local-peer-review.sh r1 [父分支]`；契约蓝图 `contract-spec <design.md>`；契约代码 `contract-r1 [父分支]` | 触碰 `migrations/`、`schema.prisma`、`proto/`、`openapi*`、`contracts/`、Tauri `capabilities/` 等共享契约路径时 `r1` 自动升档六维契约深审并由 CI `Gate 4b` 强校验 `contract-spine` 标签 |
+| **多层栈：非交互原子提交正式 PR** | `gh stack submit --auto --open` | 原子推送全部堆叠分支并创建正式 Open PR；随后用 `gh stack view --json` 与 `gh pr edit` 填妥每层 `Declared File Bounds` |
+| **多层栈（`>= 2` 层）：绿灯自动级联滚入主干** | `gh stack bottom` 后执行 **`/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`** | 先切回栈底满足检出校验，每层绿灯后自动 `gh stack merge --yes --squash` + `gh stack sync` 级联变基重推上层 |
+| **单层独立 PR（`1` 层）：绿灯自动合入** | `/ce-babysit-pr #<PR号> mode:pipeline` 稳态后执行 `gh pr merge #<PR号> --squash` | 单 PR 不构成受管栈，盯绿稳态后直接 Squash 合入主干 |
+| **高危变更：自动修 CI 但停在绿灯等人工拍板** | `/ce-babysit-pr #<栈底PR号> posture:stack-ready mode:pipeline` | 用于 `contract-spine` 公共契约、破坏性 DB 迁移或核心鉴权计费修改 |
+| **封版预检、四维一图一测完备性门禁与异构验图** | `scripts/release-preflight.sh {init-matrix \| sync-version \| record-build \| verify-dmg \| verify-evidence \| judge} vX.Y.Z` | 强制校验零孤儿生产改动文件、常驻黄金主干、重载持久化证据、PNG 像素熵与防重、零报错遥测及异构多模态裁判 `APPROVED` |
+| **防篡改草稿建单、挂 `.dmg` 资产与正式公开** | `gh release create vX.Y.Z --verify-tag --draft --generate-notes` → `gh release upload vX.Y.Z <资产> --clobber` → `gh release edit vX.Y.Z --draft=false` | `--verify-tag` 防拼写错误乱造 Tag；草稿态挂齐 `.dmg` 与 `SHA256SUMS.txt`（及等待远端 Tag 构建流完成）后再原子公开 |
+
+## 二、 四阶段自举执行协议（兼容「全新项目」、「存量老项目无损改造」与「旧版 v2.x / v3.0 / v3.1 / v3.2 无损热升级」）
+
+当你被投喂本文档并被要求初始化或热升级当前项目时，**必须按顺序执行以下四个阶段（阶段 1 只读请示，获批后阶段 2–4 由你自动执行到底）**：
+
+### 阶段 1：只读环境探测、存量 `AGENTS.md` 审计与新老分流（未获确认前零写入）
+
+1. **宿主机工具、两大核心插件与异构评审 CLI 巡检**：
+   - 检查 `git --version`、`gh auth status`、`gh stack --help`、`wt --version`、`python3 --version`、包管理器及主干分支名（`main` 或 `master`）。
+   - **只读巡检 `Superpowers` 与 `Compound Engineering` 全局插件就绪态**（Antigravity 查 `agy plugin list` 或 `~/.gemini/config/plugins/{superpowers,compound-engineering}`；Claude Code 查 `claude plugin list`；Codex 查 `codex plugin list` 或 `~/.agents/skills/superpowers`）。缺失项记录在《确认单》中并在获批后由阶段 2.0 自动全局补装（Cursor 用户提示跑一次 `/add-plugin superpowers` 与 `/add-plugin compound-engineering`）。
+   - 探测已安装的编码 CLI（`codex`、`claude`、`gemini`、`opencode`），确认至少装有 1 个与当前编码宿主异构的 CLI（标准四大家族保持 `DEFAULT_PEER_CMD=""` 以启用运行时动态异构互斥，确保多 Worktree 混用不同模型时代码评审与发版验图均永不自审）。
+2. **存量 `AGENTS.md` / `CLAUDE.md`、测试构建命令与版本载体实测**：
+   - **扫描存量 AI 规则文件**：检查根目录及子目录是否已存在 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.windsurfrules` 或 `.github/copilot-instructions.md`，盘点其中已有的业务架构说明与领域约束（准备在阶段 3.1 无损剥离保留至 `docs/PROJECT_CONTEXT.md`，**严禁覆盖丢失**）。
+   - **实测三类核心命令与项目发版形态**：① 本地快速增量校验命令（用于 `local-peer-review.sh`）；② 合入前全量测试命令；③ **发版全量生产构建/打包命令 `RELEASE_BUILD_CMD`**（如 `pnpm test && pnpm build`、`cargo test && cargo build --release`、`pnpm tauri build --bundles dmg`、`go test ./... && go build ./...`）；同时盘点仓库现存的版本清单文件（`package.json` 含 `package-lock.json`、`Cargo.toml`、`src-tauri/tauri.conf.json` 及多区域 `src-tauri/tauri.*.conf.json`、`pyproject.toml`，或纯 Go / 纯脚本无清单模式；**严禁将受 `Gate 1` 保护的根 `AGENTS.md` 列为随发版改动的版本号载体**）与存量发版工作流约束（① 是否存在 `scripts/verify-release-ci.*` 等**受控主干分支打标校验**要求 `TAG_POLICY=trunk-first`；② 是否有 `on: push: tags:` 工作流自行创建 GitHub Release；③ 是否有 `scripts/release-doc-coverage.*` 等发版文档覆盖门禁且 `ci.yml` 分支条件仅匹配 `v*` 而漏掉 `release/v*`；④ 若为 Tauri 2 项目，同步探测 `isolated-test` + `tauri-plugin-wdio-webdriver` 进程内免 TCC 验图底座及远端独立商业签名流）。
+3. **判定项目模式与 Ruleset 拓扑（含已建制旧版 v2.x / v3.0 / v3.1 / v3.2 → v3.3 及同版本最新补丁零中断热升级分流）**：
+   - **已建制项目增量热升级模式（检测到已存在 `scripts/local-peer-review.sh` 与 `.github/workflows/agent-pr-gate.yml` 时自动触发，即便当前有并行开发 Worktree 在途亦可零中断升级）**：
+     - **零重测保留原配置**：直接提取并 100% 保留现存 5 项专属配置：① `scripts/local-peer-review.sh` 中的 `DEFAULT_VERIFY_CMD`（及 `scripts/release-preflight.sh` 已有的 `DEFAULT_RELEASE_BUILD_CMD`，若旧版 `DEFAULT_PEER_CMD` 写死了四大家族 CLI 则清空为 `""`）；② `.config/wt.toml` 中的 `[pre-merge].verify`；③ `AGENTS.md` 第 2 节实测命令集与第 3 节 `Landmines`（仅增补 `RELEASE_BUILD_CMD` 与发版路由）；④ `agent-pr-gate.yml` 中 `Gate 5` 的 `run:` 脚本块；⑤ 现存 `docs/PROJECT_CONTEXT.md`、`.worktreeinclude`、`.contract-paths`（若有）与 `.github/CODEOWNERS`。
+     - 输出 **8 行以内的《v3.3 热升级差异确认单》**，收到人类“确认”后：先 `git fetch origin` 确保基于最新 `origin/<主干>` 切出 `git checkout -B chore/upgrade-agent-harness-v33 "origin/<主干>"`（若主目录有开发改动则建外部 Worktree；兼容 `v2.x` / `v3.0` / `v3.1` / `v3.2` 跨版升级及 `v3.3` 同版补丁热刷新），写入/更新 `scripts/local-peer-review.sh`、`scripts/release-preflight.sh`、内置 `/ship-stack`（含 `/ce-compound mode:headless` 封账前同车交付与受保护文件机械防污守卫）与 `/ship-release` 双技能、`docs/agent-playbooks/01..05` 全部 5 份战术手册、`.github/release.yml`、`AGENTS.md`（**补齐 `docs/solutions/` 三要素可发现性声明以免疫 `ce-compound` 改写根 `AGENTS.md`；若旧 `AGENTS.md` 或项目 `.claude/skills/release/SKILL.md` / `CHANGELOG.md` 曾将根 `AGENTS.md` 绑入多文件版本号同步清单，必须一并剥离根 `AGENTS.md` 中的动态版本号并核对相关单测，根除发版 PR 撞 `Gate 1` 冲突**；若存量 `ci.yml` 的发版文档覆盖步骤仅匹配 `HEAD_REF == "v<VERSION>"`，同步拓宽为同时兼容 `v<VERSION>` 与 `release/v<VERSION>`）、`REVIEW.md`、`CODEOWNERS` 及升级版 `agent-pr-gate.yml`（含 `Gate 1` 根 `CONCEPTS.md` 防污染保护、`Gate 2` 常规 UTF-8 `100644` `docs/solutions/**/*.md` 伴生放行与 `Gate 3` 文档排除）；跑 4.3 节补齐 10 个治理与契约/发版标签（含 `contract-spine`、`breaking-change`、`release-train` 与 `skip-release-notes`），挂 `--label "allow-governance-edit"` 提 PR 定向验绿自动 Squash 合入主干，并下发分支 + `v*` Tag 双 Ruleset 与 `wt config approvals add --yes`（在途开发 Worktree 无需中断，下次 `gh stack sync` 或新开 `release/v*` Worktree 即享全自动发版能力）。
+   - **全新项目模式** vs **存量老项目首次无损改造模式**：
+     - 老项目**严禁移动或重命名原主仓库目录**（外部 Worktree 一律建在 `../<仓库名>.<分支名>`）；
+     - 提取高危无单测历史模块作为 **存量雷区（Landmines）**；
+     - 若老项目存在历史 Lint/类型旧债，日常 PR 的本地预检与 CI Gate 5 启用 **增量棘轮模式（Diff-Only Ratchet）**（而发版 `scripts/release-preflight.sh record-build` 强制跑全量生产构建兜底）。
+   - 默认装配 **Solo 自动滚动合入 Branch Ruleset** + **正式版本 `v*` Tag 防篡改 Tag Ruleset**。
+4. **输出 15 行以内的《自举体检与改造确认单》并暂停等待人类回复“确认”**：
+   简明列出：① 主干名、实测快/慢测试与发版生产打包命令（及版本载体类型：多清单 / 纯 Go / 纯脚本 / `.dmg`）；② 编码客户端插件（`Superpowers` / `Compound Engineering` / `gh-stack`）就绪态与异构 CLI 配对；③ **存量 `AGENTS.md`/`CLAUDE.md` 无损融合方案**；④ 即将自动落盘的文件（含 `/ship-stack` 与 `/ship-release`）、10 个标签、基建 PR 与分支/Tag 双 Ruleset。**收到“确认”后，由你全自动连续完成阶段 2、3、4！**
+
+### 阶段 2：装配 Worktrunk 物理隔离层、本地封账单调收敛评审引擎与发版四维完备性预检引擎
+
+获批后，先跑 2.0 幂等补齐宿主机缺失的全局扩展/插件；若为尚无任何提交的全新空仓库（`! git rev-parse --verify --quiet HEAD >/dev/null`），先在主干创建空基线提交并推送远端（`git commit --allow-empty -m "chore: initial trunk" && git push -u origin HEAD`）；随后从最新主干切出基建分支 `git checkout -B chore/bootstrap-agent-harness`，依次执行以下配置：
+
+#### 2.0 按需自动补齐宿主机 `gh-stack` 与 `Superpowers` / `Compound Engineering` 全局插件（装一次全项目永久共享）
+
+仅对阶段 1 检测到本机已安装但尚缺对应插件的客户端执行幂等补装（已装好则 0 秒跳过）：
+
+```bash
+# 1. 确保 gh-stack 官方扩展就绪
+if ! gh stack --help >/dev/null 2>&1; then
+  gh extension install github/gh-stack
+fi
+
+# 2. Antigravity (agy CLI 装一次自动同步至 Antigravity 2.0 Desktop App / CLI / IDE)
+if command -v agy >/dev/null 2>&1; then
+  AGY_PLUGINS="$(agy plugin list 2>/dev/null || true)"
+  if [[ ! -d "$HOME/.gemini/config/plugins/superpowers" ]] && ! grep -qi "superpowers" <<< "$AGY_PLUGINS"; then
+    agy plugin install https://github.com/obra/superpowers || echo "提示: agy 安装 superpowers 需先登录 agy 或在 Antigravity 桌面端 Plugins 面板点 + 安装。"
+  fi
+  if [[ ! -d "$HOME/.gemini/config/plugins/compound-engineering" ]] && ! grep -qi "compound-engineering" <<< "$AGY_PLUGINS"; then
+    agy plugin install https://github.com/EveryInc/compound-engineering-plugin || echo "提示: agy 安装 compound-engineering 失败，可在桌面端 Plugins 面板安装。"
+  fi
+elif [[ -d "/Applications/Antigravity.app" ]] || [[ -n "${ANTIGRAVITY_AGENT:-}" ]]; then
+  if [[ ! -d "$HOME/.gemini/config/plugins/superpowers" ]] || [[ ! -d "$HOME/.gemini/config/plugins/compound-engineering" ]]; then
+    echo "提示: 检测到 Antigravity 桌面端但本机 PATH 未见 agy CLI；若尚未安装 Superpowers / Compound Engineering，请在桌面端左侧 Plugins -> Marketplace 搜索添加。"
+  fi
+fi
+
+# 3. Claude Code (user 作用域全局安装，Terminal / Desktop / IDE 共享)
+if command -v claude >/dev/null 2>&1; then
+  CLAUDE_PLUGINS="$(env -u CLAUDECODE claude plugin list 2>/dev/null || true)"
+  if ! grep -qi "superpowers" <<< "$CLAUDE_PLUGINS"; then
+    env -u CLAUDECODE claude plugin marketplace add anthropics/claude-plugins-official >/dev/null 2>&1 || true
+    env -u CLAUDECODE claude plugin install superpowers@claude-plugins-official --yes || echo "提示: 请在 Claude Code 会话内运行 /plugin install superpowers@claude-plugins-official"
+  fi
+  if ! grep -qi "compound-engineering" <<< "$CLAUDE_PLUGINS"; then
+    env -u CLAUDECODE claude plugin marketplace add EveryInc/compound-engineering-plugin >/dev/null 2>&1 || true
+    env -u CLAUDECODE claude plugin install compound-engineering@compound-engineering-plugin --yes       || env -u CLAUDECODE claude plugin install compound-engineering --yes       || echo "提示: 请在 Claude Code 会话内运行 /plugin marketplace add EveryInc/compound-engineering-plugin && /plugin install compound-engineering"
+  fi
+fi
+
+# 4. Codex CLI / App
+if command -v codex >/dev/null 2>&1; then
+  CODEX_PLUGINS="$(codex plugin list --json 2>/dev/null || codex plugin list 2>/dev/null || true)"
+  if [[ ! -e "$HOME/.agents/skills/superpowers" ]] && ! grep -qi "superpowers" <<< "$CODEX_PLUGINS"; then
+    codex plugin add superpowers@openai-curated 2>/dev/null       || echo "提示: Codex 请在会话内输入 /plugins 搜索 superpowers 点击安装（或侧边栏 Plugins 点 +）。"
+  fi
+  if ! grep -qi "compound-engineering" <<< "$CODEX_PLUGINS"; then
+    codex plugin marketplace add EveryInc/compound-engineering-plugin >/dev/null 2>&1 || true
+    codex plugin add compound-engineering@compound-engineering-plugin       || echo "提示: Codex 安装 compound-engineering 请在会话内运行 /plugins 选择 Compound Engineering 安装。"
+  fi
+fi
+```
+
+#### 2.1 开启本地 Git 冲突记忆与路径编码配置
+
+```bash
+git config --local rerere.enabled true
+git config --local rerere.autoUpdate false
+git config --local core.quotepath false
+```
+
+#### 2.2 生成 `.worktreeinclude` 与加固 `.gitignore`
+
+将阶段 1 探测到的本地未跟踪环境文件写入 `.worktreeinclude`（使日常 `feat/*` 与封版 `release/vX.Y.Z` Worktree 均自动获得真实 `.env` 以便零 Mock 实机测试）：
+
+```text
+.env
+.env.local
+.env.development.local
+.env.test.local
+```
+
+向 `.gitignore` 幂等追加本地环境与防污染条目（`.wt-meta/` 同时承载本地评审状态与发版「一图一测」截图证据包，绝不污染 Git 历史）：
+
+```text
+.env
+.env*.local
+.worktrees/
+.claude/worktrees/
+.gemini/worktrees/
+.superpowers/
+.wt-meta/
+.wt-target/
+```
+
+#### 2.3 生成 Worktrunk 项目配置 `.config/wt.toml`
+
+创建 `.config/wt.toml`（为所有功能与封版 Worktree 自动分配无冲突哈希端口与独立容器项目名，不强制改写 `CARGO_TARGET_DIR`）：
+
+```toml
+# .config/wt.toml — Worktrunk 多 Worktree 隔离与生命周期钩子
+# 阶段 4.3 将由 Initializer Agent 自动执行 wt config approvals add --yes 完成非交互式预授权
+
+[list]
+url = "http://localhost:{{ branch | hash_port }}"
+
+[[pre-start]]
+copy_ignored = "wt step copy-ignored --require-include"
+
+[[pre-start]]
+isolate_env = "mkdir -p .wt-meta && printf 'export PORT=%s\nexport APP_PORT=%s\nexport COMPOSE_PROJECT_NAME=%s_%s\n' '{{ branch | hash_port }}' '{{ branch | hash_port }}' '{{ repo | sanitize_db }}' '{{ branch | sanitize_db }}' > .wt-meta/env.sh"
+
+[pre-merge]
+verify = "<Initializer Agent 填入阶段 1 实测通过的全量测试命令>"
+```
+
+#### 2.4 生成本地左移封账单调收敛评审引擎 `scripts/local-peer-review.sh`（赋予 `chmod +x`）
+
+内置 **子目录相对路径解析**、**远端主干优先基线解析**、**宿主编码模型自动互斥（严防同源模型自审）**、**全管道标准输入传递**、**CLI 限流/格式异常免扣轮次保护（退出码 `3`）**、**`R1 → R2 → 收敛态 R3` 自动免重置收口（消灭补单测/局部边界收尾时的无效人工拍板与 `reset` 破封账）**、**`cksum` 申诉指纹防跨轮次重放**、**`continue-sealed --human-approved` 受控保封账续审** 以及 **精确绑定 `HEAD` SHA 的通行证过期失效校验**：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# scripts/local-peer-review.sh — 左移分层契约深审与本地异构封账单调收敛评审引擎 (v3.3)
+# 退出码契约:
+#   0  评审通过 (VERDICT: APPROVED)
+#   1  存在可自动收敛的 P0/P1 待修项 (R1->R2 或收敛态 R2->R3，严禁停机请示人类) 或前置参数/预检校验未通过
+#   2  未找到异构评审 CLI
+#   3  评审 CLI 调用异常/限流/未输出有效 VERDICT 标记（不扣减封账轮次，可直接重试）
+#   42 触发硬熔断（R2 发散/纯申诉驳回/架构契约冲突，或 R3 收口仍未通过），立即停机转交人类 30 秒拍板
+
+CALLER_PWD="$PWD"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+else
+  REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+fi
+cd "$REPO_ROOT"
+
+# 补齐 macOS / Linux 桌面端从 GUI 启动时常缺失的用户级 CLI 路径（置于现有 PATH 末尾，不覆盖显式优先级）
+if [[ "${LPR_STRICT_PATH:-0}" != "1" ]]; then
+  for extra_bin in \
+    "$HOME/.local/bin" \
+    "/opt/homebrew/bin" \
+    "/usr/local/bin" \
+    "$HOME/.bun/bin" \
+    "$HOME/.npm-global/bin" \
+    "$HOME/Library/pnpm" \
+    "$HOME/.local/share/pnpm" \
+    "$HOME/.cargo/bin"; do
+    if [[ -d "$extra_bin" ]] && [[ ":${PATH}:" != *":${extra_bin}:"* ]]; then
+      PATH="${PATH}:${extra_bin}"
+    fi
+  done
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    NVM_LATEST_BIN="$(ls -1d "$HOME/.nvm/versions/node/"*/bin 2>/dev/null | tail -n 1 || true)"
+    if [[ -n "$NVM_LATEST_BIN" ]] && [[ ":${PATH}:" != *":${NVM_LATEST_BIN}:"* ]]; then
+      PATH="${PATH}:${NVM_LATEST_BIN}"
+    fi
+  fi
+  export PATH
+fi
+
+if [[ -f ".wt-meta/env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source ".wt-meta/env.sh"
+fi
+
+CURRENT_BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
+FMT_STR='%s'
+BRANCH_SLUG="$(printf "$FMT_STR" "$CURRENT_BRANCH" | tr '/:@ ' '----')"
+STATE_DIR="${REPO_ROOT}/.wt-meta/peer-review/${BRANCH_SLUG}"
+mkdir -p "$STATE_DIR"
+
+# Initializer Agent 在阶段 1 将下方替换为实测命令（DEFAULT_PEER_CMD 留空则走运行时异构自动配对）
+DEFAULT_VERIFY_CMD="<Initializer Agent 填入阶段 1 实测通过的快速检查命令，如 pnpm test:run>"
+DEFAULT_PEER_CMD=""
+VERIFY_CMD="${LOCAL_VERIFY_CMD:-$DEFAULT_VERIFY_CMD}"
+
+detect_trunk_ref() {
+  local sym trunk
+  sym="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [[ -n "$sym" ]] && git show-ref --verify --quiet "refs/remotes/${sym}"; then
+    echo "$sym"
+    return 0
+  fi
+  for trunk in main master; do
+    if git show-ref --verify --quiet "refs/remotes/origin/${trunk}"; then
+      echo "origin/${trunk}"
+      return 0
+    elif git show-ref --verify --quiet "refs/heads/${trunk}"; then
+      echo "$trunk"
+      return 0
+    fi
+  done
+  echo "HEAD~1"
+}
+
+detect_host_generator() {
+  if [[ -n "${GENERATOR_FAMILY:-}" ]]; then
+    echo "$GENERATOR_FAMILY"
+  elif [[ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]]; then
+    echo "codex"
+  elif [[ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]]; then
+    echo "claude"
+  elif [[ -n "${GEMINI_CLI:-}${ANTIGRAVITY_CLI:-}${ANTIGRAVITY_AGENT:-}" ]]; then
+    echo "gemini"
+  elif [[ -n "${OPENCODE_PID:-}${OPENCODE:-}" ]]; then
+    echo "opencode"
+  else
+    echo "unknown"
+  fi
+}
+
+invoke_cli_family() {
+  local family="$1"
+  local prompt_file="$2"
+  case "$family" in
+    codex)
+      codex exec --ephemeral --sandbox read-only - < "$prompt_file"
+      ;;
+    claude)
+      env -u CLAUDECODE claude -p "请严格按标准输入中的评审规范与 Diff 执行只读代码审查，最后一行输出 VERDICT。" < "$prompt_file"
+      ;;
+    gemini)
+      gemini -p "请严格按标准输入中的评审规范与 Diff 执行只读代码审查，最后一行输出 VERDICT。" < "$prompt_file"
+      ;;
+    opencode)
+      opencode run --archived --file "$prompt_file" "请严格读取附件中的评审指令与 Diff 执行只读审查，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+run_peer_llm() {
+  local prompt_file="$1"
+  local output_file="$2"
+  local active_cmd="${PEER_REVIEW_CMD:-$DEFAULT_PEER_CMD}"
+  local cli_rc=0
+  local host_gen
+  host_gen="$(detect_host_generator)"
+  rm -f "$output_file"
+
+  if [[ -n "$active_cmd" ]] && [[ "$active_cmd" != "<"* ]]; then
+    local cmd_head="${active_cmd%% *}"
+    cmd_head="${cmd_head##*/}"
+    if [[ "$cmd_head" == "$host_gen" ]] && [[ "${ALLOW_SELF_REVIEW:-0}" != "1" ]] && [[ -z "${PEER_REVIEW_CMD:-}" ]]; then
+      echo "[Peer Review] DEFAULT_PEER_CMD (${cmd_head}) 与当前编码宿主 (${host_gen}) 同源，自动切换至动态异构配对..." >&2
+    else
+      if [[ "$active_cmd" =~ ^(codex|claude|gemini|opencode)$ ]]; then
+        invoke_cli_family "$active_cmd" "$prompt_file" | tee "$output_file" || cli_rc=$?
+      else
+        ( eval "$active_cmd" ) < "$prompt_file" | tee "$output_file" || cli_rc=$?
+      fi
+      if (( cli_rc != 0 )); then
+        echo "ERROR: 异构评审 CLI 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
+        exit 3
+      fi
+      return 0
+    fi
+  fi
+  local candidate
+  for candidate in codex claude gemini opencode; do
+    [[ "$candidate" == "$host_gen" ]] && continue
+    if command -v "$candidate" >/dev/null 2>&1; then
+      echo "[Peer Review] 自动选用异构评审引擎: ${candidate} (当前编码宿主: ${host_gen})" >&2
+      invoke_cli_family "$candidate" "$prompt_file" | tee "$output_file" || cli_rc=$?
+      if (( cli_rc != 0 )); then
+        echo "ERROR: 异构评审 CLI (${candidate}) 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
+        exit 3
+      fi
+      return 0
+    fi
+  done
+
+  if [[ "${ALLOW_SELF_REVIEW:-0}" == "1" ]] && [[ "$host_gen" != "unknown" ]] && command -v "$host_gen" >/dev/null 2>&1; then
+    echo "WARNING: ALLOW_SELF_REVIEW=1，回退使用同源 CLI (${host_gen}) 执行评审。" >&2
+    invoke_cli_family "$host_gen" "$prompt_file" | tee "$output_file" || cli_rc=$?
+    if (( cli_rc != 0 )); then
+      echo "ERROR: 评审 CLI (${host_gen}) 进程异常退出 (exit=${cli_rc}，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
+      exit 3
+    fi
+    return 0
+  fi
+
+  echo "ERROR: 未找到与当前编码宿主 (${host_gen}) 异构的评审 CLI！请安装另一模型家族 CLI（codex / claude / gemini / opencode）或显式设置 PEER_REVIEW_CMD。" >&2
+  exit 2
+}
+
+resolve_input_file() {
+  local raw="$1"
+  if [[ -f "$raw" ]]; then
+    echo "$raw"
+  elif [[ -f "${CALLER_PWD}/${raw}" ]]; then
+    echo "${CALLER_PWD}/${raw}"
+  else
+    return 1
+  fi
+}
+
+REPO_ROOT_REAL="$(cd "$REPO_ROOT" && pwd -P)"
+
+file_sha256() {
+  local f="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  else
+    perl -MDigest::SHA=sha256_hex -e 'open(my $fh,"<:raw",$ARGV[0]) or die; local $/; print sha256_hex(<$fh>), "\n";' "$f"
+  fi
+}
+
+to_repo_rel_path() {
+  local target="$1"
+  [[ -e "$target" ]] || return 1
+  [[ ! -L "$target" ]] || return 1
+  local dir base abs_dir full
+  dir="$(dirname "$target")"
+  base="$(basename "$target")"
+  abs_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || return 1
+  full="${abs_dir}/${base}"
+  if [[ "$full" == "${REPO_ROOT_REAL}/"* ]]; then
+    printf '%s\n' "${full#${REPO_ROOT_REAL}/}"
+    return 0
+  fi
+  return 1
+}
+
+SPEC_STATE_ROOT="${REPO_ROOT}/.wt-meta/peer-review/_specs"
+
+spec_state_dir_for() {
+  local rel="$1"
+  local slug
+  slug="$(printf "$FMT_STR" "$rel" | tr '/:@ ' '----')"
+  printf '%s\n' "${SPEC_STATE_ROOT}/spec-${slug}"
+}
+
+spec_rebuttal_cksum() {
+  local sdir="$1"
+  if [[ -f "${sdir}/rebuttal.md" ]] && [[ -s "${sdir}/rebuttal.md" ]]; then
+    cksum < "${sdir}/rebuttal.md" | awk '{print $1 ":" $2}'
+  else
+    echo ""
+  fi
+}
+
+is_secret_or_noisy_path() {
+  local rel="$1"
+  case "$rel" in
+    ""|*..*|.git/*|.wt-meta/*|node_modules/*|target/*|dist/*|build/*|.next/*)
+      return 0 ;;
+    .env|.env.*|*/.env|*/.env.*|.npmrc|*/.npmrc|.pypirc|*/.pypirc|.netrc|*/.netrc)
+      return 0 ;;
+    *.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|*.kdbx|*.mobileprovision|id_rsa*|*/id_rsa*|id_ed25519*|*/id_ed25519*|*.lock|*.lockb)
+      return 0 ;;
+    *secret*|*Secret*|*SECRET*|*credential*|*Credential*|*CREDENTIAL*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+append_safe_repo_context_files() {
+  local out_file="$1"
+  local primary_file="${2:-}"
+  shift 2 || true
+  local -a candidates=()
+  local arg tok rel full
+  if [[ -f "${REPO_ROOT}/docs/PROJECT_CONTEXT.md" ]] && [[ ! -L "${REPO_ROOT}/docs/PROJECT_CONTEXT.md" ]]; then
+    candidates+=("docs/PROJECT_CONTEXT.md")
+  fi
+  for arg in "$@"; do
+    [[ -z "$arg" ]] && continue
+    if full="$(resolve_input_file "$arg" 2>/dev/null)" && rel="$(to_repo_rel_path "$full" 2>/dev/null)"; then
+      candidates+=("$rel")
+    fi
+  done
+  if [[ -n "$primary_file" ]] && [[ -f "$primary_file" ]]; then
+    while IFS= read -r tok; do
+      [[ -z "$tok" ]] && continue
+      if [[ -f "${REPO_ROOT}/${tok}" ]] && rel="$(to_repo_rel_path "${REPO_ROOT}/${tok}" 2>/dev/null)"; then
+        candidates+=("$rel")
+      fi
+    done < <(awk '
+      {
+        line = $0
+        while (match(line, /\140[^\140]+\140/)) {
+          tok = substr(line, RSTART + 1, RLENGTH - 2)
+          line = substr(line, RSTART + RLENGTH)
+          sub(/:[0-9]+(-[0-9]+)?$/, "", tok)
+          sub(/#L[0-9]+.*$/, "", tok)
+          gsub(/^[ \t]+|[ \t]+$/, "", tok)
+          sub(/^\.\//, "", tok)
+          sub(/^\//, "", tok)
+          if (tok ~ /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/ && tok !~ /\.\./) {
+            print tok
+          }
+        }
+      }
+    ' "$primary_file")
+  fi
+
+  local primary_rel=""
+  if [[ -n "$primary_file" ]]; then
+    primary_rel="$(to_repo_rel_path "$primary_file" 2>/dev/null || true)"
+  fi
+  local seen_list=""
+  local attached_cnt=0
+  for rel in "${candidates[@]+"${candidates[@]}"}"; do
+    [[ -z "$rel" ]] && continue
+    [[ "$rel" == "$primary_rel" ]] && continue
+    case $'\n'"$seen_list"$'\n' in
+      *$'\n'"$rel"$'\n'*) continue ;;
+    esac
+    seen_list="${seen_list}"$'\n'"${rel}"
+    is_secret_or_noisy_path "$rel" && continue
+    full="${REPO_ROOT}/${rel}"
+    [[ -f "$full" ]] && [[ ! -L "$full" ]] || continue
+    if [[ "$rel" != "docs/PROJECT_CONTEXT.md" ]]; then
+      git ls-files --error-unmatch "$rel" >/dev/null 2>&1 || continue
+    fi
+    perl -ne 'exit 1 if /\x00/' "$full" 2>/dev/null || continue
+    local max_lines=300
+    [[ "$rel" == "docs/PROJECT_CONTEXT.md" ]] && max_lines=400
+    local total_lines
+    total_lines="$(wc -l < "$full" | awk '{print $1}')"
+    printf '\n--- 存量仓库上下文: %s (共 %s 行，截取前 %s 行) ---\n' "$rel" "$total_lines" "$max_lines" >> "$out_file"
+    head -n "$max_lines" "$full" >> "$out_file"
+    if (( total_lines > max_lines )); then
+      printf '\n... [%s 其余 %d 行已省略] ...\n' "$rel" "$(( total_lines - max_lines ))" >> "$out_file"
+    fi
+    attached_cnt=$(( attached_cnt + 1 ))
+    if (( attached_cnt >= 9 )); then
+      break
+    fi
+  done
+  if (( attached_cnt == 0 )); then
+    printf '\n（未检出额外的存量架构或接口上下文文件）\n' >> "$out_file"
+  fi
+}
+
+list_hit_contract_paths() {
+  local base_sha="$1"
+  local head_sha="$2"
+  local custom_bounds=""
+  if [[ -f "${REPO_ROOT}/.contract-paths" ]] && [[ ! -L "${REPO_ROOT}/.contract-paths" ]]; then
+    custom_bounds="$(awk '
+      {
+        gsub(/\r$/, "")
+        sub(/[ \t]*#.*$/, "")
+        gsub(/^[ \t]+|[ \t]+$/, "")
+        sub(/^[-*][ \t]+/, "")
+        gsub(/^\140|\140$/, "")
+        gsub(/^[ \t]+|[ \t]+$/, "")
+        gsub(/\\/, "/")
+        sub(/^\.\//, "")
+        sub(/^\//, "")
+        sub(/\/\*\*?$/, "/")
+      }
+      $0 != "" && $0 != "." && $0 !~ /^\*+\/?$/ { print }
+    ' "${REPO_ROOT}/.contract-paths")"
+  fi
+
+  while IFS= read -r file; do
+    [[ -z "$file" ]] && continue
+    if awk -v p="$file" 'BEGIN {
+      if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+      if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+          p ~ /(^|\/)test_[^\/]+\.py$/ ||
+          p ~ /_test\.(go|py|rs)$/ ||
+          p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+          p ~ /Tests?\.(java|kt|cs)$/) exit 1
+      if (p ~ /(^|\/)migrations\// ||
+          p ~ /(^|\/)alembic\/versions\// ||
+          p ~ /(^|\/)schema\.prisma$/ ||
+          p ~ /(^|\/)schema\.sql$/ ||
+          p ~ /(^|\/)drizzle\/.*schema\.(ts|js)$/ ||
+          p ~ /(^|\/)(db|database|sql)\/schema\.(sql|rb|ts|go|rs)$/ ||
+          p ~ /\.proto$/ || p ~ /(^|\/)proto\// ||
+          p ~ /\.(graphql|gql)$/ ||
+          p ~ /(^|\/)(openapi|swagger)\.(ya?ml|json)$/ || p ~ /(^|\/)openapi\// ||
+          p ~ /(^|\/)(contracts|api-contracts|shared-types|ipc-contracts)\// ||
+          p ~ /(^|\/)src-tauri\/(capabilities|permissions)\//) exit 0
+      exit 1
+    }'; then
+      printf '%s\n' "$file"
+      continue
+    fi
+    if [[ -n "$custom_bounds" ]]; then
+      if awk -v p="$file" 'BEGIN {
+        if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+        if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+            p ~ /(^|\/)test_[^\/]+\.py$/ ||
+            p ~ /_test\.(go|py|rs)$/ ||
+            p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+            p ~ /Tests?\.(java|kt|cs)$/) exit 1
+        exit 0
+      }'; then
+        while IFS= read -r cbound; do
+          [[ -z "$cbound" ]] && continue
+          local norm_cdir="${cbound%/}/"
+          if [[ "$file" == "$cbound" ]] || [[ "$file" == "$norm_cdir"* ]]; then
+            printf '%s\n' "$file"
+            break
+          fi
+        done <<< "$custom_bounds"
+      fi
+    fi
+  done < <(git -c core.quotepath=false diff --no-renames --name-only "$base_sha" "$head_sha")
+}
+
+require_approved_specs_before_code_r1() {
+  local base_sha="$1"
+  local head_sha="$2"
+  local senv sdir cur_hash stamp_hash
+  for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+    [[ -f "$senv" ]] || continue
+    sdir="$(dirname "$senv")"
+    (
+      # shellcheck disable=SC1090
+      source "$senv"
+      if [[ -z "${SPEC_REL_PATH:-}" ]] || [[ ! -f "${REPO_ROOT}/${SPEC_REL_PATH}" ]]; then
+        exit 0
+      fi
+      cur_hash="$(file_sha256 "${REPO_ROOT}/${SPEC_REL_PATH}")"
+      spec_relevant=0
+      if [[ "$cur_hash" == "${SPEC_LAST_SHA256:-}" ]] || [[ "$cur_hash" == "${SPEC_R1_SHA256:-}" ]]; then
+        spec_relevant=1
+      elif ! git -c core.quotepath=false diff --quiet "$base_sha" "$head_sha" -- "$SPEC_REL_PATH" 2>/dev/null; then
+        spec_relevant=1
+      fi
+      if (( spec_relevant == 1 )); then
+        if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
+          echo "ERROR [前置契约蓝图处于硬熔断锁定态]: '${SPEC_REL_PATH}' 在契约蓝图深审中触发硬熔断（详见 ${SPEC_LAST_VERDICT_FILE:-${sdir}/spec-r2-verdict.md}）！请立即停机交人类架构师裁决。" >&2
+          exit 42
+        fi
+        if [[ ! -f "${sdir}/SPEC_APPROVED" ]]; then
+          echo "ERROR [前置契约蓝图尚未封账获批]: 检测到契约蓝图 '${SPEC_REL_PATH}' 仍在契约深审核销中，尚未拿到 SPEC_APPROVED 印章！" >&2
+          echo "地基未稳严禁进入代码 r1 评审！请先完成蓝图封账核销: scripts/local-peer-review.sh ${SPEC_NEXT_CMD:-contract-spec-r2} ${SPEC_REL_PATH}" >&2
+          exit 1
+        fi
+      fi
+    ) || exit $?
+  done
+
+  while IFS= read -r dfile; do
+    [[ -z "$dfile" ]] && continue
+    case "$dfile" in
+      docs/specs/*/*.md|docs/specs/*.md)
+        [[ -f "${REPO_ROOT}/${dfile}" ]] || continue
+        sdir="$(spec_state_dir_for "$dfile")"
+        cur_hash="$(file_sha256 "${REPO_ROOT}/${dfile}")"
+        stamp_hash=""
+        [[ -f "${sdir}/SPEC_APPROVED" ]] && stamp_hash="$(cat "${sdir}/SPEC_APPROVED")"
+        if [[ "$stamp_hash" != "$cur_hash" ]]; then
+          echo "ERROR [新增/修改的模块架构蓝图尚未通过最新契约深审]: 检测到当前分支修改了 '${dfile}'，但尚未持有匹配最新内容的 SPEC_APPROVED 印章！" >&2
+          echo "严禁用 30 秒 plan 微审替代或获批后私改蓝图！请先执行: scripts/local-peer-review.sh contract-spec ${dfile}" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done < <(git -c core.quotepath=false diff --diff-filter=ACMR --no-renames --name-only "$base_sha" "$head_sha")
+}
+
+is_head_approved() {
+  local head_sha
+  head_sha="$(git rev-parse HEAD)"
+  [[ -f "${STATE_DIR}/APPROVED" ]] && [[ "$(cat "${STATE_DIR}/APPROVED")" == "$head_sha" ]]
+}
+
+require_clean_tracked_tree() {
+  local dirty
+  dirty="$(git -c core.quotepath=false status --porcelain --untracked-files=normal | awk 'substr($0, 4) !~ /^\.wt-meta(\/|$)/ {print}')"
+  if [[ -n "$dirty" ]]; then
+    echo "ERROR: 当前 Worktree 存在未提交的改动，请先 git add && git commit 后再发起本地封账评审（确保评审快照 SHA 可精确锚定）：" >&2
+    echo "$dirty" >&2
+    exit 1
+  fi
+}
+
+run_deterministic_preflight() {
+  if [[ -z "$VERIFY_CMD" ]] || [[ "$VERIFY_CMD" == "<"* ]]; then
+    echo "[Preflight] 未配置 LOCAL_VERIFY_CMD，跳过本地预检。"
+    return 0
+  fi
+  echo "[Preflight] 先跑本地确定性门禁（零 Token 消耗拦截编译/类型/单测错误）: $VERIFY_CMD"
+  local pre_rc=0
+  ( CI="${CI:-true}" eval "$VERIFY_CMD" < /dev/null ) || pre_rc=$?
+  if (( pre_rc != 0 )); then
+    echo "ERROR: 本地确定性预检未通过 (exit=${pre_rc})！请先修复编译/类型/单测错误并提交后再发起异构评审（本轮未消耗评审轮次）。" >&2
+    exit 1
+  fi
+}
+
+check_diff_hygiene_and_secrets() {
+  local base_sha="$1"
+  local head_sha="$2"
+  local eff_allow_gov="${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+  if [[ "$eff_allow_gov" != "1" ]] && [[ ! "$CURRENT_BRANCH" =~ ^(chore|docs|build|ci)/.*(governance|harness|bootstrap|upgrade|agents|workflow|gate|playbook|rules) ]]; then
+    local hit_gov
+    hit_gov="$(git -c core.quotepath=false diff --no-renames --name-only "$base_sha" "$head_sha" | awk '
+      index($0, ".github/") == 1 ||
+      index($0, ".agents/skills/ship-stack/") == 1 ||
+      index($0, ".agents/skills/ship-release/") == 1 ||
+      $0 == ".claude/commands/ship-stack.md" ||
+      $0 == ".claude/commands/ship-release.md" ||
+      $0 == "scripts/local-peer-review.sh" ||
+      $0 == "scripts/release-preflight.sh" ||
+      $0 == ".config/wt.toml" ||
+      $0 == ".worktreeinclude" ||
+      $0 == ".contract-paths" ||
+      $0 == "CONCEPTS.md" || $0 == "AGENTS.md" || $0 == "CLAUDE.md" || $0 == "REVIEW.md" { print }
+    ')"
+    if [[ -n "$hit_gov" ]]; then
+      echo "ERROR: 检测到常规分支改动了受 Gate 1 保护的治理路径或新建了根 CONCEPTS.md（本轮未消耗评审轮次）：" >&2
+      echo "$hit_gov" >&2
+      echo "若由 /ce-compound 副作用引起，请还原上述文件并仅保留 docs/solutions/**/*.md；若确属人类授权的治理维护（提 PR 将挂 allow-governance-edit 标签），请以 ALLOW_GOVERNANCE_EDIT=1 重跑。" >&2
+      exit 1
+    fi
+  fi
+  local leaked_secrets
+  leaked_secrets="$(git -c core.quotepath=false diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ --unified=0 "$base_sha" "$head_sha" -- 'docs/solutions/' | perl -ne '
+    if (/^\+\+\+ b\/(.+)/) { $cur = $1; chomp($cur); next; }
+    next unless /^\+[^+]/;
+    my $ln = substr($_, 1);
+    if ($ln =~ /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/) {
+      print "$cur: private-key-header\n";
+      next;
+    }
+    while ($ln =~ /(gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{34,}|npm_[A-Za-z0-9]{36,}|sk-(?:proj|ant-api03|live)-[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9]{10,}-[0-9A-Za-z-]{16,})/g) {
+      my $tok = $1;
+      next if $tok =~ /(?:EXAMPLE|REDACTED|PLACEHOLDER|DUMMY|FAKE|MOCK|YOUR_API_KEY)/i;
+      next if $tok =~ /(.)\1{6,}/;
+      print "$cur: high-confidence-live-token\n";
+      last;
+    }
+  ')"
+  if [[ -n "$leaked_secrets" ]]; then
+    echo "ERROR: 检测到 docs/solutions/ 经验沉淀文档疑似包含未脱敏的真实私钥或高危凭据（已在外发评审 CLI 前拦截，本轮未消耗评审轮次）：" >&2
+    echo "$leaked_secrets" >&2
+    echo "请将凭据脱敏为 <REDACTED> 后重新提交再发起评审。" >&2
+    exit 1
+  fi
+}
+
+write_filtered_diff() {
+  local base_sha="$1"
+  local head_sha="$2"
+  local out_file="$3"
+  git -c core.quotepath=false diff "${base_sha}..${head_sha}" -- . \
+    ':(exclude)*.lock' ':(exclude)*.lockb' \
+    ':(exclude)package-lock.json' ':(exclude)*/package-lock.json' \
+    ':(exclude)npm-shrinkwrap.json' ':(exclude)*/npm-shrinkwrap.json' \
+    ':(exclude)pnpm-lock.yaml' ':(exclude)*/pnpm-lock.yaml' \
+    ':(exclude)shrinkwrap.yaml' ':(exclude)*/shrinkwrap.yaml' \
+    ':(exclude)Package.resolved' ':(exclude)*/Package.resolved' \
+    ':(exclude)go.sum' ':(exclude)*/go.sum' > "$out_file"
+}
+
+rebuttal_cksum() {
+  if [[ -f "${STATE_DIR}/rebuttal.md" ]] && [[ -s "${STATE_DIR}/rebuttal.md" ]]; then
+    cksum < "${STATE_DIR}/rebuttal.md" | awk '{print $1 ":" $2}'
+  else
+    echo ""
+  fi
+}
+
+require_valid_verdict() {
+  local file="$1"
+  local v
+  v="$(awk '
+    {
+      line = $0
+      gsub(/\r$/, "", line)
+      gsub(/^[ \t*\140]+|[ \t*\140]+$/, "", line)
+      if (line == "VERDICT: APPROVED") res = "APPROVED"
+      else if (line == "VERDICT: CHANGES_REQUESTED") res = "CHANGES_REQUESTED"
+    }
+    END { print res }
+  ' "$file")"
+  if [[ "$v" != "APPROVED" ]] && [[ "$v" != "CHANGES_REQUESTED" ]]; then
+    echo "ERROR: 异构评审 CLI 未返回独立成行的有效判定标记（可能遭遇流式截断、API 限流或格式异常，详见 ${file}）。本轮不计入封账轮次，修复后可直接重跑！" >&2
+    exit 3
+  fi
+  echo "$v"
+}
+
+parse_r1_blocker_count() {
+  local file="$1"
+  awk '
+    {
+      raw = $0
+      gsub(/\r$/, "", raw)
+      clean = raw
+      gsub(/^[ \t*\140>-]+|[ \t*\140]+$/, "", clean)
+      u_clean = toupper(clean)
+      if (match(u_clean, /^BLOCKER_COUNT:[ \t]*[0-9]+$/)) {
+        val = u_clean
+        sub(/^BLOCKER_COUNT:[ \t]*/, "", val)
+        explicit_cnt = val + 0
+      }
+      if (match(clean, /^(###?[ \t]+|[0-9]+\.[ \t]+)?\[[BC][1-9]\]/)) {
+        rem = clean
+        sub(/^(###?[ \t]+|[0-9]+\.[ \t]+)?/, "", rem)
+        head_seen[substr(rem, 1, 4)] = 1
+      }
+      scan = raw
+      while (match(scan, /\[[BC][1-9]\]/)) {
+        any_seen[substr(scan, RSTART, RLENGTH)] = 1
+        scan = substr(scan, RSTART + RLENGTH)
+      }
+    }
+    END {
+      h_cnt = 0
+      for (k in head_seen) h_cnt++
+      a_cnt = 0
+      for (k in any_seen) a_cnt++
+      if (explicit_cnt > 0) print explicit_cnt
+      else if (h_cnt > 0) print h_cnt
+      else if (a_cnt > 0) print a_cnt
+      else print 1
+    }
+  ' "$file"
+}
+
+parse_r2_convergence() {
+  local file="$1"
+  local r1_cnt="$2"
+  awk -v r1_cnt="$r1_cnt" '
+    BEGIN {
+      unres_explicit = -1
+      new_reg = 0
+      esc = "NONE"
+    }
+    {
+      raw = $0
+      gsub(/\r$/, "", raw)
+      clean = raw
+      gsub(/^[ \t*\140>-]+|[ \t*\140]+$/, "", clean)
+      u_clean = toupper(clean)
+
+      if (match(u_clean, /^UNRESOLVED_COUNT:[ \t]*[0-9]+$/)) {
+        val = u_clean
+        sub(/^UNRESOLVED_COUNT:[ \t]*/, "", val)
+        unres_explicit = val + 0
+      } else if (match(u_clean, /^NEW_REGRESSIONS:[ \t]*[0-9]+$/)) {
+        val = u_clean
+        sub(/^NEW_REGRESSIONS:[ \t]*/, "", val)
+        new_reg = val + 0
+      } else if (match(u_clean, /^ESCALATION_REASON:[ \t]*[A-Z0-9_]+$/)) {
+        val = u_clean
+        sub(/^ESCALATION_REASON:[ \t]*/, "", val)
+        if (val == "ARCH_CONTRACT_CONFLICT") esc = "ARCH_CONTRACT_CONFLICT"
+      }
+
+      if (u_clean ~ /^(===|VERDICT:|UNRESOLVED_COUNT:|NEW_REGRESSIONS:|ESCALATION_REASON:)/) {
+        cur_bid = ""
+      }
+      u_line = toupper(raw)
+      has_unres = (u_line ~ /(^|[^A-Z])UNRESOLVED([^A-Z]|$)/ || raw ~ /(未解决|未核销|待修|唯一待修|仍存在|尚未修复)/)
+      has_res = (u_line ~ /(^|[^A-Z])RESOLVED([^A-Z]|$)/ || raw ~ /(已核销|已解决|已修复)/)
+      pol = ""
+      if (has_unres && !has_res) pol = "UNRESOLVED"
+      else if (has_res && !has_unres) pol = "RESOLVED"
+      else if (has_unres && has_res) pol = "MIXED"
+
+      n_bids = 0
+      scan_b = raw
+      while (match(scan_b, /\[[BC][1-9]\]/)) {
+        n_bids++
+        line_bids[n_bids] = substr(scan_b, RSTART, RLENGTH)
+        scan_b = substr(scan_b, RSTART + RLENGTH)
+      }
+      if (n_bids > 0) {
+        cur_bid = (n_bids == 1) ? line_bids[1] : ""
+        if (pol == "UNRESOLVED" || pol == "RESOLVED") {
+          for (bi = 1; bi <= n_bids; bi++) {
+            bkey = line_bids[bi]
+            if (pol == "UNRESOLVED") item_state[bkey] = "UNRESOLVED"
+            else if (item_state[bkey] != "UNRESOLVED") item_state[bkey] = "RESOLVED"
+          }
+        }
+      } else if (cur_bid != "" && (pol == "UNRESOLVED" || pol == "RESOLVED")) {
+        if (pol == "UNRESOLVED") item_state[cur_bid] = "UNRESOLVED"
+        else if (item_state[cur_bid] != "UNRESOLVED") item_state[cur_bid] = "RESOLVED"
+      }
+    }
+    END {
+      unres_tags = 0
+      res_tags = 0
+      for (k in item_state) {
+        if (item_state[k] == "UNRESOLVED") unres_tags++
+        else if (item_state[k] == "RESOLVED") res_tags++
+      }
+      if (unres_explicit >= 0) {
+        m = unres_explicit
+      } else if (unres_tags > 0) {
+        m = unres_tags
+      } else if (res_tags > 0 && res_tags < r1_cnt) {
+        m = r1_cnt - res_tags
+      } else {
+        m = r1_cnt
+      }
+      if (m == 0 && new_reg == 0) {
+        m = 1
+      }
+      printf "%d|%d|%s\n", m, new_reg, esc
+    }
+  ' "$file"
+}
+
+MODE="${1:-help}"
+
+case "$MODE" in
+  plan)
+    RAW_PLAN="${2:?用法: scripts/local-peer-review.sh plan <plan.md>（跨模块架构/Wave 0 蓝图请用 contract-spec）}"
+    if ! PLAN_FILE="$(resolve_input_file "$RAW_PLAN")"; then
+      echo "ERROR: 找不到计划文档: $RAW_PLAN" >&2
+      exit 1
+    fi
+    PLAN_REL="$(to_repo_rel_path "$PLAN_FILE" 2>/dev/null || true)"
+    case "${PLAN_REL:-$RAW_PLAN}" in
+      docs/specs/*|*contract-spec*|*contract_spec*)
+        echo "ERROR: '${PLAN_REL:-$RAW_PLAN}' 属于跨模块架构或脊柱契约蓝图，严禁使用 30 秒轻量 plan 微审放水！" >&2
+        echo "请改用挂载存量上下文的有状态契约深审: scripts/local-peer-review.sh contract-spec ${RAW_PLAN}" >&2
+        exit 1
+        ;;
+    esac
+    PLAN_PROMPT="${STATE_DIR}/plan-prompt.txt"
+    PLAN_OUT="${STATE_DIR}/plan-review.md"
+    {
+      cat <<EOF
+你是只读异构架构评审员（Generator != Reviewer）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 微审），严禁讨论代码风格、命名品味或过度设计。
+仅围绕以下 3 个维度排查致命架构硬伤（最多列出 3 条，若无硬伤直接放行）：
+1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏共享契约（若触及跨模块契约/DB 表结构，必须打回要求先拆 contract-spine 走深度契约审查）？
+2. 核心异常分支、并发幂等、事务回滚或鉴权边界是否有致命遗漏？
+3. PR 切片是否满足每层核心手写逻辑 <= 250 行（新子域上限 400 行）且每层可独立编译单测、支持由底向上逐层独立合入主干？
+
+输出格式要求：
+- 若存在致命硬伤，按 [P1]..[P3] 编号给出具体修正建议，并在最后一行单独输出:
+VERDICT: CHANGES_REQUESTED
+- 若无致命硬伤，简述确认结论，并在最后一行单独输出:
+VERDICT: APPROVED
+
+=== 待审单域计划文档 (${RAW_PLAN}) ===
+EOF
+      cat "$PLAN_FILE"
+    } > "$PLAN_PROMPT"
+    echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
+    run_peer_llm "$PLAN_PROMPT" "$PLAN_OUT"
+    VERDICT="$(require_valid_verdict "$PLAN_OUT")"
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      echo "[Plan 微审通过] 架构与切片边界清晰，可开始第一层 TDD 编码。"
+      exit 0
+    else
+      echo "[Plan 微审需修正] 请在写业务代码前按 ${PLAN_OUT} 修正计划（最多再微调 1 次，严禁反复拉锯）。" >&2
+      exit 1
+    fi
+    ;;
+
+  contract-spec)
+    RAW_SPEC="${2:?用法: scripts/local-peer-review.sh contract-spec <design-or-contract.md> [关联存量接口/Schema文件...]}"
+    shift 2 || true
+    if ! SPEC_FILE="$(resolve_input_file "$RAW_SPEC")"; then
+      echo "ERROR: 找不到契约蓝图文档: $RAW_SPEC" >&2
+      exit 1
+    fi
+    if ! SPEC_REL="$(to_repo_rel_path "$SPEC_FILE")"; then
+      echo "ERROR: 契约蓝图必须位于当前仓库目录内且不得为符号链接: $RAW_SPEC" >&2
+      exit 1
+    fi
+    SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    mkdir -p "$SPEC_DIR"
+    CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
+
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${SPEC_DIR}/SPEC_APPROVED")" == "$CUR_SPEC_HASH" ]]; then
+      echo "[Info] 契约蓝图 '${SPEC_REL}' (${CUR_SPEC_HASH:0:12}) 已持有有效的 SPEC_APPROVED 印章，无需重复初审。"
+      exit 0
+    fi
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]]; then
+      echo "[Info] 检测到 '${SPEC_REL}' 在获批后发生了内容变更，旧 SPEC_APPROVED 印章自动失效，重新启动第 1 轮契约深审..."
+      rm -f "${SPEC_DIR}/SPEC_APPROVED" "${SPEC_DIR}/spec-state.env" "${SPEC_DIR}/rebuttal.md" "${SPEC_DIR}"/spec-r*
+    elif [[ -f "${SPEC_DIR}/spec-state.env" ]]; then
+      # shellcheck disable=SC1090
+      source "${SPEC_DIR}/spec-state.env"
+      if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
+        echo "ERROR [契约蓝图深审硬熔断已激活]: '${SPEC_REL}' 已在第 ${SPEC_ROUND:-2} 轮触发硬熔断（详见 ${SPEC_LAST_VERDICT_FILE:-${SPEC_DIR}/spec-r2-verdict.md}）！" >&2
+        echo "严禁重跑 contract-spec 绕过封账熔断！请交人类拍板（人类授权继续修订执行: scripts/local-peer-review.sh continue-sealed --human-approved ${SPEC_REL}）。" >&2
+        exit 42
+      elif [[ "${SPEC_ROUND:-0}" -ge 1 ]]; then
+        echo "ERROR: '${SPEC_REL}' 已完成第 1 轮契约封账初审（账单已冻结于 ${SPEC_DIR}/spec-r1-ledger.md）！" >&2
+        echo "修订蓝图后请直接运行增量核销: scripts/local-peer-review.sh ${SPEC_NEXT_CMD:-contract-spec-r2} ${SPEC_REL}" >&2
+        exit 1
+      fi
+    fi
+
+    SPEC_PROMPT="${SPEC_DIR}/spec-r1-prompt.txt"
+    SPEC_LEDGER="${SPEC_DIR}/spec-r1-ledger.md"
+    cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-r1.snapshot.md"
+    cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+    {
+      cat <<EOF
+你是只读首席异构架构契约审计官（Generator != Reviewer，深度封账重审模式 — 严禁按 30 秒微审敷衍放水！）。
+项目契约与跨 Worktree 架构蓝图是所有后续并行开发的地基；一旦契约存在歧义、共享状态碰撞或漏定错误/兼容语义，下游多个 Worktree 将大规模返工。
+
+请结合下方【存量仓库上下文】对【待审架构与脊柱契约蓝图 (${SPEC_REL})】逐项执行严苛的【六维脊柱契约必审红线】排查：
+1. 【跨 Worktree 物理文件正交与防合并热点】：各并行子域的目录边界与扩展注册接缝是否物理隔离？是否存在多个子域必须同时高频修改同一个中心巨型 enum / match 分发器 / 路由表而未设计模块化分片或插件注册接缝的冲突隐患？
+2. 【业务不变量与双态开关强类型唯一收口（Parse, Don't Validate）】：前缀剥离/ID 规范化、单位/时区/金额精度、三态空值（未传 vs null vs 空串）、合法状态机跃迁是否在契约层定义为唯一受控强类型（Newtype）或单一解析函数？严禁把“裸字符串/裸数值 + 布尔兼容开关”丢给下游各模块各自手写 if 判断！
+3. 【前后向线级兼容与 Expand-Contract 演进】：跨进程/前后端 DTO、Tauri IPC 命令签名、HTTP/RPC/Proto 报文字段命名策略（camelCase/snake_case）、缺省值容错、未知枚举兜底是否与存量代码一致且向后兼容？DB Migration 是否满足零锁表可回滚（严禁无默认值直接新增 NOT NULL 列或破坏性删改在用列）？
+4. 【失败分类、幂等、超时取消与并发所有权】：是否显式定义了结构化错误码枚举（严格区分可重试瞬态错误与不可重试终态错误）、写操作跨边界幂等键或乐观锁版本号（revision/CAS）、超时取消传播及锁持有边界（严禁跨异步 I/O 持锁）？
+5. 【Wave 1 / contract-spine 契约黄金单测计划完备性】：蓝图是否明确规划了契约层必带的自动化契约测试（DTO/IPC 序列化往返黄金快照单测、旧版缺省报文反序列化兼容单测、契约强类型正反双态单测、DB Migration 实跑校验）？缺少契约测试方案必须打回！
+6. 【未完成能力零泄漏围栏与切片可合入性】：未完成特性是否全部收束在默认 false 的 Feature Flag 或显式返回受控错误的 TODO(stub) 围栏内？后续 Wave 切片是否满足每层核心逻辑 <= 250 行（新子域上限 400 行）且由底向上每层可独立绿灯合入主干？
+
+【评审纪律与输出格式】：
+- 严禁挑刺排版措辞或纯主观命名偏好；仅针对上述六维地基隐患一次性封账列出最多 8 条 P0/P1 架构阻断项，按 [C1]..[C8] 独立成行编号，写明「冲突点/漏点 + 对下游并行开发的破坏机制 + 精确契约修订要求」。未在本轮列出的未改动章节，后续复审一律封账免追诉！
+- 仓库 REVIEW.md 宪章参考如下：
+EOF
+      [[ -f "${REPO_ROOT}/REVIEW.md" ]] && cat "${REPO_ROOT}/REVIEW.md"
+      printf '\n=== 存量仓库架构与关联源码上下文 ===\n'
+    } > "$SPEC_PROMPT"
+    append_safe_repo_context_files "$SPEC_PROMPT" "$SPEC_FILE" "$@"
+    {
+      cat <<EOF
+
+=== 待审架构与脊柱契约蓝图 (${SPEC_REL}) ===
+EOF
+      cat "$SPEC_FILE"
+      cat <<'EOF'
+
+请输出六维契约审查账单，并在末尾最后两行严格输出阻断项总数与判定标记：
+BLOCKER_COUNT: <0到8的整数>
+VERDICT: APPROVED
+（或当存在 P0/P1 契约阻断项时最后一行输出 VERDICT: CHANGES_REQUESTED）
+EOF
+    } >> "$SPEC_PROMPT"
+
+    echo "=== [Gate 0 · 脊柱契约蓝图六维深审 R1] 正在深度审阅 ${SPEC_REL}（已挂载仓库上下文） ==="
+    run_peer_llm "$SPEC_PROMPT" "$SPEC_LEDGER"
+    VERDICT="$(require_valid_verdict "$SPEC_LEDGER")"
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      SPEC_CNT=0
+      SPEC_NEXT="DONE"
+    else
+      SPEC_CNT="$(parse_r1_blocker_count "$SPEC_LEDGER")"
+      SPEC_NEXT="contract-spec-r2"
+    fi
+    {
+      printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+      printf 'SPEC_R1_SHA256=%q\n' "$CUR_SPEC_HASH"
+      printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+      printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_LEDGER"
+      printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'SPEC_BLOCKER_COUNT=%d\n' "$SPEC_CNT"
+      printf 'SPEC_ROUND=1\n'
+      printf 'SPEC_MAX_ROUNDS=2\n'
+      printf 'SPEC_HALTED_42=0\n'
+      printf 'SPEC_NEXT_CMD=%q\n' "$SPEC_NEXT"
+      printf 'SPEC_R1_VERDICT=%q\n' "$VERDICT"
+    } > "${SPEC_DIR}/spec-state.env"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      echo "$CUR_SPEC_HASH" > "${SPEC_DIR}/SPEC_APPROVED"
+      echo "[契约蓝图深审一次通过] 已签发绑定蓝图内容哈希的 SPEC_APPROVED 印章 (${CUR_SPEC_HASH:0:12})！"
+      exit 0
+    else
+      rm -f "${SPEC_DIR}/SPEC_APPROVED"
+      echo "[契约蓝图深审待修] 共锁定 ${SPEC_CNT} 项契约地基阻断项至 ${SPEC_LEDGER}。" >&2
+      echo "请按账单直接修订 ${SPEC_REL} 补齐契约边界与测试设计，然后执行封账复审: scripts/local-peer-review.sh contract-spec-r2 ${SPEC_REL}" >&2
+      exit 1
+    fi
+    ;;
+
+  contract-spec-r2)
+    RAW_SPEC="${2:?用法: scripts/local-peer-review.sh contract-spec-r2 <design-or-contract.md> [关联存量文件...]}"
+    shift 2 || true
+    if ! SPEC_FILE="$(resolve_input_file "$RAW_SPEC")" || ! SPEC_REL="$(to_repo_rel_path "$SPEC_FILE")"; then
+      echo "ERROR: 找不到有效的仓库内契约蓝图文档: $RAW_SPEC" >&2
+      exit 1
+    fi
+    SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${SPEC_DIR}/SPEC_APPROVED")" == "$CUR_SPEC_HASH" ]]; then
+      echo "[Info] 契约蓝图 '${SPEC_REL}' 已持有有效的 SPEC_APPROVED 印章。"
+      exit 0
+    fi
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]]; then
+      echo "ERROR: 契约蓝图 '${SPEC_REL}' 曾获批 SPEC_APPROVED，但此后内容又发生了修改！请重新执行第 1 轮契约深审: scripts/local-peer-review.sh contract-spec ${SPEC_REL}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${SPEC_DIR}/spec-state.env" ]] || [[ ! -f "${SPEC_DIR}/spec-r1-ledger.md" ]]; then
+      echo "ERROR: 未找到 '${SPEC_REL}' 的第 1 轮契约深审账单，请先执行: scripts/local-peer-review.sh contract-spec ${SPEC_REL}" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${SPEC_DIR}/spec-state.env"
+    if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
+      echo "ERROR [契约蓝图深审硬熔断已激活]: '${SPEC_REL}' 已在第 ${SPEC_ROUND:-2} 轮触发硬熔断（详见 ${SPEC_LAST_VERDICT_FILE}）！请交人类拍板。" >&2
+      exit 42
+    fi
+    if (( ${SPEC_ROUND:-0} >= 2 )); then
+      echo "ERROR: 第 2 轮契约蓝图核销已完成，请直接运行: scripts/local-peer-review.sh ${SPEC_NEXT_CMD:-contract-spec-r3} ${SPEC_REL}" >&2
+      exit 1
+    fi
+
+    CUR_SPEC_REB="$(spec_rebuttal_cksum "$SPEC_DIR")"
+    PURE_SPEC_REBUTTAL=0
+    if [[ "$CUR_SPEC_HASH" == "${SPEC_R1_SHA256:-}" ]]; then
+      if [[ -z "$CUR_SPEC_REB" ]] || [[ "$CUR_SPEC_REB" == "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
+        echo "ERROR: 契约蓝图 '${SPEC_REL}' 内容未发生任何修改（若确属误报申诉，请将依据写入 ${SPEC_DIR}/rebuttal.md 后再跑 contract-spec-r2）。" >&2
+        exit 1
+      fi
+      PURE_SPEC_REBUTTAL=1
+    fi
+
+    SPEC_DIFF="${SPEC_DIR}/spec-r2.diff"
+    diff -u "${SPEC_DIR}/spec-r1.snapshot.md" "$SPEC_FILE" > "$SPEC_DIFF" || true
+    SPEC_R2_PROMPT="${SPEC_DIR}/spec-r2-prompt.txt"
+    SPEC_R2_OUT="${SPEC_DIR}/spec-r2-verdict.md"
+    {
+      cat <<EOF
+你是只读首席异构架构契约审计官（第 2 轮：契约蓝图封账账单增量核销 / Sealed Spec Delta Verification）。
+待审蓝图: ${SPEC_REL} | R1 初始契约阻断数: ${SPEC_BLOCKER_COUNT:-1}
+
+【封账核销纪律 — 严禁移动球门】：
+1. 逐条核销下方《第 1 轮契约深审账单》中的 [C1]..[Ck] 是否已在修订版蓝图中彻底闭环明确（或被合理申诉证据证伪），必须按 "- [C1]: RESOLVED" 或 "- [C1]: UNRESOLVED (仍缺失的具体契约定义)" 逐项标明；
+2. 检查本次蓝图修订增量本身是否引入了新的自相矛盾或破坏性契约漏洞；严禁对 R1 未报错的未改动章节追加新挑刺！
+3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT，否则标为 NONE。
+
+=== 第 1 轮契约深审封账账单 (spec-r1-ledger.md) ===
+EOF
+      cat "${SPEC_DIR}/spec-r1-ledger.md"
+      cat <<'EOF'
+
+=== 架构申诉说明 (如有) ===
+EOF
+      if [[ -f "${SPEC_DIR}/rebuttal.md" ]]; then cat "${SPEC_DIR}/rebuttal.md"; else echo "（无申诉说明）"; fi
+      cat <<'EOF'
+
+=== 本轮契约蓝图修订 Diff ===
+EOF
+      cat "$SPEC_DIFF"
+      printf '\n=== 存量仓库上下文核对 ===\n'
+    } > "$SPEC_R2_PROMPT"
+    append_safe_repo_context_files "$SPEC_R2_PROMPT" "$SPEC_FILE" "$@"
+    {
+      cat <<EOF
+
+=== 修订后完整契约蓝图全文 (${SPEC_REL}) ===
+EOF
+      cat "$SPEC_FILE"
+      cat <<'EOF'
+
+请逐条输出 [C1]..[Ck] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出：
+UNRESOLVED_COUNT: <剩余未解决的R1契约阻断项整数>
+NEW_REGRESSIONS: <本次修订新引入的确凿P0/P1契约缺陷整数>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+VERDICT: APPROVED
+（或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
+EOF
+    } >> "$SPEC_R2_PROMPT"
+
+    echo "=== [Gate 0 · 脊柱契约蓝图深审 R2 封账核销] 正在核验 ${SPEC_REL} ==="
+    run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT"
+    VERDICT="$(require_valid_verdict "$SPEC_R2_OUT")"
+    cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      {
+        printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+        printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
+        printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+        printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
+        printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+        printf 'SPEC_ROUND=2\n'
+        printf 'SPEC_MAX_ROUNDS=2\n'
+        printf 'SPEC_HALTED_42=0\n'
+        printf 'SPEC_NEXT_CMD=%q\n' "DONE"
+        printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R2_VERDICT=%q\n' "$VERDICT"
+      } > "${SPEC_DIR}/spec-state.env"
+      echo "$CUR_SPEC_HASH" > "${SPEC_DIR}/SPEC_APPROVED"
+      echo "[契约蓝图 R2 核销通过] 已签发绑定最新蓝图哈希的 SPEC_APPROVED 印章 (${CUR_SPEC_HASH:0:12})！"
+      exit 0
+    else
+      rm -f "${SPEC_DIR}/SPEC_APPROVED"
+      IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
+      TOT_REM_C=$(( UNRES_C + NEW_REG_C ))
+      CAN_SPEC_R3=0
+      SPEC_HALT_WHY=""
+      if [[ "$ESC_C" == "ARCH_CONTRACT_CONFLICT" ]]; then
+        SPEC_HALT_WHY="涉及跨系统/外部协议根本冲突 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$PURE_SPEC_REBUTTAL" == "1" ]]; then
+        SPEC_HALT_WHY="未修订蓝图仅提交申诉且被异构架构审计驳回"
+      elif (( TOT_REM_C < ${SPEC_BLOCKER_COUNT:-1} )); then
+        CAN_SPEC_R3=1
+      elif (( ${SPEC_BLOCKER_COUNT:-1} == 1 && UNRES_C == 1 && NEW_REG_C == 0 )); then
+        CAN_SPEC_R3=1
+      else
+        SPEC_HALT_WHY="契约账单未呈单调收敛 (R1=${SPEC_BLOCKER_COUNT:-1} -> R2未核销=${UNRES_C} + 新增缺陷=${NEW_REG_C})"
+      fi
+
+      if (( CAN_SPEC_R3 == 1 )); then
+        {
+          printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+          printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
+          printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+          printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
+          printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+          printf 'SPEC_ROUND=2\n'
+          printf 'SPEC_MAX_ROUNDS=3\n'
+          printf 'SPEC_HALTED_42=0\n'
+          printf 'SPEC_NEXT_CMD=%q\n' "contract-spec-r3"
+          printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+          printf 'SPEC_R2_VERDICT=%q\n' "$VERDICT"
+        } > "${SPEC_DIR}/spec-state.env"
+        echo "[契约蓝图 R2 单调收敛 · 自动解锁 R3 收口] 残余 ${UNRES_C} 项待收口（详见 ${SPEC_R2_OUT}）。请直接补齐残余契约细节后运行: scripts/local-peer-review.sh contract-spec-r3 ${SPEC_REL}" >&2
+        exit 1
+      else
+        {
+          printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+          printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
+          printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+          printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
+          printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+          printf 'SPEC_ROUND=2\n'
+          printf 'SPEC_MAX_ROUNDS=2\n'
+          printf 'SPEC_HALTED_42=1\n'
+          printf 'SPEC_NEXT_CMD=%q\n' "HALTED"
+          printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+          printf 'SPEC_R2_VERDICT=%q\n' "$VERDICT"
+        } > "${SPEC_DIR}/spec-state.env"
+        echo "ERROR [契约蓝图 R2 硬熔断触发]: ${SPEC_HALT_WHY}（详见 ${SPEC_R2_OUT}）！请立即停机交人类架构师拍板（人类授权续审执行: scripts/local-peer-review.sh continue-sealed --human-approved ${SPEC_REL}）。" >&2
+        exit 42
+      fi
+    fi
+    ;;
+
+  contract-spec-r3)
+    RAW_SPEC="${2:?用法: scripts/local-peer-review.sh contract-spec-r3 <design-or-contract.md> [关联存量文件...]}"
+    shift 2 || true
+    if ! SPEC_FILE="$(resolve_input_file "$RAW_SPEC")" || ! SPEC_REL="$(to_repo_rel_path "$SPEC_FILE")"; then
+      echo "ERROR: 找不到有效的仓库内契约蓝图文档: $RAW_SPEC" >&2
+      exit 1
+    fi
+    SPEC_DIR="$(spec_state_dir_for "$SPEC_REL")"
+    CUR_SPEC_HASH="$(file_sha256 "$SPEC_FILE")"
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${SPEC_DIR}/SPEC_APPROVED")" == "$CUR_SPEC_HASH" ]]; then
+      echo "[Info] 契约蓝图 '${SPEC_REL}' 已持有有效的 SPEC_APPROVED 印章。"
+      exit 0
+    fi
+    if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]]; then
+      echo "ERROR: 契约蓝图 '${SPEC_REL}' 曾获批 SPEC_APPROVED，但此后内容又发生了修改！请重新执行第 1 轮契约深审: scripts/local-peer-review.sh contract-spec ${SPEC_REL}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${SPEC_DIR}/spec-state.env" ]] || [[ ! -f "${SPEC_DIR}/spec-r1-ledger.md" ]]; then
+      echo "ERROR: 未找到 '${SPEC_REL}' 的第 1 轮契约账单，请先执行 contract-spec。" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${SPEC_DIR}/spec-state.env"
+    if (( ${SPEC_ROUND:-0} < 2 )); then
+      echo "ERROR: 尚未完成 contract-spec-r2，请先执行: scripts/local-peer-review.sh contract-spec-r2 ${SPEC_REL}" >&2
+      exit 1
+    fi
+    if [[ "${SPEC_HALTED_42:-0}" == "1" ]] || (( ${SPEC_ROUND:-2} >= ${SPEC_MAX_ROUNDS:-2} )); then
+      echo "ERROR [契约蓝图深审硬熔断已触发]: '${SPEC_REL}' 已达当前封账核销上限 (第 ${SPEC_ROUND} 轮) 仍未闭环！请交人类检视 ${SPEC_LAST_VERDICT_FILE} 拍板。" >&2
+      exit 42
+    fi
+    CUR_SPEC_REB="$(spec_rebuttal_cksum "$SPEC_DIR")"
+    if [[ "$CUR_SPEC_HASH" == "${SPEC_LAST_SHA256:-}" ]]; then
+      if [[ -z "$CUR_SPEC_REB" ]] || [[ "$CUR_SPEC_REB" == "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
+        echo "ERROR: 契约蓝图 '${SPEC_REL}' 相较上一轮未发生任何修改（且 rebuttal.md 未更新，本次未扣减轮次）。" >&2
+        exit 1
+      fi
+    fi
+
+    NEXT_SPEC_ROUND=$(( SPEC_ROUND + 1 ))
+    SPEC_STEP_DIFF="${SPEC_DIR}/spec-r${NEXT_SPEC_ROUND}-step.diff"
+    SPEC_CUM_DIFF="${SPEC_DIR}/spec-r${NEXT_SPEC_ROUND}-cumulative.diff"
+    diff -u "${SPEC_DIR}/spec-last.snapshot.md" "$SPEC_FILE" > "$SPEC_STEP_DIFF" || true
+    diff -u "${SPEC_DIR}/spec-r1.snapshot.md" "$SPEC_FILE" > "$SPEC_CUM_DIFF" || true
+    SPEC_R3_PROMPT="${SPEC_DIR}/spec-r${NEXT_SPEC_ROUND}-prompt.txt"
+    SPEC_R3_OUT="${SPEC_DIR}/spec-r${NEXT_SPEC_ROUND}-verdict.md"
+    {
+      cat <<EOF
+你是只读首席异构架构契约审计官（第 ${NEXT_SPEC_ROUND} 轮：契约蓝图残余尾项终审收口 / Final Sealed Spec Verification）。
+【终审封账免追诉铁律】：所有在前序核销记录中已标为 RESOLVED 的 [Ci] 契约项永久销号免追诉，严禁翻案！本轮仅核查上一轮残留的 UNRESOLVED 尾项是否在本次修订中彻底闭环，以及本次修订是否引入与存量仓库冲突的新契约矛盾。
+
+=== 第 1 轮契约深审账单 ===
+EOF
+      cat "${SPEC_DIR}/spec-r1-ledger.md"
+      for (( sp_i=2; sp_i<=SPEC_ROUND; sp_i++ )); do
+        if [[ -f "${SPEC_DIR}/spec-r${sp_i}-verdict.md" ]]; then
+          printf '\n=== 第 %d 轮契约核销记录 (已标 RESOLVED 项永久免追诉) ===\n' "$sp_i"
+          cat "${SPEC_DIR}/spec-r${sp_i}-verdict.md"
+        fi
+      done
+      printf '\n=== 架构申诉说明 (如有) ===\n'
+      if [[ -f "${SPEC_DIR}/rebuttal.md" ]]; then cat "${SPEC_DIR}/rebuttal.md"; else echo "（无申诉说明）"; fi
+      printf '\n=== 本轮新增修订 Diff ===\n'
+      if [[ -s "$SPEC_STEP_DIFF" ]]; then cat "$SPEC_STEP_DIFF"; else echo "（本轮未修改蓝图正文，请结合上方架构申诉说明核对）"; fi
+      printf '\n=== 自 R1 以来的累计蓝图修订 Diff ===\n'
+      cat "$SPEC_CUM_DIFF"
+      printf '\n=== 存量仓库上下文核对 ===\n'
+    } > "$SPEC_R3_PROMPT"
+    append_safe_repo_context_files "$SPEC_R3_PROMPT" "$SPEC_FILE" "$@"
+    {
+      printf '\n=== 最新完整契约蓝图全文 (%s) ===\n' "$SPEC_REL"
+      cat "$SPEC_FILE"
+      cat <<'EOF'
+
+请仅针对上一轮残余契约尾项给出核销结论，并在最后一行单独输出精确判定标记（二选一）：
+VERDICT: APPROVED
+或
+VERDICT: CHANGES_REQUESTED
+EOF
+    } >> "$SPEC_R3_PROMPT"
+
+    echo "=== [Gate 0 · 脊柱契约蓝图深审 R${NEXT_SPEC_ROUND} 终审收口] 正在审阅 ${SPEC_REL} ==="
+    run_peer_llm "$SPEC_R3_PROMPT" "$SPEC_R3_OUT"
+    VERDICT="$(require_valid_verdict "$SPEC_R3_OUT")"
+    cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      {
+        printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+        printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
+        printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+        printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
+        printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+        printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
+        printf 'SPEC_MAX_ROUNDS=%d\n' "${SPEC_MAX_ROUNDS:-3}"
+        printf 'SPEC_HALTED_42=0\n'
+        printf 'SPEC_NEXT_CMD=%q\n' "DONE"
+        printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R2_VERDICT=%q\n' "${SPEC_R2_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R3_VERDICT=%q\n' "$VERDICT"
+      } > "${SPEC_DIR}/spec-state.env"
+      echo "$CUR_SPEC_HASH" > "${SPEC_DIR}/SPEC_APPROVED"
+      echo "[契约蓝图 R${NEXT_SPEC_ROUND} 收口通过] 已签发绑定最新蓝图哈希的 SPEC_APPROVED 印章 (${CUR_SPEC_HASH:0:12})！"
+      exit 0
+    else
+      rm -f "${SPEC_DIR}/SPEC_APPROVED"
+      {
+        printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
+        printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
+        printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
+        printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
+        printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+        printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
+        printf 'SPEC_MAX_ROUNDS=%d\n' "${SPEC_MAX_ROUNDS:-3}"
+        printf 'SPEC_HALTED_42=1\n'
+        printf 'SPEC_NEXT_CMD=%q\n' "HALTED"
+        printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R2_VERDICT=%q\n' "${SPEC_R2_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R3_VERDICT=%q\n' "$VERDICT"
+      } > "${SPEC_DIR}/spec-state.env"
+      echo "ERROR [契约蓝图终审硬熔断触发]: 第 ${NEXT_SPEC_ROUND} 轮收口仍未通过（详见 ${SPEC_R3_OUT}）！请立即停机交人类架构师拍板。" >&2
+      exit 42
+    fi
+    ;;
+
+  contract-r1|r1)
+    FORCE_CONTRACT_MODE=0
+    [[ "$MODE" == "contract-r1" ]] && FORCE_CONTRACT_MODE=1
+    EXPLICIT_PARENT="${2:-}"
+    SAVED_PARENT=""
+    SAVED_REVIEW_MODE=""
+    for env_src in "${STATE_DIR}/sticky.env" "${STATE_DIR}/state.env"; do
+      [[ -f "$env_src" ]] || continue
+      if [[ -z "$SAVED_PARENT" ]]; then
+        SAVED_PARENT="$(
+          # shellcheck disable=SC1090
+          source "$env_src" 2>/dev/null || true
+          printf '%s' "${PARENT_REF:-${STICKY_PARENT_REF:-}}"
+        )"
+      fi
+      if [[ "$SAVED_REVIEW_MODE" != "contract" ]]; then
+        CAND_MODE="$(
+          # shellcheck disable=SC1090
+          source "$env_src" 2>/dev/null || true
+          printf '%s' "${REVIEW_MODE:-${STICKY_REVIEW_MODE:-}}"
+        )"
+        [[ -n "$CAND_MODE" ]] && SAVED_REVIEW_MODE="$CAND_MODE"
+      fi
+    done
+    if [[ -n "$EXPLICIT_PARENT" ]]; then
+      SAVED_PARENT=""
+    fi
+    if [[ -n "$EXPLICIT_PARENT" ]]; then
+      PARENT_REF="$EXPLICIT_PARENT"
+    elif [[ -n "$SAVED_PARENT" ]] && git rev-parse --verify --quiet "${SAVED_PARENT}^{commit}" >/dev/null; then
+      PARENT_REF="$SAVED_PARENT"
+    else
+      PARENT_REF="$(detect_trunk_ref)"
+    fi
+    require_clean_tracked_tree
+
+    if is_head_approved; then
+      echo "[Info] 当前 HEAD ($(git rev-parse --short HEAD)) 已持有有效的本地 APPROVED 通行证，无需重复初审。"
+      exit 0
+    fi
+
+    if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" ]]; then
+      # shellcheck disable=SC1090
+      source "${STATE_DIR}/state.env"
+      if [[ "${HALTED_42:-0}" == "1" ]]; then
+        echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
+        echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2
+        exit 42
+      elif [[ "${ROUND_COUNT:-0}" -ge 1 ]]; then
+        echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
+        echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${NEXT_CMD:-r2}" >&2
+        echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
+        exit 1
+      fi
+    fi
+
+    if ! git rev-parse --verify --quiet "${PARENT_REF}^{commit}" >/dev/null; then
+      echo "ERROR: 找不到有效的父基线引用 '${PARENT_REF}'，请检查父分支名称或先执行 git fetch origin。" >&2
+      exit 1
+    fi
+
+    if (( FORCE_CONTRACT_MODE == 1 )) || [[ "$SAVED_REVIEW_MODE" == "contract" ]]; then
+      STICKY_MODE_TO_SAVE="contract"
+    else
+      STICKY_MODE_TO_SAVE="${SAVED_REVIEW_MODE:-}"
+    fi
+    {
+      printf 'STICKY_PARENT_REF=%q\n' "$PARENT_REF"
+      printf 'STICKY_REVIEW_MODE=%q\n' "$STICKY_MODE_TO_SAVE"
+    } > "${STATE_DIR}/sticky.env"
+
+    if [[ -f "${STATE_DIR}/APPROVED" ]]; then
+      echo "[Info] 检测到在旧 APPROVED 快照之后又新增了提交，旧通行证自动失效，正在基于父基线 ${PARENT_REF} 重新执行 R1 封账初审..."
+      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}"/r*-*
+    fi
+
+    run_deterministic_preflight
+
+    MERGE_BASE="$(git merge-base "$PARENT_REF" HEAD)"
+    PRE_FIX_SHA="$(git rev-parse HEAD)"
+    DIFF_FILE="${STATE_DIR}/r1.diff"
+    write_filtered_diff "$MERGE_BASE" "HEAD" "$DIFF_FILE"
+
+    if [[ "$MERGE_BASE" == "$PRE_FIX_SHA" ]]; then
+      echo "ERROR: 当前 HEAD (${PRE_FIX_SHA:0:7}) 相对于父基线 '${PARENT_REF}' 没有任何新提交（请确认未误传当前分支名作为父分支，且已完成本层 git commit）！" >&2
+      exit 1
+    fi
+
+    require_approved_specs_before_code_r1 "$MERGE_BASE" "HEAD"
+    check_diff_hygiene_and_secrets "$MERGE_BASE" "HEAD"
+
+    CONTRACT_HIT_LIST="$(list_hit_contract_paths "$MERGE_BASE" "HEAD")"
+    REVIEW_MODE="standard"
+    if (( FORCE_CONTRACT_MODE == 1 )) || [[ "${SAVED_REVIEW_MODE:-}" == "contract" ]] || [[ "${REVIEW_PROFILE:-}" == "contract" ]] || [[ -n "$CONTRACT_HIT_LIST" ]]; then
+      REVIEW_MODE="contract"
+    else
+      case "$CURRENT_BRANCH" in
+        contract/*|contract-*|spine/*|*/contract-spine*) REVIEW_MODE="contract" ;;
+      esac
+    fi
+    CONTRACT_HIT_SUMMARY="$(printf '%s' "$CONTRACT_HIT_LIST" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    MAX_R1_BLOCKERS=5
+    if [[ "$REVIEW_MODE" == "contract" ]]; then
+      MAX_R1_BLOCKERS=8
+      echo "[Contract Deep-Audit] 已启用【六维脊柱契约深审模式】（触发源: ${MODE}${CONTRACT_HIT_SUMMARY:+ | 命中路径: ${CONTRACT_HIT_SUMMARY}}）！"
+    fi
+
+    if [[ ! -s "$DIFF_FILE" ]]; then
+      echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
+      echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
+      exit 0
+    fi
+
+    R1_PROMPT="${STATE_DIR}/r1-prompt.txt"
+    R1_LEDGER="${STATE_DIR}/r1-ledger.md"
+    {
+      cat <<EOF
+你是只读异构代码评审员（第 1 轮：封账初审 / Sealed First-Pass Review | 评审强度: ${REVIEW_MODE}）。
+当前分支: ${CURRENT_BRANCH} | 父基线: ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7})
+
+【铁血评审纪律 — 违反即视为无效评审】
+1. 仅限 P0/P1 阻断（严禁吹毛求疵）：只有确凿的崩溃/空指针、业务逻辑或状态机错误、并发竞态/事务漏回滚、鉴权/注入安全漏洞、越界篡改保护文件、重构破坏外部行为等价、单层独立合入主干会破坏编译/现有功能、违反下方脊柱契约红线、或核心变更缺失有效单测，才允许打回（CHANGES_REQUESTED）。
+2. P2/P3 一律免拦：变量命名偏好、函数拆分品味、注释措辞、假想未来扩展性、代码风格一律不得作为阻断项（可将非阻断 Minor 观察附在末尾备忘，但必须输出 APPROVED）；随业务提交同车新增/更新的常规 docs/solutions/**/*.md 疑难经验沉淀属合法伴生文档（只要未泄露真实凭据且技术描述与代码一致，严禁判为越界混装）。
+3. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
+EOF
+      if [[ "$REVIEW_MODE" == "contract" ]]; then
+        cat <<EOF
+
+【脊柱契约深审专项强制红线 — 严禁对纯接口 / Stub / Schema PR 放水！】
+当前分支涉及跨模块脊柱契约或共享 Schema/IPC 边界（${CONTRACT_HIT_SUMMARY:-显式 contract-r1 模式}）。即便代码中尚无复杂业务实现或仅含 trait/struct/DTO/Migration/TODO(stub)，你也必须逐条严格审计以下 6 项地基红线（任一违反均属 P0/P1 阻断）：
+1. [多 Worktree 物理正交性] 扩展点与目录骨架是否消除了多子域并行修改同一巨型 enum / match / 中心注册表的合并冲突热点？
+2. [不变量与开关强类型收口] 前缀兼容剥离、ID 规范化、单位/时区、三态空值及状态跃迁是否在契约类型层唯一固化（Newtype / 单一受控构造器），杜绝将“裸原始类型 + 布尔开关”暴露给下游各模块重复手写判断？
+3. [前后向线级兼容与安全迁移] 序列化标签（camelCase/snake_case）、缺省字段容错（如 serde(default)）、未知枚举兜底是否齐备且不破坏在途分支？DB Migration 是否遵守 Expand-Contract（禁无默认值 NOT NULL、禁锁表破坏性删改）？
+4. [失败模型、幂等与并发边界] 是否显式区分了可重试瞬态错误与终态错误码、定义了写操作幂等键或 CAS 版本号（revision）及异步取消/锁边界？
+5. [契约黄金单测硬门槛（拒绝零测试裸接口）] 凡定义或修改跨模块/跨进程 DTO、IPC 命令参数、Proto/OpenAPI Schema、契约强类型或 DB Migration（纯注释/文档除外），本 PR 必须自带可执行的序列化往返黄金快照单测、旧版缺省字段兼容反序列化单测或 Migration 校验测试！若无配套契约测试，必须列为 P1 阻断项打回！
+6. [未完成能力围栏] 所有 TODO(stub) 与未完入口是否严密收束在默认 false 的 Feature Flag 围栏内（确保主干随时可安全发版）？
+EOF
+      fi
+      cat <<'EOF'
+
+=== 仓库 REVIEW.md 基准 ===
+EOF
+      [[ -f "${REPO_ROOT}/REVIEW.md" ]] && cat "${REPO_ROOT}/REVIEW.md"
+    } > "$R1_PROMPT"
+    if [[ "$REVIEW_MODE" == "contract" ]]; then
+      printf '\n=== 契约深审关联仓库上下文、已批复蓝图与完整契约文件快照 ===\n' >> "$R1_PROMPT"
+      local_ctx_args=()
+      for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+        [[ -f "$senv" ]] || continue
+        sdir="$(dirname "$senv")"
+        if [[ -f "${sdir}/SPEC_APPROVED" ]]; then
+          approved_spec_rel="$(
+            # shellcheck disable=SC1090
+            source "$senv" 2>/dev/null || true
+            printf '%s' "${SPEC_REL_PATH:-}"
+          )"
+          if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]] && [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")" ]]; then
+            local_ctx_args+=("$approved_spec_rel")
+          fi
+        fi
+      done
+      while IFS= read -r hfile; do
+        [[ -n "$hfile" ]] && [[ -f "${REPO_ROOT}/${hfile}" ]] && local_ctx_args+=("$hfile")
+      done <<< "$CONTRACT_HIT_LIST"
+      while IFS= read -r cfile; do
+        [[ -z "$cfile" ]] && continue
+        [[ -f "${REPO_ROOT}/${cfile}" ]] || continue
+        if awk -v p="$cfile" 'BEGIN {
+          if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+              p ~ /(^|\/)test_[^\/]+\.py$/ ||
+              p ~ /_test\.(go|py|rs)$/ ||
+              p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+              p ~ /Tests?\.(java|kt|cs)$/) exit 1
+          exit 0
+        }'; then
+          local_ctx_args+=("$cfile")
+        fi
+      done < <(git -c core.quotepath=false diff --diff-filter=ACMR --no-renames --name-only "$MERGE_BASE" "HEAD")
+      append_safe_repo_context_files "$R1_PROMPT" "" "${local_ctx_args[@]+"${local_ctx_args[@]}"}"
+    fi
+    {
+      cat <<EOF
+
+=== 本层净增量 Diff (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ===
+EOF
+      cat "$DIFF_FILE"
+      cat <<EOF
+
+请输出结构化审查账单，并在末尾最后两行严格按以下格式输出阻断项总数与判定标记：
+BLOCKER_COUNT: <0到${MAX_R1_BLOCKERS}的整数>
+VERDICT: APPROVED
+（或当存在 P0/P1 阻断项时最后一行输出 VERDICT: CHANGES_REQUESTED）
+EOF
+    } >> "$R1_PROMPT"
+
+    echo "=== [Round 1 · 本地异构封账初审] 基线 ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ==="
+    run_peer_llm "$R1_PROMPT" "$R1_LEDGER"
+    VERDICT="$(require_valid_verdict "$R1_LEDGER")"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      R1_BLOCKER_COUNT=0
+      NEXT_CMD_VAL="DONE"
+    else
+      R1_BLOCKER_COUNT="$(parse_r1_blocker_count "$R1_LEDGER")"
+      NEXT_CMD_VAL="r2"
+    fi
+
+    {
+      printf 'PARENT_REF=%q\n' "$PARENT_REF"
+      printf 'REVIEW_MODE=%q\n' "$REVIEW_MODE"
+      printf 'CONTRACT_HIT_SUMMARY=%q\n' "$CONTRACT_HIT_SUMMARY"
+      printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+      printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+      printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
+      printf 'LAST_VERDICT_FILE=%q\n' "$R1_LEDGER"
+      printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'R1_BLOCKER_COUNT=%d\n' "$R1_BLOCKER_COUNT"
+      printf 'ROUND_COUNT=1\n'
+      printf 'MAX_ROUNDS=2\n'
+      printf 'HALTED_42=0\n'
+      printf 'NEXT_CMD=%q\n' "$NEXT_CMD_VAL"
+      printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-0}"
+      printf 'R1_VERDICT=%q\n' "$VERDICT"
+    } > "${STATE_DIR}/state.env"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
+      echo "[R1 一次通过] 已签发绑定当前 HEAD 的本地封账通行证 (${PRE_FIX_SHA:0:7} | 模式: ${REVIEW_MODE})！"
+      if [[ "$REVIEW_MODE" == "contract" ]]; then
+        echo "[Contract Spine 必办提醒] 本分支属脊柱契约变更：提 PR 时必须挂载 --label contract-spine，且云端合入必须使用 posture:stack-ready 停驻绿灯交人类终审拍板！"
+      fi
+      exit 0
+    else
+      rm -f "${STATE_DIR}/APPROVED"
+      echo "[R1 封账待修] 共锁定 ${R1_BLOCKER_COUNT} 项 P0/P1 阻断账单至 ${R1_LEDGER}。" >&2
+      echo "【零请示自治指令】补齐测试与确定性缺陷修复无需询问人类！请直接按账单完成修复与配套回归单测、提交独立增量 commit（严禁 git commit --amend 抹除 ${PRE_FIX_SHA:0:7} 基线），然后执行: scripts/local-peer-review.sh r2" >&2
+      exit 1
+    fi
+    ;;
+
+  r2)
+    require_clean_tracked_tree
+
+    if is_head_approved; then
+      echo "[Info] 当前 HEAD ($(git rev-parse --short HEAD)) 已持有有效的 APPROVED 通行证。"
+      exit 0
+    fi
+
+    if [[ -f "${STATE_DIR}/APPROVED" ]]; then
+      echo "ERROR: 当前分支曾在旧提交 ($(cut -c1-7 "${STATE_DIR}/APPROVED")) 获批，但之后又追加了新提交！请重新运行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
+      exit 1
+    fi
+
+    if [[ ! -f "${STATE_DIR}/state.env" ]] || [[ ! -f "${STATE_DIR}/r1-ledger.md" ]]; then
+      echo "ERROR: 未找到第 1 轮封账账单，请先执行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${STATE_DIR}/state.env"
+
+    if [[ "${HALTED_42:-0}" == "1" ]]; then
+      echo "ERROR [封账评审硬熔断已激活]: 分支 ${CURRENT_BRANCH} 已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
+      echo "严禁 Agent 擅自重置或绕过！请立即停机交人类开发者拍板（人类授权继续修补后执行 scripts/local-peer-review.sh continue-sealed --human-approved）。" >&2
+      exit 42
+    fi
+
+    if (( ${ROUND_COUNT:-0} >= 2 )); then
+      echo "ERROR: 第 2 轮增量核销已完成且已解锁封账收口轮，请直接运行: scripts/local-peer-review.sh ${NEXT_CMD:-r3}" >&2
+      exit 1
+    fi
+
+    CURRENT_SHA="$(git rev-parse HEAD)"
+    CUR_REB_CKSUM="$(rebuttal_cksum)"
+    PURE_REBUTTAL_MODE=0
+
+    if [[ "$CURRENT_SHA" == "$PRE_FIX_SHA" ]]; then
+      if [[ -z "$CUR_REB_CKSUM" ]] || [[ "$CUR_REB_CKSUM" == "${CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
+        echo "ERROR: HEAD 仍停留在第 1 轮快照 (${PRE_FIX_SHA:0:7})，未检测到增量修复 commit（若确属误报申诉，请将新证据写入 ${STATE_DIR}/rebuttal.md 后再跑 r2）。" >&2
+        exit 1
+      fi
+      PURE_REBUTTAL_MODE=1
+    elif ! git merge-base --is-ancestor "$PRE_FIX_SHA" "$CURRENT_SHA"; then
+      echo "ERROR: 检测到 git commit --amend 或 rebase 改写了第 1 轮封账快照 (${PRE_FIX_SHA:0:7})！" >&2
+      echo "评审修复期严禁改写历史抹除增量对比基线；若确需重置基线请经人类确认后执行 scripts/local-peer-review.sh reset。" >&2
+      exit 1
+    fi
+
+    run_deterministic_preflight
+    check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
+
+    DELTA_DIFF="${STATE_DIR}/r2-delta.diff"
+    write_filtered_diff "$PRE_FIX_SHA" "$CURRENT_SHA" "$DELTA_DIFF"
+    if [[ ! -s "$DELTA_DIFF" ]]; then
+      git -c core.quotepath=false diff --stat "${PRE_FIX_SHA}..${CURRENT_SHA}" > "$DELTA_DIFF"
+    fi
+
+    R2_PROMPT="${STATE_DIR}/r2-prompt.txt"
+    R2_OUT="${STATE_DIR}/r2-verdict.md"
+    {
+      cat <<EOF
+你是只读异构代码评审员（第 2 轮：封账账单增量核销与收敛判别 / Delta-Only Verification）。
+当前分支: ${CURRENT_BRANCH} | 评审模式: ${REVIEW_MODE:-standard} | 仅审修复增量: ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} | R1 初始阻断数: ${R1_BLOCKER_COUNT:-1}
+
+【封账免追诉铁律 — 严禁移动球门】
+1. 你的审查范围被严格锁定在以下两件事：
+   (a) 逐条核销下方《第 1 轮封账账单》中的 [B1]..[Bk] 阻断项是否已被本次增量补丁修复（或被开发者申诉证据合理证伪），必须按 "- [B1]: RESOLVED" 或 "- [B1]: UNRESOLVED (剩余缺失点)" 逐项标明；
+   (b) 检查本次增量补丁 Diff (${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}) 本身是否新引入了确凿的 P0/P1 级崩溃、逻辑错误或安全漏洞。
+2. 严禁对第 1 轮未报错的未改动代码追加任何新意见！严禁因命名、风格、重构品味等 P2/P3 事项阻断放行！（随修复补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码修复一致，严禁将其计入 NEW_REGRESSIONS 或判为越界混装。）
+3. 若当前为 contract 脊柱契约深审模式，必须严查要求补齐的序列化往返/缺省兼容黄金单测或强类型不变量是否包含真实有效断言（严禁以 #[ignore]、.skip 或空测试体糊弄过关）。
+4. 若未核销项属于「必须破坏已发布的公共接口契约/生产 DB 表结构或产品需求本身存在根本矛盾，AI 无权擅自决定」，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若仅属常规契约边界补齐或补充/强化单测断言，必须标为 NONE。
+
+=== 第 1 轮封账账单 (r1-ledger.md) ===
+EOF
+      cat "${STATE_DIR}/r1-ledger.md"
+      cat <<'EOF'
+
+=== 开发者误报申诉说明 (如有) ===
+EOF
+      if [[ -f "${STATE_DIR}/rebuttal.md" ]]; then cat "${STATE_DIR}/rebuttal.md"; else echo "（无申诉说明）"; fi
+      cat <<EOF
+
+=== 本轮修复增量补丁 Diff (${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}) ===
+EOF
+      cat "$DELTA_DIFF"
+      cat <<'EOF'
+
+请逐条输出 [B1]..[Bk] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出以下结构化收敛统计与判定标记：
+UNRESOLVED_COUNT: <剩余未解决的R1阻断项整数>
+NEW_REGRESSIONS: <本次补丁新引入的确凿P0/P1缺陷整数>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+VERDICT: APPROVED
+（或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
+EOF
+    } > "$R2_PROMPT"
+
+    echo "=== [Round 2 · 封账账单增量核销] 仅审补丁 ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} ==="
+    run_peer_llm "$R2_PROMPT" "$R2_OUT"
+    VERDICT="$(require_valid_verdict "$R2_OUT")"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      {
+        printf 'PARENT_REF=%q\n' "$PARENT_REF"
+        printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+        printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+        printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+        printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+        printf 'POST_FIX_SHA=%q\n' "$CURRENT_SHA"
+        printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
+        printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
+        printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+        printf 'ROUND_COUNT=2\n'
+        printf 'MAX_ROUNDS=2\n'
+        printf 'HALTED_42=0\n'
+        printf 'NEXT_CMD=%q\n' "DONE"
+        printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
+        printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'R2_VERDICT=%q\n' "$VERDICT"
+      } > "${STATE_DIR}/state.env"
+      echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
+      echo "[R2 增量核销通过] 已签发绑定当前 HEAD 的本地封账通行证 (${CURRENT_SHA:0:7} | 模式: ${REVIEW_MODE:-standard})！"
+      if [[ "${REVIEW_MODE:-standard}" == "contract" ]]; then
+        echo "[Contract Spine 必办提醒] 本分支属脊柱契约变更：提 PR 时必须挂载 --label contract-spine，且云端合入必须使用 posture:stack-ready 停驻绿灯交人类终审拍板！"
+      fi
+      exit 0
+    else
+      rm -f "${STATE_DIR}/APPROVED"
+      IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
+      TOTAL_REMAINING=$(( UNRESOLVED_CNT + NEW_REG_CNT ))
+      CAN_AUTO_R3=0
+      HALT_REASON=""
+
+      if [[ "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]]; then
+        HALT_REASON="涉及公共契约或架构语义分歧 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$PURE_REBUTTAL_MODE" == "1" ]]; then
+        HALT_REASON="未修改代码仅提交 rebuttal.md 申诉且被异构评审驳回，需人类裁决分歧"
+      elif (( TOTAL_REMAINING < ${R1_BLOCKER_COUNT:-1} )); then
+        CAN_AUTO_R3=1
+      elif (( ${R1_BLOCKER_COUNT:-1} == 1 && UNRESOLVED_CNT == 1 && NEW_REG_CNT == 0 )); then
+        CAN_AUTO_R3=1
+      else
+        HALT_REASON="账单未呈单调收敛 (R1=${R1_BLOCKER_COUNT:-1} -> R2未核销=${UNRESOLVED_CNT} + 新增回归=${NEW_REG_CNT})"
+      fi
+
+      if (( CAN_AUTO_R3 == 1 )); then
+        {
+          printf 'PARENT_REF=%q\n' "$PARENT_REF"
+          printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+          printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+          printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+          printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'POST_FIX_SHA=%q\n' "$CURRENT_SHA"
+          printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
+          printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
+          printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+          printf 'ROUND_COUNT=2\n'
+          printf 'MAX_ROUNDS=3\n'
+          printf 'HALTED_42=0\n'
+          printf 'NEXT_CMD=%q\n' "r3"
+          printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
+          printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+          printf 'R2_VERDICT=%q\n' "$VERDICT"
+        } > "${STATE_DIR}/state.env"
+        echo "[R2 单调收敛 · 自动解锁 R3 封账收口] 阻断项已收敛至剩余 ${UNRESOLVED_CNT} 项（新增回归 ${NEW_REG_CNT} 项，详见 ${R2_OUT}）。" >&2
+        echo "【零请示自治指令】严禁暂停流水线呼叫人类拍板、严禁输出 A/B 选项、严禁执行 reset 重开 r1！请直接针对残余尾项补齐最小修复与回归单测，独立 git commit 后执行: scripts/local-peer-review.sh r3" >&2
+        exit 1
+      else
+        {
+          printf 'PARENT_REF=%q\n' "$PARENT_REF"
+          printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+          printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+          printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+          printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'POST_FIX_SHA=%q\n' "$CURRENT_SHA"
+          printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
+          printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
+          printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+          printf 'ROUND_COUNT=2\n'
+          printf 'MAX_ROUNDS=2\n'
+          printf 'HALTED_42=1\n'
+          printf 'NEXT_CMD=%q\n' "HALTED"
+          printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
+          printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+          printf 'R2_VERDICT=%q\n' "$VERDICT"
+        } > "${STATE_DIR}/state.env"
+        echo "ERROR [R2 非收敛硬熔断触发]: ${HALT_REASON}（详见 ${R2_OUT}）！" >&2
+        echo "严禁 Agent 擅自调用 reset 或 continue-sealed！请立即停机并交人类开发者 30 秒拍板裁决（人类授权继续修补可执行 scripts/local-peer-review.sh continue-sealed --human-approved）。" >&2
+        exit 42
+      fi
+    fi
+    ;;
+
+  r3)
+    require_clean_tracked_tree
+
+    if is_head_approved; then
+      echo "[Info] 当前 HEAD ($(git rev-parse --short HEAD)) 已持有有效的 APPROVED 通行证。"
+      exit 0
+    fi
+
+    if [[ -f "${STATE_DIR}/APPROVED" ]]; then
+      echo "ERROR: 当前分支曾在旧提交 ($(cut -c1-7 "${STATE_DIR}/APPROVED")) 获批，但之后又追加了新提交！请重新运行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
+      exit 1
+    fi
+
+    if [[ ! -f "${STATE_DIR}/state.env" ]] || [[ ! -f "${STATE_DIR}/r1-ledger.md" ]]; then
+      echo "ERROR: 未找到第 1 轮封账账单，请先执行: scripts/local-peer-review.sh r1 [parent-branch]" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${STATE_DIR}/state.env"
+
+    if (( ${ROUND_COUNT:-0} < 2 )); then
+      echo "ERROR: 当前尚未完成第 2 轮核销，请先执行: scripts/local-peer-review.sh r2" >&2
+      exit 1
+    fi
+
+    if [[ "${HALTED_42:-0}" == "1" ]] || (( ${ROUND_COUNT:-2} >= ${MAX_ROUNDS:-2} )); then
+      echo "ERROR [封账评审硬熔断已触发]: 分支 ${CURRENT_BRANCH} 已达当前封账自动核销上限 (第 ${ROUND_COUNT} 轮) 仍未收敛！" >&2
+      echo "严禁 Agent 擅自调用 reset 或 continue-sealed 绕过熔断！请立即停机交人类检视 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md} 拍板（人类授权续审可执行 scripts/local-peer-review.sh continue-sealed --human-approved）。" >&2
+      exit 42
+    fi
+
+    CURRENT_SHA="$(git rev-parse HEAD)"
+    BASE_R_SHA="${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
+    CUR_REB_CKSUM="$(rebuttal_cksum)"
+
+    if [[ "$CURRENT_SHA" == "$BASE_R_SHA" ]]; then
+      if [[ -z "$CUR_REB_CKSUM" ]] || [[ "$CUR_REB_CKSUM" == "${CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
+        echo "ERROR: HEAD 仍停留在上一轮快照 (${BASE_R_SHA:0:7})，未检测到新的收口修复与单测 commit（且 rebuttal.md 未更新，本次未扣减轮次）。" >&2
+        exit 1
+      fi
+    elif ! git merge-base --is-ancestor "$BASE_R_SHA" "$CURRENT_SHA" || ! git merge-base --is-ancestor "$PRE_FIX_SHA" "$CURRENT_SHA"; then
+      echo "ERROR: 检测到 git commit --amend 或 rebase 改写了封账评审基线 (${BASE_R_SHA:0:7})！严禁改写历史抹除对比基线；确需重开请经人类确认后执行 reset。" >&2
+      exit 1
+    fi
+
+    run_deterministic_preflight
+    check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
+    NEXT_ROUND=$(( ROUND_COUNT + 1 ))
+
+    STEP_DIFF="${STATE_DIR}/r${NEXT_ROUND}-step.diff"
+    CUM_DIFF="${STATE_DIR}/r${NEXT_ROUND}-cumulative.diff"
+    write_filtered_diff "$BASE_R_SHA" "$CURRENT_SHA" "$STEP_DIFF"
+    if [[ ! -s "$STEP_DIFF" ]]; then
+      git -c core.quotepath=false diff --stat "${BASE_R_SHA}..${CURRENT_SHA}" > "$STEP_DIFF"
+    fi
+    write_filtered_diff "$PRE_FIX_SHA" "$CURRENT_SHA" "$CUM_DIFF"
+
+    R3_PROMPT="${STATE_DIR}/r${NEXT_ROUND}-prompt.txt"
+    R3_OUT="${STATE_DIR}/r${NEXT_ROUND}-verdict.md"
+    {
+      cat <<EOF
+你是只读异构代码评审员（第 ${NEXT_ROUND} 轮：封账残余尾项终审收口 / Final Sealed Tail Verification）。
+当前分支: ${CURRENT_BRANCH} | 评审模式: ${REVIEW_MODE:-standard} | 本轮新增收口补丁: ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} | 累计修复范围: ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}
+
+【终审封账免追诉铁律 — 违反即视为无效评审】
+1. 所有在前序核销记录中已标记为 RESOLVED 的条目已永久封账销号，绝对禁止翻案重审！
+2. 本轮仅允许核查以下两件事：
+   (a) 上一轮残留的 UNRESOLVED / 新增回归尾项，是否已在本次收口补丁（结合累计修复上下文）中妥善修复并补齐有效单测（或被新申诉证据合理证伪）；
+   (b) 本次新增收口补丁 (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) 本身是否引入了新的 P0/P1 崩溃、逻辑错误或安全漏洞。
+3. 若当前为 contract 脊柱契约深审模式，必须确认补齐的契约序列化往返/缺省兼容单测或强类型断言真实可执行（严禁以 #[ignore]、.skip 或空测试体蒙混过关）。
+4. 严禁对 R1 未报错的未改动代码追加任何新意见！严禁因 P2/P3 命名、拆分品味或注释措辞阻断放行！（随收口补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码一致，不得阻断放行。）
+
+=== 第 1 轮原始封账账单 (r1-ledger.md) ===
+EOF
+      cat "${STATE_DIR}/r1-ledger.md"
+      for (( prev_idx=2; prev_idx<=ROUND_COUNT; prev_idx++ )); do
+        if [[ -f "${STATE_DIR}/r${prev_idx}-verdict.md" ]]; then
+          cat <<EOF
+
+=== 第 ${prev_idx} 轮核销记录 (r${prev_idx}-verdict.md — 其中已标 RESOLVED 项永久免追诉) ===
+EOF
+          cat "${STATE_DIR}/r${prev_idx}-verdict.md"
+        fi
+      done
+      cat <<'EOF'
+
+=== 开发者误报申诉说明 (如有) ===
+EOF
+      if [[ -f "${STATE_DIR}/rebuttal.md" ]]; then cat "${STATE_DIR}/rebuttal.md"; else echo "（无申诉说明）"; fi
+      cat <<EOF
+
+=== 本轮新增收口补丁 Diff (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) ===
+EOF
+      cat "$STEP_DIFF"
+      cat <<EOF
+
+=== 自 R1 以来的累计修复上下文 Diff (${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}，仅供关联核对) ===
+EOF
+      cat "$CUM_DIFF"
+      cat <<'EOF'
+
+请仅针对上一轮残余尾项给出核销结论（RESOLVED / UNRESOLVED），并在最后一行单独输出精确判定标记（二选一）：
+VERDICT: APPROVED
+或
+VERDICT: CHANGES_REQUESTED
+EOF
+    } > "$R3_PROMPT"
+
+    echo "=== [Round ${NEXT_ROUND} · 封账残余尾项终审收口] 审阅收口补丁 ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} ==="
+    run_peer_llm "$R3_PROMPT" "$R3_OUT"
+    VERDICT="$(require_valid_verdict "$R3_OUT")"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      {
+        printf 'PARENT_REF=%q\n' "$PARENT_REF"
+        printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+        printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+        printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+        printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+        printf 'POST_FIX_SHA=%q\n' "${POST_FIX_SHA:-$CURRENT_SHA}"
+        printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
+        printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
+        printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+        printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
+        printf 'MAX_ROUNDS=%d\n' "${MAX_ROUNDS:-3}"
+        printf 'HALTED_42=0\n'
+        printf 'NEXT_CMD=%q\n' "DONE"
+        printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
+        printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'R3_VERDICT=%q\n' "$VERDICT"
+      } > "${STATE_DIR}/state.env"
+      echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
+      echo "[R${NEXT_ROUND} 封账收口通过] 已签发绑定当前 HEAD 的本地封账通行证 (${CURRENT_SHA:0:7} | 模式: ${REVIEW_MODE:-standard})！"
+      if [[ "${REVIEW_MODE:-standard}" == "contract" ]]; then
+        echo "[Contract Spine 必办提醒] 本分支属脊柱契约变更：提 PR 时必须挂载 --label contract-spine，且云端合入必须使用 posture:stack-ready 停驻绿灯交人类终审拍板！"
+      fi
+      exit 0
+    else
+      rm -f "${STATE_DIR}/APPROVED"
+      {
+        printf 'PARENT_REF=%q\n' "$PARENT_REF"
+        printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+        printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+        printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+        printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+        printf 'POST_FIX_SHA=%q\n' "${POST_FIX_SHA:-$CURRENT_SHA}"
+        printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
+        printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
+        printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+        printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
+        printf 'MAX_ROUNDS=%d\n' "${MAX_ROUNDS:-3}"
+        printf 'HALTED_42=1\n'
+        printf 'NEXT_CMD=%q\n' "HALTED"
+        printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
+        printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'R3_VERDICT=%q\n' "$VERDICT"
+      } > "${STATE_DIR}/state.env"
+      echo "ERROR [封账收口硬熔断触发]: 第 ${NEXT_ROUND} 轮封账收口仍未通过（详见 ${R3_OUT}）！" >&2
+      echo "已达自动封账收口上限，严禁 Agent 擅自调用 reset 或 continue-sealed！请立即停机并交人类开发者 30 秒拍板裁决（人类指示继续修补后执行 scripts/local-peer-review.sh continue-sealed --human-approved）。" >&2
+      exit 42
+    fi
+    ;;
+
+  continue-sealed)
+    if [[ "${2:-}" != "--human-approved" ]]; then
+      echo "ERROR: continue-sealed 仅限人类开发者明确拍板授权后调用（精确语法: scripts/local-peer-review.sh continue-sealed --human-approved [可选:spec.md]）！严禁 Agent 未经人类当轮指令擅自解锁熔断。" >&2
+      exit 1
+    fi
+    if [[ -n "${3:-}" ]]; then
+      if ! TARGET_SPEC_FILE="$(resolve_input_file "$3")" || ! TARGET_SPEC_REL="$(to_repo_rel_path "$TARGET_SPEC_FILE")"; then
+        echo "ERROR: 找不到有效的仓库内契约蓝图: $3" >&2
+        exit 1
+      fi
+      TARGET_SPEC_DIR="$(spec_state_dir_for "$TARGET_SPEC_REL")"
+      if [[ ! -f "${TARGET_SPEC_DIR}/spec-state.env" ]]; then
+        echo "ERROR: '${TARGET_SPEC_REL}' 不存在进行中的契约深审会话。" >&2
+        exit 1
+      fi
+      # shellcheck disable=SC1090
+      source "${TARGET_SPEC_DIR}/spec-state.env"
+      CUR_TARGET_HASH="$(file_sha256 "$TARGET_SPEC_FILE")"
+      if [[ -f "${TARGET_SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${TARGET_SPEC_DIR}/SPEC_APPROVED")" == "$CUR_TARGET_HASH" ]]; then
+        echo "[Info] 契约蓝图 '${TARGET_SPEC_REL}' 已持有有效 SPEC_APPROVED 印章，无需解锁。"
+        exit 0
+      fi
+      if [[ "${SPEC_HALTED_42:-0}" != "1" ]] && (( ${SPEC_ROUND:-0} < ${SPEC_MAX_ROUNDS:-2} )); then
+        echo "[Info] 契约蓝图 '${TARGET_SPEC_REL}' 尚未触发硬熔断，请直接按流程运行: scripts/local-peer-review.sh ${SPEC_NEXT_CMD:-contract-spec-r2} ${TARGET_SPEC_REL}"
+        exit 0
+      fi
+      if (( ${SPEC_ROUND:-0} >= 5 )); then
+        echo "ERROR: 契约蓝图单次封账会话已达 5 轮物理上限，请执行 reset 后重新梳理架构。" >&2
+        exit 1
+      fi
+      NEW_SPEC_MAX=$(( ${SPEC_ROUND:-2} + 1 ))
+      {
+        printf 'SPEC_REL_PATH=%q\n' "${SPEC_REL_PATH:-$TARGET_SPEC_REL}"
+        printf 'SPEC_R1_SHA256=%q\n' "${SPEC_R1_SHA256:-}"
+        printf 'SPEC_LAST_SHA256=%q\n' "${SPEC_LAST_SHA256:-}"
+        printf 'SPEC_LAST_VERDICT_FILE=%q\n' "${SPEC_LAST_VERDICT_FILE:-${TARGET_SPEC_DIR}/spec-r2-verdict.md}"
+        printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}"
+        printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
+        printf 'SPEC_ROUND=%d\n' "${SPEC_ROUND:-2}"
+        printf 'SPEC_MAX_ROUNDS=%d\n' "$NEW_SPEC_MAX"
+        printf 'SPEC_HALTED_42=0\n'
+        printf 'SPEC_NEXT_CMD=%q\n' "contract-spec-r3"
+        printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
+        printf 'SPEC_R2_VERDICT=%q\n' "${SPEC_R2_VERDICT:-CHANGES_REQUESTED}"
+      } > "${TARGET_SPEC_DIR}/spec-state.env"
+      echo "[契约蓝图封账续审已授权] 已保留原契约封账账单并解锁第 ${NEW_SPEC_MAX} 轮收口额度（修订后请运行: scripts/local-peer-review.sh contract-spec-r3 ${TARGET_SPEC_REL}）。"
+      exit 0
+    fi
+    if [[ ! -f "${STATE_DIR}/state.env" ]] || [[ ! -f "${STATE_DIR}/r1-ledger.md" ]]; then
+      echo "ERROR: 当前分支不存在进行中的封账评审会话，无需 continue-sealed（请直接运行 r1）。" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${STATE_DIR}/state.env"
+    if is_head_approved; then
+      echo "[Info] 当前 HEAD 已持有有效 APPROVED 通行证，无需解锁。"
+      exit 0
+    fi
+    if [[ "${HALTED_42:-0}" != "1" ]] && (( ${ROUND_COUNT:-0} < ${MAX_ROUNDS:-2} )); then
+      echo "[Info] 当前分支尚未触发硬熔断，可直接按流程运行: scripts/local-peer-review.sh ${NEXT_CMD:-r2}"
+      exit 0
+    fi
+    if (( ${ROUND_COUNT:-0} >= 5 )); then
+      echo "ERROR: 单次封账会话累计核销已达 5 轮物理上限，说明实现方向需重新梳理，请执行 scripts/local-peer-review.sh reset 后重开 r1。" >&2
+      exit 1
+    fi
+    NEW_MAX=$(( ${ROUND_COUNT:-2} + 1 ))
+    {
+      printf 'PARENT_REF=%q\n' "${PARENT_REF:-}"
+      printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
+      printf 'CONTRACT_HIT_SUMMARY=%q\n' "${CONTRACT_HIT_SUMMARY:-}"
+      printf 'MERGE_BASE=%q\n' "${MERGE_BASE:-}"
+      printf 'PRE_FIX_SHA=%q\n' "${PRE_FIX_SHA:-}"
+      printf 'POST_FIX_SHA=%q\n' "${POST_FIX_SHA:-}"
+      printf 'LAST_REVIEWED_SHA=%q\n' "${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
+      printf 'LAST_VERDICT_FILE=%q\n' "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}"
+      printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "${CONSUMED_REBUTTAL_CKSUM:-}"
+      printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
+      printf 'ROUND_COUNT=%d\n' "${ROUND_COUNT:-2}"
+      printf 'MAX_ROUNDS=%d\n' "$NEW_MAX"
+      printf 'HALTED_42=0\n'
+      printf 'SAVED_ALLOW_GOV=%q\n' "${SAVED_ALLOW_GOV:-0}"
+      printf 'NEXT_CMD=%q\n' "r3"
+      printf 'R1_VERDICT=%q\n' "${R1_VERDICT:-CHANGES_REQUESTED}"
+      printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
+    } > "${STATE_DIR}/state.env"
+    echo "[封账续审已授权] 已保留原 R1 封账账单 (${STATE_DIR}/r1-ledger.md) 免受移动球门干扰，并单次解锁第 ${NEW_MAX} 轮增量收口额度（提交修复后请运行: scripts/local-peer-review.sh r3）。"
+    ;;
+
+  status)
+    HEAD_NOW="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "分支: ${CURRENT_BRANCH} | HEAD: ${HEAD_NOW:0:7} | 状态目录: ${STATE_DIR}"
+    [[ -f "${STATE_DIR}/state.env" ]] && cat "${STATE_DIR}/state.env" || echo "尚未发起本地封账评审。"
+    if [[ -f "${STATE_DIR}/APPROVED" ]]; then
+      APP_SHA="$(cat "${STATE_DIR}/APPROVED")"
+      if [[ "$APP_SHA" == "$HEAD_NOW" ]]; then
+        echo "APPROVAL_STATUS=VALID (${APP_SHA:0:7})"
+      else
+        echo "APPROVAL_STATUS=STALE (获批快照 ${APP_SHA:0:7} != 当前 HEAD ${HEAD_NOW:0:7}，需重跑 r1)"
+      fi
+    fi
+    for senv in "${SPEC_STATE_ROOT}"/spec-*/spec-state.env; do
+      [[ -f "$senv" ]] || continue
+      sdir="$(dirname "$senv")"
+      (
+        # shellcheck disable=SC1090
+        source "$senv"
+        [[ -n "${SPEC_REL_PATH:-}" ]] && [[ -f "${REPO_ROOT}/${SPEC_REL_PATH}" ]] || exit 0
+        cur_sh="$(file_sha256 "${REPO_ROOT}/${SPEC_REL_PATH}")"
+        if [[ -f "${sdir}/SPEC_APPROVED" ]]; then
+          if [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$cur_sh" ]]; then
+            echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=VALID"
+          else
+            echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=STALE (蓝图内容已变更，需重跑 contract-spec)"
+          fi
+        elif [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
+          echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=HALTED_42"
+        else
+          echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=PENDING (${SPEC_NEXT_CMD:-contract-spec-r2})"
+        fi
+      )
+    done
+    ;;
+
+  reset)
+    if [[ "${2:-}" == "--all" ]]; then
+      rm -rf "$STATE_DIR" "$SPEC_STATE_ROOT"
+      echo "已重置分支 ${CURRENT_BRANCH} 及当前 Worktree 全部契约蓝图的本地封账评审状态。"
+    elif [[ -n "${2:-}" ]]; then
+      NORM_RESET_ARG="${2#./}"
+      NORM_RESET_ARG="${NORM_RESET_ARG#/}"
+      if RESET_SPEC_FILE="$(resolve_input_file "$2" 2>/dev/null)" && RESET_SPEC_REL="$(to_repo_rel_path "$RESET_SPEC_FILE" 2>/dev/null)"; then
+        rm -rf "$(spec_state_dir_for "$RESET_SPEC_REL")"
+        echo "已重置契约蓝图 '${RESET_SPEC_REL}' 的封账深审状态。"
+      elif [[ -n "$NORM_RESET_ARG" ]] && [[ -d "$(spec_state_dir_for "$NORM_RESET_ARG")" ]]; then
+        RESET_SPEC_REL="$NORM_RESET_ARG"
+        rm -rf "$(spec_state_dir_for "$RESET_SPEC_REL")"
+        echo "已清理已删除契约蓝图 '${RESET_SPEC_REL}' 的历史封账深审状态。"
+      else
+        echo "ERROR: 找不到要重置的仓库内契约蓝图或对应评审记录: $2" >&2
+        exit 1
+      fi
+    else
+      rm -rf "$STATE_DIR"
+      echo "已重置分支 ${CURRENT_BRANCH} 的本地代码封账评审状态（如需重置契约蓝图请传 reset <spec.md> 或 reset --all）。"
+    fi
+    ;;
+
+  *)
+    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [spec.md] | status | reset}"
+    exit 1
+    ;;
+esac
+```
+
+#### 2.5 生成发版预检与四维完备性「一图一测」验证引擎 `scripts/release-preflight.sh`（赋予 `chmod +x`）
+
+纯 Bash 3.2 + Python 3.9+ 标准库零依赖实现（无需 `pip install` 任何第三方包即可完成 SemVer 单调性校验、跨语言清单版本对齐、macOS `.dmg` 静默挂载与 `Info.plist` 版本核验、**双向 Diff 零孤儿文件追溯**、**重载持久化核验**、**PNG 像素熵防白屏/防重图**、**遥测零报错硬门禁**以及**异构多模态裁判验图 + 3 轮自愈熔断**）：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# scripts/release-preflight.sh — 封版快照预检、SemVer 分层增量基线、四维「一图一测」硬门禁与异构多模态验图引擎 (v3.3)
+# 退出码契约:
+#   0  当前子阶段校验/验图通过
+#   1  确定性门禁或完备性校验未通过（缺项/孤儿改动文件/白屏重图/缺少重载持久化/遥测报错/验图打回）
+#   2  未找到异构多模态验图 CLI
+#   3  验图 CLI 限流或异常中断（不扣减 3 轮发版自愈计数，可直接重试）
+#   42 发版实机验收连续满 3 轮自愈仍未全绿，触发硬熔断保留现场交人类裁决
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+else
+  REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+fi
+cd "$REPO_ROOT"
+
+if [[ "${LPR_STRICT_PATH:-0}" != "1" ]]; then
+  for extra_bin in \
+    "$HOME/.local/bin" \
+    "/opt/homebrew/bin" \
+    "/usr/local/bin" \
+    "$HOME/.bun/bin" \
+    "$HOME/.npm-global/bin" \
+    "$HOME/Library/pnpm" \
+    "$HOME/.local/share/pnpm" \
+    "$HOME/.cargo/bin"; do
+    if [[ -d "$extra_bin" ]] && [[ ":${PATH}:" != *":${extra_bin}:"* ]]; then
+      PATH="${PATH}:${extra_bin}"
+    fi
+  done
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    NVM_LATEST_BIN="$(ls -1d "$HOME/.nvm/versions/node/"*/bin 2>/dev/null | tail -n 1 || true)"
+    if [[ -n "$NVM_LATEST_BIN" ]] && [[ ":${PATH}:" != *":${NVM_LATEST_BIN}:"* ]]; then
+      PATH="${PATH}:${NVM_LATEST_BIN}"
+    fi
+  fi
+  export PATH
+fi
+
+if [[ -f ".wt-meta/env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source ".wt-meta/env.sh"
+fi
+
+# Initializer Agent 在阶段 1 填入全量测试 + 生产级打包命令
+DEFAULT_RELEASE_BUILD_CMD="<Initializer Agent 填入阶段 1 实测通过的全量测试与生产构建命令，如 pnpm test && pnpm build>"
+DEFAULT_PEER_CMD=""
+
+detect_trunk_ref() {
+  local sym trunk
+  sym="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [[ -n "$sym" ]] && git show-ref --verify --quiet "refs/remotes/${sym}"; then
+    echo "$sym"
+    return 0
+  fi
+  for trunk in main master; do
+    if git show-ref --verify --quiet "refs/remotes/origin/${trunk}"; then
+      echo "origin/${trunk}"
+      return 0
+    elif git show-ref --verify --quiet "refs/heads/${trunk}"; then
+      echo "$trunk"
+      return 0
+    fi
+  done
+  echo "HEAD"
+}
+
+detect_host_generator() {
+  if [[ -n "${GENERATOR_FAMILY:-}" ]]; then
+    echo "$GENERATOR_FAMILY"
+  elif [[ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]]; then
+    echo "codex"
+  elif [[ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]]; then
+    echo "claude"
+  elif [[ -n "${GEMINI_CLI:-}${ANTIGRAVITY_CLI:-}${ANTIGRAVITY_AGENT:-}" ]]; then
+    echo "gemini"
+  elif [[ -n "${OPENCODE_PID:-}${OPENCODE:-}" ]]; then
+    echo "opencode"
+  else
+    echo "unknown"
+  fi
+}
+
+require_clean_tracked_tree() {
+  local dirty
+  dirty="$(git -c core.quotepath=false status --porcelain --untracked-files=normal | awk 'substr($0, 4) !~ /^\.wt-meta(\/|$)/ {print}')"
+  if [[ -n "$dirty" ]]; then
+    echo "ERROR: 当前发版 Worktree 存在未提交改动，请先提交后再执行发版门禁（确保候选快照 SHA 精确可追溯）：" >&2
+    echo "$dirty" >&2
+    exit 1
+  fi
+}
+
+require_release_branch() {
+  local expected_tag="$1"
+  local cur_branch
+  cur_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+  if [[ "$cur_branch" != "release/${expected_tag}" ]]; then
+    echo "ERROR: 严禁在主干或普通分支 (${cur_branch}) 直接执行发版硬化！必须先基于封版快照切入外部瞬态 Worktree: release/${expected_tag}" >&2
+    exit 1
+  fi
+}
+
+validate_tag_and_qa_dir() {
+  local raw_tag="$1"
+  if [[ ! "$raw_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(rc|alpha|beta)\.(0|[1-9][0-9]*))?$ ]]; then
+    echo "ERROR: 版本标签 '${raw_tag}' 不符合严格 SemVer 规范（示例: v0.1.2 或 v1.2.0-rc.1）！" >&2
+    exit 1
+  fi
+  QA_DIR="${REPO_ROOT}/.wt-meta/release-qa/${raw_tag}"
+  mkdir -p "${QA_DIR}/evidence"
+}
+
+invoke_qa_judge_family() {
+  local family="$1"
+  local prompt_file="$2"
+  local img_list="$3"
+  local help_out img_line
+  case "$family" in
+    codex)
+      local -a codex_args=(--ephemeral --sandbox read-only)
+      help_out="$(codex exec --help 2>&1 || true)"
+      if [[ -n "$img_list" ]] && [[ "$help_out" == *"--image"* ]]; then
+        while IFS= read -r img_line; do
+          [[ -n "$img_line" ]] && codex_args+=(--image "$img_line")
+        done <<< "$img_list"
+      fi
+      codex exec "${codex_args[@]}" - < "$prompt_file"
+      ;;
+    claude)
+      help_out="$(env -u CLAUDECODE claude --help 2>&1 || true)"
+      if [[ "$help_out" == *"--allowedTools"* ]]; then
+        env -u CLAUDECODE claude -p --allowedTools "Read,Glob,Grep" "请严格审阅标准输入中的发版验收矩阵并读取列出的本地实机截图与回执文件，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED" < "$prompt_file"
+      else
+        env -u CLAUDECODE claude -p "请严格审阅标准输入中的发版验收矩阵与证据摘要，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED" < "$prompt_file"
+      fi
+      ;;
+    gemini)
+      gemini -p "请严格审阅标准输入中的发版验收矩阵并核查列出的实机截图与遥测证据，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED" < "$prompt_file"
+      ;;
+    opencode)
+      local -a oc_file_args=(--file "$prompt_file")
+      if [[ -n "$img_list" ]]; then
+        local oc_cnt=0
+        while IFS= read -r img_line; do
+          if [[ -n "$img_line" ]] && (( oc_cnt < 10 )); then
+            oc_file_args+=(--file "$img_line")
+            oc_cnt=$(( oc_cnt + 1 ))
+          fi
+        done <<< "$img_list"
+      fi
+      opencode run --archived "${oc_file_args[@]}" "请严格核查附件中的发版实机一图一测验收账本与截图，最后一行单独输出 VERDICT: APPROVED 或 VERDICT: CHANGES_REQUESTED"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+run_heterogeneous_judge() {
+  local prompt_file="$1"
+  local output_file="$2"
+  local img_csv="$3"
+  local active_cmd="${PEER_REVIEW_CMD:-$DEFAULT_PEER_CMD}"
+  local cli_rc=0
+  local host_gen
+  host_gen="$(detect_host_generator)"
+  rm -f "$output_file"
+
+  if [[ -n "$active_cmd" ]] && [[ "$active_cmd" != "<"* ]]; then
+    local cmd_head="${active_cmd%% *}"
+    cmd_head="${cmd_head##*/}"
+    if [[ "$cmd_head" == "$host_gen" ]] && [[ "${ALLOW_SELF_REVIEW:-0}" != "1" ]] && [[ -z "${PEER_REVIEW_CMD:-}" ]]; then
+      echo "[Release QA Judge] DEFAULT_PEER_CMD (${cmd_head}) 与当前宿主 (${host_gen}) 同源，自动切换至动态异构配对..." >&2
+    else
+      if [[ "$active_cmd" =~ ^(codex|claude|gemini|opencode)$ ]]; then
+        invoke_qa_judge_family "$active_cmd" "$prompt_file" "$img_csv" | tee "$output_file" || cli_rc=$?
+      else
+        ( eval "$active_cmd" ) < "$prompt_file" | tee "$output_file" || cli_rc=$?
+      fi
+      if (( cli_rc != 0 )); then
+        echo "ERROR: 异构多模态验图 CLI 异常退出 (exit=${cli_rc})，本轮不扣减自愈轮次，可直接重跑！" >&2
+        exit 3
+      fi
+      return 0
+    fi
+  fi
+
+  local candidate
+  for candidate in codex claude gemini opencode; do
+    [[ "$candidate" == "$host_gen" ]] && continue
+    if command -v "$candidate" >/dev/null 2>&1; then
+      echo "[Release QA Judge] 自动选用异构多模态验图引擎: ${candidate} (当前执行宿主: ${host_gen})" >&2
+      invoke_qa_judge_family "$candidate" "$prompt_file" "$img_csv" | tee "$output_file" || cli_rc=$?
+      if (( cli_rc != 0 )); then
+        echo "ERROR: 异构多模态验图 CLI (${candidate}) 异常退出 (exit=${cli_rc})，本轮不扣减自愈轮次！" >&2
+        exit 3
+      fi
+      return 0
+    fi
+  done
+
+  if [[ "${ALLOW_SELF_REVIEW:-0}" == "1" ]] && [[ "$host_gen" != "unknown" ]] && command -v "$host_gen" >/dev/null 2>&1; then
+    echo "WARNING: ALLOW_SELF_REVIEW=1，回退使用同源 CLI (${host_gen}) 执行发版验图。" >&2
+    invoke_qa_judge_family "$host_gen" "$prompt_file" "$img_csv" | tee "$output_file" || cli_rc=$?
+    (( cli_rc != 0 )) && exit 3
+    return 0
+  fi
+
+  echo "ERROR: 未找到与当前宿主 (${host_gen}) 异构的验图 CLI！请安装另一家族 CLI 或设置 PEER_REVIEW_CMD。" >&2
+  exit 2
+}
+
+SUBCMD="${1:-help}"
+
+case "$SUBCMD" in
+  init-matrix)
+    TAG="${2:?用法: scripts/release-preflight.sh init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha]}"
+    shift 2
+    OVERRIDE_BASE_TAG="${RELEASE_BASE_TAG:-}"
+    FORCE_FULL_STABLE="${RELEASE_FULL_STABLE_DIFF:-0}"
+    RESET_DEFAULT_BASE="0"
+    ALLOW_HIST_SHA="${ALLOW_HISTORICAL_RELEASE_SHA:-0}"
+    while (( $# > 0 )); do
+      case "$1" in
+        --base-tag)
+          OVERRIDE_BASE_TAG="${2:?--base-tag 需要传入基准标签名}"
+          FORCE_FULL_STABLE="0"
+          RESET_DEFAULT_BASE="0"
+          shift 2
+          ;;
+        --full-since-stable)
+          FORCE_FULL_STABLE="1"
+          OVERRIDE_BASE_TAG=""
+          RESET_DEFAULT_BASE="0"
+          shift
+          ;;
+        --default-base)
+          RESET_DEFAULT_BASE="1"
+          OVERRIDE_BASE_TAG=""
+          FORCE_FULL_STABLE="0"
+          shift
+          ;;
+        --allow-historical-sha)
+          ALLOW_HIST_SHA="1"
+          shift
+          ;;
+        *)
+          echo "ERROR: init-matrix 未知参数 '$1'（支持: --base-tag <vA.B.C> | --full-since-stable | --default-base | --allow-historical-sha）" >&2
+          exit 1
+          ;;
+      esac
+    done
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    require_clean_tracked_tree
+
+    if [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && git remote get-url origin >/dev/null 2>&1; then
+      git fetch origin --prune --tags --quiet 2>/dev/null || git fetch origin --tags --quiet 2>/dev/null || true
+    fi
+
+    if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+      echo "ERROR: 本地或远端已存在同名标签 '${TAG}'！严禁覆盖或复用已发标签，请递增版本号。" >&2
+      exit 1
+    fi
+
+    TRUNK_REF="$(detect_trunk_ref)"
+    if [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && [[ "$TRUNK_REF" == origin/* ]] && git remote get-url origin >/dev/null 2>&1; then
+      git fetch origin "${TRUNK_REF#origin/}" --quiet 2>/dev/null || true
+    fi
+    FREEZE_SHA="$(git merge-base HEAD "$TRUNK_REF" 2>/dev/null || git rev-parse HEAD)"
+    HEAD_SHA="$(git rev-parse HEAD)"
+
+    python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$TRUNK_REF" "$FREEZE_SHA" "$HEAD_SHA" "$OVERRIDE_BASE_TAG" "$FORCE_FULL_STABLE" "$RESET_DEFAULT_BASE" "$ALLOW_HIST_SHA" <<'PY'
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+repo_root, qa_dir, tag, trunk_ref, freeze_sha, head_sha, override_base_tag, force_full_stable, reset_default_base, allow_hist_sha = sys.argv[1:11]
+
+scope_file = os.path.join(qa_dir, "scope.json")
+existing_freeze = None
+prev_scope = {}
+if os.path.isfile(scope_file):
+    try:
+        with open(scope_file, "r", encoding="utf-8") as _sf:
+            prev_scope = json.load(_sf) or {}
+            existing_freeze = prev_scope.get("freeze_sha")
+    except Exception:
+        prev_scope = {}
+if reset_default_base != "1" and not override_base_tag and force_full_stable != "1":
+    if prev_scope.get("baseline_mode") == "custom_base_delta" and prev_scope.get("diff_base_tag"):
+        override_base_tag = str(prev_scope["diff_base_tag"])
+    elif prev_scope.get("sticky_full_since_stable") is True:
+        force_full_stable = "1"
+
+if existing_freeze is None and allow_hist_sha != "1" and trunk_ref not in ("HEAD", "HEAD~1"):
+    try:
+        trunk_sha = subprocess.check_output(
+            ["git", "-C", repo_root, "rev-parse", "--verify", "%s^{commit}" % trunk_ref],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        trunk_sha = ""
+    if trunk_sha and trunk_sha != freeze_sha:
+        behind_cnt = int(
+            subprocess.check_output(
+                ["git", "-C", repo_root, "rev-list", "--count", "%s..%s" % (freeze_sha, trunk_sha)],
+                text=True,
+            ).strip()
+        )
+        if behind_cnt > 0:
+            sys.stderr.write(
+                "ERROR [发版基线过期阻断]: 当前发版分支基线 (%s) 落后于最新主干 %s (%s，相差 %d 个提交)！很可能从过期的本地主干切出了发版分支。请先 git fetch origin 并基于最新 %s 重建或变基 release/%s（若确需锁定历史旧提交发维护补丁版，请传 --allow-historical-sha 或设置 ALLOW_HISTORICAL_RELEASE_SHA=1）。\n"
+                % (freeze_sha[:8], trunk_ref, trunk_sha[:8], behind_cnt, trunk_ref, tag)
+            )
+            sys.exit(1)
+
+effective_freeze = existing_freeze or freeze_sha
+
+SEMVER_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(rc|alpha|beta)\.(0|[1-9]\d*))?$")
+STAGE_RANK = {"alpha": 1, "beta": 2, "rc": 3, None: 4}
+
+def parse_sv(t):
+    m = SEMVER_RE.match(t)
+    if not m:
+        return None
+    maj, min_, pat, pre_kind, pre_num = m.groups()
+    return (int(maj), int(min_), int(pat), STAGE_RANK[pre_kind], int(pre_num or 0))
+
+def tag_commit_ref(t):
+    return ("refs/tags/%s^{commit}" % t) if t and not t.startswith("refs/") else t
+
+def tag_tree_ref(t):
+    return ("refs/tags/%s" % t) if t and not t.startswith("refs/") else t
+
+target_key = parse_sv(tag)
+if not target_key:
+    sys.stderr.write("ERROR: Invalid SemVer tag: %s\n" % tag)
+    sys.exit(1)
+
+raw_tags = subprocess.check_output(["git", "-C", repo_root, "tag", "-l", "v*"], text=True).splitlines()
+stable_tags = []
+all_valid = []
+valid_tag_map = {}
+for rt in raw_tags:
+    rt = rt.strip()
+    k = parse_sv(rt)
+    if k:
+        all_valid.append((k, rt))
+        valid_tag_map[rt] = k
+        if k[3] == 4:
+            stable_tags.append((k, rt))
+
+all_valid.sort()
+stable_tags.sort()
+
+allow_maint = os.environ.get("ALLOW_MAINTENANCE_PATCH", "0") == "1"
+if all_valid and not allow_maint and target_key <= all_valid[-1][0]:
+    sys.stderr.write(
+        "ERROR: 版本号非单调递增！目标 %s <= 现存最高版本 %s\n" % (tag, all_valid[-1][1])
+    )
+    sys.exit(1)
+elif all_valid and allow_maint:
+    same_minor = [x for x in all_valid if x[0][:2] == target_key[:2]]
+    if same_minor and target_key <= same_minor[-1][0]:
+        sys.stderr.write(
+            "ERROR: 维护分支版本号非单调递增！目标 %s <= 同序列最高版本 %s\n" % (tag, same_minor[-1][1])
+        )
+        sys.exit(1)
+
+def is_ancestor_tag(t):
+    return subprocess.run(
+        ["git", "-C", repo_root, "merge-base", "--is-ancestor", tag_commit_ref(t), head_sha],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+raw_prior_valid = [x for x in all_valid if x[0] < target_key]
+raw_prior_stable = [x for x in stable_tags if x[0] < target_key]
+anc_stables = [x for x in raw_prior_stable if is_ancestor_tag(x[1])]
+floor_stable_tag = anc_stables[-1][1] if anc_stables else ""
+
+def rc_is_valid_lineage(rc_t):
+    if is_ancestor_tag(rc_t):
+        return True
+    rc_mb = subprocess.run(
+        ["git", "-C", repo_root, "merge-base", tag_commit_ref(rc_t), head_sha],
+        capture_output=True,
+        text=True,
+    )
+    if rc_mb.returncode != 0 or not rc_mb.stdout.strip():
+        return False
+    mb_sha = rc_mb.stdout.strip()
+    rc_only = int(
+        subprocess.check_output(
+            ["git", "-C", repo_root, "rev-list", "--count", "%s..%s" % (head_sha, tag_commit_ref(rc_t))],
+            text=True,
+        ).strip()
+    )
+    if rc_only > 10:
+        return False
+    # Fast check 1: Path-B side tag cherry-picked back to trunk has zero unmerged '+' commits in git cherry
+    cherry_out = subprocess.run(
+        ["git", "-C", repo_root, "cherry", head_sha, tag_commit_ref(rc_t)],
+        capture_output=True,
+        text=True,
+    )
+    if cherry_out.returncode == 0:
+        unmerged_lines = [ln for ln in cherry_out.stdout.splitlines() if ln.startswith("+ ")]
+        if not unmerged_lines:
+            return True
+    # Fast check 2: Path-B side tag squash-merged back to trunk (mb_sha after floor_stable_tag, and all side files present on trunk since mb_sha)
+    st_sha = ""
+    if floor_stable_tag:
+        st_anc = subprocess.run(
+            ["git", "-C", repo_root, "merge-base", "--is-ancestor", tag_commit_ref(floor_stable_tag), mb_sha],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if st_anc.returncode != 0:
+            return False
+        st_sha = subprocess.check_output(
+            ["git", "-C", repo_root, "rev-parse", tag_commit_ref(floor_stable_tag)],
+            text=True,
+        ).strip()
+    side_files = set(
+        subprocess.check_output(
+            ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", mb_sha, tag_commit_ref(rc_t)],
+            text=True,
+        ).splitlines()
+    )
+    head_files = set(
+        subprocess.check_output(
+            ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", mb_sha, head_sha],
+            text=True,
+        ).splitlines()
+    )
+    if not side_files or not side_files.issubset(head_files):
+        return False
+    if st_sha and mb_sha == st_sha and head_sha != st_sha:
+        same_blob_any = False
+        for sf in side_files:
+            d_rc = subprocess.run(
+                ["git", "-C", repo_root, "diff", "--quiet", tag_commit_ref(rc_t), head_sha, "--", sf],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if d_rc == 0:
+                same_blob_any = True
+                break
+        if not same_blob_any:
+            return False
+    return True
+
+prior_stable = [x for x in raw_prior_stable if rc_is_valid_lineage(x[1])] or raw_prior_stable
+last_stable_tag = prior_stable[-1][1] if prior_stable else ""
+prior_valid = [x for x in raw_prior_valid if rc_is_valid_lineage(x[1])] or raw_prior_valid
+prev_any_pair = prior_valid[-1] if prior_valid else None
+prev_any_tag = prev_any_pair[1] if prev_any_pair else ""
+
+if override_base_tag:
+    ov_key = valid_tag_map.get(override_base_tag)
+    if not ov_key:
+        sys.stderr.write("ERROR: --base-tag 指定的基准标签 '%s' 不存在或非合法 SemVer 标签！\n" % override_base_tag)
+        sys.exit(1)
+    if ov_key >= target_key:
+        sys.stderr.write("ERROR: --base-tag 基准标签 '%s' 必须严格小于目标版本 '%s'！\n" % (override_base_tag, tag))
+        sys.exit(1)
+    ov_mb = subprocess.run(
+        ["git", "-C", repo_root, "merge-base", tag_commit_ref(override_base_tag), head_sha],
+        capture_output=True,
+        text=True,
+    )
+    if ov_mb.returncode != 0 or not ov_mb.stdout.strip():
+        sys.stderr.write("ERROR: --base-tag 基准标签 '%s' 与当前 HEAD 无共同历史祖先！\n" % override_base_tag)
+        sys.exit(1)
+    diff_base_tag = override_base_tag
+    notes_start_tag = prev_any_tag if target_key[3] < 4 else (last_stable_tag or override_base_tag)
+    baseline_mode = "custom_base_delta"
+elif target_key[3] < 4:
+    diff_base_tag = prev_any_tag
+    notes_start_tag = prev_any_tag
+    baseline_mode = "prerelease_delta" if diff_base_tag else "initial_release"
+else:
+    notes_start_tag = last_stable_tag
+    same_xyz_rc = [x for x in prior_valid if x[0][:3] == target_key[:3] and x[0][3] == 3]
+    if same_xyz_rc and force_full_stable != "1" and rc_is_valid_lineage(same_xyz_rc[-1][1]):
+        diff_base_tag = same_xyz_rc[-1][1]
+        baseline_mode = "rc_promoted_delta"
+    else:
+        diff_base_tag = last_stable_tag
+        baseline_mode = "strict_delta" if diff_base_tag else "initial_release"
+
+last_tag = diff_base_tag
+
+if diff_base_tag:
+    # Diff refs/tags/<diff_base_tag>^{commit}..head_sha on release/vX.Y.Z: immune to same-named branch ambiguity while excluding concurrent commits on origin/main
+    diff_files = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
+        text=True,
+    ).splitlines()
+else:
+    diff_files = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "ls-files"],
+        text=True,
+    ).splitlines()
+
+if last_stable_tag and last_stable_tag != diff_base_tag:
+    stable_cycle_diff = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
+        text=True,
+    ).splitlines()
+else:
+    stable_cycle_diff = list(diff_files)
+
+PURE_MANIFEST_AND_GOV_FILES = {
+    "AGENTS.md",
+    "CLAUDE.md",
+    "REVIEW.md",
+    "CONCEPTS.md",
+    "CHANGELOG.md",
+    ".config/wt.toml", ".gitignore",
+    ".worktreeinclude",
+    ".mcp.json",
+    "scripts/local-peer-review.sh",
+    "scripts/release-preflight.sh",
+    "package.json",
+    "Cargo.toml",
+    "src-tauri/Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+}
+
+_TAURI_CONF_RE = re.compile(r"(^|/)(?:src-tauri/)?tauri(?:\.[A-Za-z0-9_.-]+)?\.conf\.json$")
+_tauri_conf_cache = {}
+
+def _strip_tauri_ver(obj):
+    if not isinstance(obj, dict):
+        return obj
+    cp = dict(obj)
+    cp.pop("version", None)
+    if isinstance(cp.get("package"), dict):
+        pcp = dict(cp["package"])
+        pcp.pop("version", None)
+        cp["package"] = pcp
+    return cp
+
+def is_version_only_tauri_conf(p, base_ref=None):
+    ref = diff_base_tag if base_ref is None else base_ref
+    ck = (ref, p)
+    if ck in _tauri_conf_cache:
+        return _tauri_conf_cache[ck]
+    if not ref:
+        res = True
+    else:
+        try:
+            old_raw = subprocess.check_output(
+                ["git", "-C", repo_root, "show", "%s:%s" % (tag_tree_ref(ref), p)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            new_raw = subprocess.check_output(
+                ["git", "-C", repo_root, "show", "%s:%s" % (head_sha, p)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            res = _strip_tauri_ver(json.loads(old_raw)) == _strip_tauri_ver(json.loads(new_raw))
+        except Exception:
+            res = False
+    _tauri_conf_cache[ck] = res
+    return res
+
+def is_non_prod(p, base_ref=None):
+    if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
+        return True
+    if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
+        return True
+    if re.search(r"(\.md$|\.lockb?$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Cargo\.lock|Package\.resolved)$|\.snap$)", p):
+        return True
+    if re.search(r"((^|/)(tests?|__tests__|e2e|fixtures)/|(^|/)(playwright|vitest|jest|cypress)\.config\.[A-Za-z0-9]+$|(^|/)test_[^/]+\.py$|_test\.(go|py|rs)$|\.(test|spec)\.[A-Za-z0-9]+$|Tests?\.(java|kt|cs)$)", p):
+        return True
+    return False
+
+changed_prod = sorted([f for f in diff_files if f and not is_non_prod(f, base_ref=diff_base_tag)])
+full_cycle_source = stable_cycle_diff if (target_key[3] == 4 and last_stable_tag) else diff_files
+full_cycle_base = last_stable_tag if (target_key[3] == 4 and last_stable_tag) else diff_base_tag
+full_cycle_prod = sorted({f for f in full_cycle_source if f and not is_non_prod(f, base_ref=full_cycle_base)} | set(changed_prod))
+migration_files = sorted({f for f in full_cycle_source if re.search(r"(migrations?/|schema\.prisma$|\.sql$|alembic/)", f, re.I)})
+env_templates = sorted({f for f in full_cycle_source if re.search(r"^\.env\.(example|sample|template)", os.path.basename(f))})
+
+is_stage_promotion = bool(prev_any_pair and target_key[:3] == prev_any_pair[0][:3] and target_key[3] > prev_any_pair[0][3])
+
+if target_key[3] < 4 and prev_any_tag and not is_stage_promotion:
+    rc_head_diff = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMRD", "--name-only", tag_commit_ref(prev_any_tag), head_sha],
+        text=True,
+    ).splitlines()
+    rc_real_changes = [
+        f for f in rc_head_diff
+        if f and (not is_non_prod(f, base_ref=prev_any_tag) or re.search(r"(migrations?/|schema\.prisma$|\.sql$|alembic/)", f, re.I) or re.search(r"^\.env\.(example|sample|template)", os.path.basename(f)))
+    ]
+    if not rc_real_changes:
+        sys.stderr.write("ERROR: 自上个标签 %s 以来无任何新增实质代码提交（快照 %s），禁止空发重复预发布标签！\n" % (prev_any_tag, effective_freeze[:7]))
+        sys.exit(1)
+
+if target_key[3] == 4 and last_stable_tag and not is_stage_promotion:
+    if not full_cycle_prod and not migration_files and not env_templates:
+        del_diff = subprocess.check_output(
+            ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=D", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
+            text=True,
+        ).splitlines()
+        del_prod = [f for f in del_diff if f and not is_non_prod(f, base_ref=last_stable_tag)]
+        if not del_prod:
+            sys.stderr.write("ERROR: 自上个正式标签 %s 以来无任何新增实质代码提交（快照 %s），禁止空发重复版本！\n" % (last_stable_tag, effective_freeze[:7]))
+            sys.exit(1)
+
+stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB)")
+exposed_stubs = []
+for rel in full_cycle_prod:
+    ab = os.path.join(repo_root, rel)
+    if os.path.isfile(ab):
+        try:
+            with open(ab, "r", encoding="utf-8", errors="ignore") as fh:
+                for idx, line in enumerate(fh, 1):
+                    if stub_pattern.search(line):
+                        exposed_stubs.append("%s:%d" % (rel, idx))
+        except OSError:
+            pass
+
+if exposed_stubs:
+    sys.stderr.write("ERROR [R2 半截工程拦截]: 生产代码中检测到未拔除的 Wave-1 临时桩标记: %s\n" % ", ".join(exposed_stubs[:10]))
+    sys.exit(1)
+
+if baseline_mode == "initial_release" and len(changed_prod) > 25:
+    baseline_mode = "initial_golden_plus_entrypoints"
+
+golden_path = os.path.join(repo_root, "docs", "GOLDEN_JOURNEYS.md")
+golden_ids = []
+if os.path.isfile(golden_path):
+    with open(golden_path, "r", encoding="utf-8") as gf:
+        for line in gf:
+            m = re.match(r"^(?:###\s+|[-*]\s+\*\*)(S\d{2,})\b", line.strip())
+            if m and m.group(1) not in golden_ids:
+                golden_ids.append(m.group(1))
+
+def discover_tauri_version_confs():
+    found = []
+    for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
+        for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
+            if not os.path.isfile(ab):
+                continue
+            rel = os.path.relpath(ab, repo_root).replace("\\", "/")
+            if rel in found:
+                continue
+            try:
+                with open(ab, "r", encoding="utf-8") as tf:
+                    td = json.load(tf)
+                if isinstance(td, dict) and ("version" in td or (isinstance(td.get("package"), dict) and "version" in td["package"])):
+                    found.append(rel)
+            except Exception:
+                found.append(rel)
+    return found
+
+def _step_toml_ml_im(raw_line, ml_delim):
+    i, n, in_sq, in_dq = 0, len(raw_line), False, False
+    while i < n:
+        if ml_delim:
+            if ml_delim == '"""' and raw_line[i] == "\\":
+                i += 2
+                continue
+            if raw_line.startswith(ml_delim, i):
+                ml_delim = ""
+                i += 3
+                continue
+            i += 1
+        else:
+            ch = raw_line[i]
+            if not in_sq and not in_dq and ch == "#":
+                break
+            if not in_sq and raw_line.startswith('"""', i):
+                ml_delim = '"""'
+                i += 3
+                continue
+            if not in_dq and raw_line.startswith("'''", i):
+                ml_delim = "'''"
+                i += 3
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == "\\" and in_dq:
+                i += 2
+                continue
+            i += 1
+    return ml_delim
+
+def _parse_toml_sec_im(raw_line):
+    s = raw_line.strip()
+    m = re.match(r"^(\[\[?)([^\]]+?)(\]\]?)(?:\s*#.*)?$", s)
+    if not m or len(m.group(1)) != len(m.group(3)):
+        return None
+    inn = m.group(2).strip()
+    if not inn or not re.match(r"^[A-Za-z_]", inn) or re.search(r"[,=]", inn):
+        return None
+    norm = re.sub(r"\s*\.\s*", ".", inn)
+    return ("[[" + norm + "]]") if len(m.group(1)) == 2 else norm
+
+def _parse_cargo_raw_im(raw_txt):
+    if not raw_txt:
+        return False, "", None, None
+    has_p, p_nm, p_v, w_v, cs, mls = False, "", None, None, "", ""
+    for ln in raw_txt.splitlines():
+        if mls:
+            mls = _step_toml_ml_im(ln, mls)
+            continue
+        sh = _parse_toml_sec_im(ln)
+        if sh is not None:
+            cs = sh
+            if cs == "package":
+                has_p = True
+            continue
+        if cs == "package":
+            mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            if mn and not p_nm:
+                p_nm = mn.group(2)
+            mv = re.match(r"""^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            if mv and p_v is None:
+                p_v = mv.group(2)
+        elif cs == "workspace.package":
+            mv = re.match(r"""^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            if mv and w_v is None:
+                w_v = mv.group(2)
+        mls = _step_toml_ml_im(ln, mls)
+    return has_p, p_nm, p_v, w_v
+
+def _quick_cargo_info(rel_p):
+    ab = os.path.join(repo_root, rel_p)
+    if not os.path.isfile(ab):
+        return False, "", None, None
+    with open(ab, "r", encoding="utf-8", errors="ignore") as _cf:
+        return _parse_cargo_raw_im(_cf.read())
+
+def _git_cargo_info_im(gref, rel_p):
+    try:
+        out_s = subprocess.check_output(
+            ["git", "-C", repo_root, "show", "%s:%s" % (gref, rel_p)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return _parse_cargo_raw_im(out_s)
+    except Exception:
+        return False, "", None, None
+
+def _lock_has_local_pkg(lock_rel, pkg_nm):
+    lp = os.path.join(repo_root, lock_rel)
+    if not pkg_nm or not os.path.isfile(lp):
+        return False
+    in_pkg, cur_nm, has_src = False, "", False
+    for ln in open(lp, "r", encoding="utf-8", errors="ignore"):
+        sh = _parse_toml_sec_im(ln)
+        if sh is not None:
+            if in_pkg and cur_nm == pkg_nm and not has_src:
+                return True
+            in_pkg = (sh == "[[package]]")
+            cur_nm, has_src = "", False
+            continue
+        if in_pkg:
+            if re.match(r"^\s*source\s*=", ln):
+                has_src = True
+            mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", ln)
+            if mn and not cur_nm:
+                cur_nm = mn.group(1)
+    return in_pkg and cur_nm == pkg_nm and not has_src
+
+_r_hp, _, _, _r_wv = _quick_cargo_info("Cargo.toml")
+_, _t_nm, _t_pv, _ = _quick_cargo_info("src-tauri/Cargo.toml")
+_indep_root_ws = (not _r_hp) and bool(_r_wv) and bool(_t_pv) and (_r_wv != _t_pv) and (_r_wv != tag[1:])
+if _indep_root_ws:
+    _im_refs = []
+    for _bt in (diff_base_tag, last_tag, last_stable_tag):
+        if _bt:
+            _tr = tag_tree_ref(_bt)
+            if _tr not in _im_refs:
+                _im_refs.append(_tr)
+    for _hr in ("HEAD", "HEAD~1", "HEAD~2", "HEAD~3"):
+        _im_refs.append(_hr)
+    for _gr in _im_refs:
+        _, _, _, _sr_w = _git_cargo_info_im(_gr, "Cargo.toml")
+        _, _, _st_p, _ = _git_cargo_info_im(_gr, "src-tauri/Cargo.toml")
+        if _sr_w and _st_p and _sr_w == _st_p:
+            _indep_root_ws = False
+            break
+
+manifests = []
+if os.path.isfile(os.path.join(repo_root, "package.json")):
+    manifests.append("package.json")
+    if os.path.isfile(os.path.join(repo_root, "package-lock.json")):
+        manifests.append("package-lock.json")
+if os.path.isfile(os.path.join(repo_root, "Cargo.toml")) and not _indep_root_ws:
+    manifests.append("Cargo.toml")
+if os.path.isfile(os.path.join(repo_root, "src-tauri/Cargo.toml")):
+    manifests.append("src-tauri/Cargo.toml")
+if ("Cargo.toml" in manifests or "src-tauri/Cargo.toml" in manifests) and os.path.isfile(os.path.join(repo_root, "Cargo.lock")):
+    if "Cargo.toml" in manifests or _lock_has_local_pkg("Cargo.lock", _t_nm):
+        manifests.append("Cargo.lock")
+if "src-tauri/Cargo.toml" in manifests and os.path.isfile(os.path.join(repo_root, "src-tauri/Cargo.lock")):
+    if _lock_has_local_pkg("src-tauri/Cargo.lock", _t_nm):
+        manifests.append("src-tauri/Cargo.lock")
+for t_cand in discover_tauri_version_confs():
+    if t_cand not in manifests:
+        manifests.append(t_cand)
+if os.path.isfile(os.path.join(repo_root, "pyproject.toml")):
+    manifests.append("pyproject.toml")
+
+tag_policy = os.environ.get("RELEASE_TAG_POLICY", "").strip()
+ci_creates_release = False
+wf_files = sorted(glob.glob(os.path.join(repo_root, ".github", "workflows", "*.yml")) + glob.glob(os.path.join(repo_root, ".github", "workflows", "*.yaml")))
+has_controlled_tag_gate = any(
+    os.path.isfile(os.path.join(repo_root, sp))
+    for sp in ("scripts/verify-release-ci.mjs", "scripts/verify-release-ci.js", "scripts/verify-release-ci.sh", "scripts/verify-release-ci.py")
+)
+for wf in wf_files:
+    try:
+        wtxt = open(wf, "r", encoding="utf-8", errors="ignore").read()
+    except OSError:
+        continue
+    wclean = "\n".join(ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#"))
+    if "verify-release-ci" in wclean or "verify-master-ci" in wclean:
+        has_controlled_tag_gate = True
+    if re.search(r"\btags\s*:", wclean) and re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b)", wclean):
+        ci_creates_release = True
+if tag_policy not in ("trunk-first", "adaptive"):
+    tag_policy = "trunk-first" if has_controlled_tag_gate else "adaptive"
+
+doc_coverage_script = ""
+for dc_cand in ("scripts/release-doc-coverage.mjs", "scripts/release-doc-coverage.js", "scripts/release-doc-coverage.ts", "scripts/release-doc-coverage.py"):
+    if os.path.isfile(os.path.join(repo_root, dc_cand)):
+        doc_coverage_script = dc_cand
+        break
+
+scope_data = {
+    "tag": tag,
+    "last_tag": last_tag,
+    "diff_base_tag": diff_base_tag,
+    "last_stable_tag": last_stable_tag,
+    "notes_start_tag": notes_start_tag,
+    "trunk_ref": trunk_ref,
+    "freeze_sha": effective_freeze,
+    "init_head_sha": head_sha,
+    "baseline_mode": baseline_mode,
+    "sticky_full_since_stable": (force_full_stable == "1"),
+    "tag_policy": tag_policy,
+    "ci_creates_release": ci_creates_release,
+    "doc_coverage_script": doc_coverage_script,
+    "changed_prod_files": changed_prod,
+    "full_cycle_prod_count": len(full_cycle_prod),
+    "migration_files": migration_files,
+    "env_templates_changed": env_templates,
+    "golden_ids": golden_ids,
+    "detected_manifests": manifests,
+}
+with open(scope_file, "w", encoding="utf-8") as sf:
+    json.dump(scope_data, sf, indent=2, ensure_ascii=False)
+
+matrix_file = os.path.join(qa_dir, "matrix.json")
+if not os.path.isfile(matrix_file):
+    skeleton = {
+        "tag": tag,
+        "tested_sha": "",
+        "items": [],
+    }
+    with open(matrix_file, "w", encoding="utf-8") as mf:
+        json.dump(skeleton, mf, indent=2, ensure_ascii=False)
+
+print("FREEZE_SHA=%s" % scope_data["freeze_sha"])
+print("LAST_TAG=%s" % (last_tag or "NONE_FIRST_RELEASE"))
+print("DIFF_BASE_TAG=%s" % (diff_base_tag or "NONE_FIRST_RELEASE"))
+print("LAST_STABLE_TAG=%s" % (last_stable_tag or "NONE_FIRST_STABLE"))
+print("NOTES_START_TAG=%s" % (notes_start_tag or "NONE_FIRST_RELEASE"))
+print("BASELINE_MODE=%s" % baseline_mode)
+print("TAG_POLICY=%s" % tag_policy)
+print("CI_CREATES_RELEASE=%s" % ("true" if ci_creates_release else "false"))
+if doc_coverage_script:
+    print("DOC_COVERAGE_SCRIPT=%s" % doc_coverage_script)
+print("CHANGED_PROD_COUNT=%d" % len(changed_prod))
+print("GOLDEN_JOURNEYS_COUNT=%d" % len(golden_ids))
+print("MANIFESTS=%s" % (",".join(manifests) if manifests else "NONE_TAG_ONLY"))
+if not golden_ids:
+    print("GOLDEN_STATUS=MISSING_NEEDS_INIT (请先初始化 docs/GOLDEN_JOURNEYS.md 定义至少 S01..S03 核心黄金主干)")
+if migration_files or env_templates:
+    print("MIGRATION_OR_ENV_ALERT=%s" % ",".join(migration_files + env_templates))
+PY
+    ;;
+
+  sync-version)
+    TAG="${2:?用法: scripts/release-preflight.sh sync-version <vX.Y.Z>}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    RAW_VER="${TAG#v}"
+
+    python3 - "$REPO_ROOT" "$RAW_VER" "$QA_DIR" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+
+repo_root, ver, qa_dir = sys.argv[1:4]
+updated = []
+
+for pkg_rel in ("package.json",):
+    p = os.path.join(repo_root, pkg_rel)
+    if os.path.isfile(p):
+        with open(p, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        data = json.loads(raw)
+        if "version" in data:
+            old_ver = str(data["version"])
+            if old_ver != ver:
+                pat = re.compile(r'^([ \t]{0,4}"version"\s*:\s*")' + re.escape(old_ver) + r'(")', re.M)
+                new_raw, n = pat.subn(r"\g<1>" + ver + r"\2", raw, count=1)
+                ok = False
+                if n == 1:
+                    try:
+                        ok = str(json.loads(new_raw).get("version")) == ver
+                    except Exception:
+                        ok = False
+                if not ok:
+                    data["version"] = ver
+                    new_raw = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(new_raw)
+            updated.append(pkg_rel)
+
+import glob
+
+lock_rel = "package-lock.json"
+lock_p = os.path.join(repo_root, lock_rel)
+if "package.json" in updated and os.path.isfile(lock_p):
+    with open(lock_p, "r", encoding="utf-8") as fh:
+        ldata = json.load(fh)
+    lchanged = False
+    has_lver = False
+    if isinstance(ldata, dict):
+        if "version" in ldata:
+            has_lver = True
+            if str(ldata["version"]) != ver:
+                ldata["version"] = ver
+                lchanged = True
+        pkgs = ldata.get("packages")
+        if isinstance(pkgs, dict) and isinstance(pkgs.get(""), dict) and "version" in pkgs[""]:
+            has_lver = True
+            if str(pkgs[""]["version"]) != ver:
+                pkgs[""]["version"] = ver
+                lchanged = True
+    if has_lver:
+        if lchanged:
+            with open(lock_p, "w", encoding="utf-8") as fh:
+                json.dump(ldata, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+        updated.append(lock_rel)
+
+tauri_cands = []
+for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
+    for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
+        if os.path.isfile(ab):
+            rel = os.path.relpath(ab, repo_root).replace("\\", "/")
+            if rel not in tauri_cands:
+                tauri_cands.append(rel)
+
+for tauri_rel in tauri_cands:
+    p = os.path.join(repo_root, tauri_rel)
+    if os.path.isfile(p):
+        with open(p, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            continue
+        changed = False
+        if "version" in data:
+            if data["version"] != ver:
+                data["version"] = ver
+                changed = True
+            updated.append(tauri_rel)
+        elif isinstance(data.get("package"), dict) and "version" in data["package"]:
+            if data["package"]["version"] != ver:
+                data["package"]["version"] = ver
+                changed = True
+            updated.append(tauri_rel)
+        if changed:
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+
+def _step_toml_ml(raw_line, ml_delim):
+    i = 0
+    n = len(raw_line)
+    in_sq = False
+    in_dq = False
+    while i < n:
+        if ml_delim:
+            if ml_delim == '"""' and raw_line[i] == "\\":
+                i += 2
+                continue
+            if raw_line.startswith(ml_delim, i):
+                ml_delim = ""
+                i += 3
+                continue
+            i += 1
+        else:
+            ch = raw_line[i]
+            if not in_sq and not in_dq and ch == "#":
+                break
+            if not in_sq and raw_line.startswith('"""', i):
+                ml_delim = '"""'
+                i += 3
+                continue
+            if not in_dq and raw_line.startswith("'''", i):
+                ml_delim = "'''"
+                i += 3
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == "\\" and in_dq:
+                i += 2
+                continue
+            i += 1
+    return ml_delim
+
+def _parse_toml_sec(raw_line):
+    s = raw_line.strip()
+    m = re.match(r"^(\[\[?)([^\]]+?)(\]\]?)(?:\s*#.*)?$", s)
+    if not m or len(m.group(1)) != len(m.group(3)):
+        return None
+    inner = m.group(2).strip()
+    if not inner or not re.match(r"^[A-Za-z_]", inner) or re.search(r"[,=]", inner):
+        return None
+    norm = re.sub(r"\s*\.\s*", ".", inner)
+    return ("[[" + norm + "]]") if len(m.group(1)) == 2 else norm
+
+def bump_toml_section(path_rel, target_sections):
+    p = os.path.join(repo_root, path_rel)
+    if not os.path.isfile(p):
+        return
+    with open(p, "r", encoding="utf-8") as fh:
+        lines = fh.readlines()
+    cur_sec = ""
+    ml_state = ""
+    seen_in_sec = set()
+    found = False
+    changed = False
+    out = []
+    for line in lines:
+        if ml_state:
+            ml_state = _step_toml_ml(line, ml_state)
+            out.append(line)
+            continue
+        sec_hdr = _parse_toml_sec(line)
+        if sec_hdr is not None:
+            cur_sec = sec_hdr
+            out.append(line)
+            continue
+        if cur_sec in target_sections and cur_sec not in seen_in_sec:
+            m_ver = re.match(r"""^(\s*version\s*=\s*["'])(?!["'])([^"']+)(["'].*)$""", line)
+            if m_ver:
+                seen_in_sec.add(cur_sec)
+                found = True
+                if m_ver.group(2) != ver:
+                    line = "%s%s%s\n" % (m_ver.group(1), ver, m_ver.group(3).rstrip("\r\n"))
+                    changed = True
+        ml_state = _step_toml_ml(line, ml_state)
+        out.append(line)
+    if found:
+        if changed:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.writelines(out)
+        updated.append(path_rel)
+
+_WS_VER_RE = re.compile(r"^\s*version(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})")
+_SKIP_CARGO_DIRS = {".git", "target", "node_modules", ".wt-meta", ".wt-target"}
+
+def extract_bumped_cargo_pkg_names(cargo_rel):
+    p = os.path.join(repo_root, cargo_rel)
+    if not os.path.isfile(p):
+        return set()
+    names = set()
+    has_ws_ver = False
+    cur_s = ""
+    ml_s = ""
+    pkg_name = ""
+    pkg_has_ver = False
+    for ln in open(p, "r", encoding="utf-8", errors="ignore"):
+        if ml_s:
+            ml_s = _step_toml_ml(ln, ml_s)
+            continue
+        sec_hdr = _parse_toml_sec(ln)
+        if sec_hdr is not None:
+            cur_s = sec_hdr
+            continue
+        if cur_s == "package":
+            mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            if mn and not pkg_name:
+                pkg_name = mn.group(2)
+            if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _WS_VER_RE.match(ln):
+                pkg_has_ver = True
+        elif cur_s == "workspace.package":
+            if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
+                has_ws_ver = True
+        ml_s = _step_toml_ml(ln, ml_s)
+    if pkg_name and pkg_has_ver:
+        names.add(pkg_name)
+    if has_ws_ver:
+        base_d = os.path.dirname(p) or repo_root
+        for wroot, wdirs, wfiles in os.walk(base_d):
+            wdirs[:] = sorted(d for d in wdirs if d not in _SKIP_CARGO_DIRS)
+            if "Cargo.toml" not in wfiles:
+                continue
+            mp = os.path.join(wroot, "Cargo.toml")
+            if os.path.abspath(mp) == os.path.abspath(p):
+                continue
+            cs = ""
+            mml = ""
+            mn_val = ""
+            uses_ws = False
+            for mln in open(mp, "r", encoding="utf-8", errors="ignore"):
+                if mml:
+                    mml = _step_toml_ml(mln, mml)
+                    continue
+                msec = _parse_toml_sec(mln)
+                if msec is not None:
+                    cs = msec
+                    continue
+                if cs == "package":
+                    mmn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
+                    if mmn and not mn_val:
+                        mn_val = mmn.group(2)
+                    if _WS_VER_RE.match(mln):
+                        uses_ws = True
+                mml = _step_toml_ml(mln, mml)
+            if mn_val and uses_ws:
+                names.add(mn_val)
+    return names
+
+def sync_cargo_lock(lock_rel, pkg_names):
+    lp = os.path.join(repo_root, lock_rel)
+    if not pkg_names or not os.path.isfile(lp):
+        return
+    with open(lp, "r", encoding="utf-8", newline="") as _lf:
+        raw_lines = _lf.readlines()
+    blocks = []
+    cur = []
+    for ln in raw_lines:
+        if _parse_toml_sec(ln) is not None and cur:
+            blocks.append(cur)
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        blocks.append(cur)
+    changed = False
+    matched_any = False
+    for blk in blocks:
+        if _parse_toml_sec(blk[0]) != "[[package]]":
+            continue
+        has_source = any(re.match(r"^\s*source\s*=", bln) for bln in blk[1:])
+        if has_source:
+            continue
+        b_name = ""
+        for bln in blk[1:]:
+            mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", bln)
+            if mn:
+                b_name = mn.group(1)
+                break
+        if b_name in pkg_names:
+            for i in range(1, len(blk)):
+                mv = re.match(r"""^(\s*version\s*=\s*["'])([^"']+)(["'].*)$""", blk[i].rstrip("\r\n"))
+                if mv:
+                    matched_any = True
+                    if mv.group(2) != ver:
+                        eol = "\r\n" if blk[i].endswith("\r\n") else "\n"
+                        blk[i] = "%s%s%s%s" % (mv.group(1), ver, mv.group(3), eol)
+                        changed = True
+                    break
+    if matched_any:
+        if changed:
+            with open(lp, "w", encoding="utf-8", newline="") as fh:
+                for blk in blocks:
+                    fh.writelines(blk)
+        if lock_rel not in updated:
+            updated.append(lock_rel)
+
+def _inspect_cargo_text(raw_text):
+    if not raw_text:
+        return False, None, None
+    has_pkg = False
+    pkg_explicit_ver = None
+    ws_ver = None
+    cs = ""
+    ml_st = ""
+    for ln in raw_text.splitlines():
+        if ml_st:
+            ml_st = _step_toml_ml(ln, ml_st)
+            continue
+        sec_hdr = _parse_toml_sec(ln)
+        if sec_hdr is not None:
+            cs = sec_hdr
+            if cs == "package":
+                has_pkg = True
+            continue
+        mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
+        if cs == "package" and mv and pkg_explicit_ver is None:
+            pkg_explicit_ver = mv.group(2)
+        elif cs == "workspace.package" and mv and ws_ver is None:
+            ws_ver = mv.group(2)
+        ml_st = _step_toml_ml(ln, ml_st)
+    return has_pkg, pkg_explicit_ver, ws_ver
+
+def _inspect_cargo_manifest(rel_p):
+    ab = os.path.join(repo_root, rel_p)
+    if not os.path.isfile(ab):
+        return False, None, None
+    with open(ab, "r", encoding="utf-8", errors="ignore") as _cf:
+        return _inspect_cargo_text(_cf.read())
+
+def _git_show_cargo(gref, rel_p):
+    try:
+        out_txt = subprocess.check_output(
+            ["git", "-C", repo_root, "show", "%s:%s" % (gref, rel_p)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return _inspect_cargo_text(out_txt)
+    except Exception:
+        return False, None, None
+
+def _is_indep_virtual_root_ws(target_v):
+    r_has_pkg, _, r_ws_v = _inspect_cargo_manifest("Cargo.toml")
+    _, t_pkg_v, _ = _inspect_cargo_manifest("src-tauri/Cargo.toml")
+    if r_has_pkg or not r_ws_v or not t_pkg_v:
+        return False
+    if r_ws_v == t_pkg_v or r_ws_v == target_v:
+        return False
+    cand_refs = []
+    scope_p = os.path.join(qa_dir, "scope.json")
+    if os.path.isfile(scope_p):
+        try:
+            _sc = json.load(open(scope_p, "r", encoding="utf-8"))
+            for _tk in ("diff_base_tag", "last_tag", "last_stable_tag"):
+                _tv = _sc.get(_tk)
+                if isinstance(_tv, str) and _tv:
+                    _tr = "refs/tags/%s^{tree}" % (_tv[10:] if _tv.startswith("refs/tags/") else _tv)
+                    if _tr not in cand_refs:
+                        cand_refs.append(_tr)
+        except Exception:
+            pass
+    if not cand_refs:
+        try:
+            _recent_tags = subprocess.check_output(
+                ["git", "-C", repo_root, "for-each-ref", "--sort=-v:refname", "--format=%(refname:strip=2)", "refs/tags/v*"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).splitlines()
+            for _rt in _recent_tags[:3]:
+                if _rt:
+                    cand_refs.append("refs/tags/%s^{tree}" % _rt)
+        except Exception:
+            pass
+    for _hr in ("HEAD", "HEAD~1", "HEAD~2", "HEAD~3"):
+        cand_refs.append(_hr)
+    for _gref in cand_refs:
+        _, _, sr_ws = _git_show_cargo(_gref, "Cargo.toml")
+        _, st_pkg, _ = _git_show_cargo(_gref, "src-tauri/Cargo.toml")
+        if sr_ws and st_pkg and sr_ws == st_pkg:
+            return False
+    return True
+
+_skip_independent_root_ws = _is_indep_virtual_root_ws(ver)
+
+for cargo_rel, lock_cands in (("Cargo.toml", ("Cargo.lock",)), ("src-tauri/Cargo.toml", ("src-tauri/Cargo.lock", "Cargo.lock"))):
+    if cargo_rel == "Cargo.toml" and _skip_independent_root_ws:
+        continue
+    bump_toml_section(cargo_rel, {"package", "workspace.package"})
+    if cargo_rel in updated:
+        c_names = extract_bumped_cargo_pkg_names(cargo_rel)
+        for lc in lock_cands:
+            sync_cargo_lock(lc, c_names)
+
+bump_toml_section("pyproject.toml", {"project", "tool.poetry"})
+
+if updated:
+    print("MANIFEST_MODE=synced (%s -> %s)" % (", ".join(updated), ver))
+else:
+    print("MANIFEST_MODE=tag_only (未检测到版本清单文件，采用纯 Git Annotated Tag 直发模式)")
+PY
+    ;;
+
+  record-build)
+    TAG="${2:?用法: scripts/release-preflight.sh record-build <vX.Y.Z> [build-cmd]}"
+    BUILD_CMD="${3:-${RELEASE_BUILD_CMD:-$DEFAULT_RELEASE_BUILD_CMD}}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    require_clean_tracked_tree
+
+    # R5: Secret file tracking guard
+    LEAKED_FILES="$(git -c core.quotepath=false ls-files | awk '/(^|\/)(\.env(\.production|\.local)?|id_rsa|.*\.(pem|p12|pfx|key|mobileprovision))$/ && !/\.(example|sample|template|pub)$/ {print}')"
+    if [[ -n "$LEAKED_FILES" ]]; then
+      echo "ERROR [R5 密钥泄露阻断]: Git 已跟踪文件中发现疑似私钥或生产环境凭据文件：" >&2
+      echo "$LEAKED_FILES" >&2
+      exit 1
+    fi
+
+    if [[ -z "$BUILD_CMD" ]] || [[ "$BUILD_CMD" == "<"* ]]; then
+      echo "ERROR: 未配置全量生产构建命令 (RELEASE_BUILD_CMD)！发版前严禁仅依赖差量检查，必须传入全量测试与生产构建命令。" >&2
+      exit 1
+    fi
+
+    BUILD_EPOCH="$(python3 -c 'import time; print("%.3f" % time.time())')"
+    echo "=== [Gate R4 · 全量测试与生产级打包预演] 执行: ${BUILD_CMD} ==="
+    BUILD_RC=0
+    ( CI="${CI:-true}" eval "$BUILD_CMD" < /dev/null ) || BUILD_RC=$?
+    if (( BUILD_RC != 0 )); then
+      echo "ERROR: 全量生产构建或回归测试失败 (exit=${BUILD_RC})！请修复后再继续发版验收。" >&2
+      exit 1
+    fi
+
+    BUILT_SHA="$(git rev-parse HEAD)"
+    python3 - "${QA_DIR}/build.json" "$TAG" "$BUILT_SHA" "$BUILD_EPOCH" "$BUILD_CMD" <<'PY'
+import json, sys
+out_p, tag, sha, ep, cmd = sys.argv[1:6]
+with open(out_p, "w", encoding="utf-8") as fh:
+    json.dump({"tag": tag, "built_sha": sha, "build_epoch": float(ep), "build_cmd": cmd}, fh, indent=2)
+PY
+    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt"
+    echo "[Gate R4/R5 通过] 已签发生产构建基线印章 (SHA=${BUILT_SHA:0:7}, epoch=${BUILD_EPOCH})。"
+    ;;
+
+  verify-dmg)
+    TAG="${2:?用法: scripts/release-preflight.sh verify-dmg <vX.Y.Z> <path/to/app.dmg>}"
+    DMG_PATH="${3:?请传入构建生成的 .dmg 文件路径}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    RAW_VER="${TAG#v}"
+
+    if [[ ! -f "$DMG_PATH" ]] || [[ ! -s "$DMG_PATH" ]]; then
+      echo "ERROR: 找不到有效的 .dmg 产物文件: $DMG_PATH" >&2
+      exit 1
+    fi
+    HEAD_SHA="$(git rev-parse HEAD)"
+    if [[ ! -f "${QA_DIR}/build.json" ]]; then
+      echo "ERROR: 请先执行 record-build 生成当前提交的生产构建基线印章，再校验 .dmg 产物！" >&2
+      exit 1
+    fi
+    python3 - "${QA_DIR}/build.json" "$HEAD_SHA" "$DMG_PATH" <<'PY'
+import json, os, sys
+bp, head_sha, dmg_p = sys.argv[1:4]
+b = json.load(open(bp, "r", encoding="utf-8"))
+if b.get("built_sha") != head_sha:
+    sys.stderr.write("ERROR: build.json 记录 SHA (%s) != 当前 HEAD (%s)，请先重跑 record-build 重打最新 .dmg！\n" % (str(b.get("built_sha"))[:7], head_sha[:7]))
+    sys.exit(1)
+if os.path.getmtime(dmg_p) + 1.0 < float(b.get("build_epoch", 0.0)):
+    sys.stderr.write("ERROR: .dmg 文件修改时间早于本次 record-build 构建时间（严禁挂载旧构建残留的陈旧 .dmg）: %s\n" % dmg_p)
+    sys.exit(1)
+PY
+
+    DMG_SHA256="$(python3 - "$DMG_PATH" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as f:
+    for chunk in iter(lambda: f.read(1048576), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
+    FALLBACK_APP="${4:-}"
+    APP_BUNDLE_NAME=""
+    CODESIGN_STATE="skipped_non_darwin"
+    FOUND_APP=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      MNT_DIR="$(mktemp -d /tmp/rc-dmg.XXXXXX)"
+      MOUNTED_OK=0
+      cleanup_dmg() {
+        if (( MOUNTED_OK == 1 )); then
+          hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
+        fi
+        rmdir "$MNT_DIR" >/dev/null 2>&1 || true
+      }
+      trap cleanup_dmg EXIT
+      if command -v hdiutil >/dev/null 2>&1 && hdiutil attach "$DMG_PATH" -nobrowse -readonly -noverify -mountpoint "$MNT_DIR" >/dev/null 2>&1; then
+        MOUNTED_OK=1
+        FOUND_APP="$(find "$MNT_DIR" -maxdepth 2 -name "*.app" -type d | head -n 1 || true)"
+      else
+        DMG_DIR="$(cd "$(dirname "$DMG_PATH")" && pwd)"
+        for cand_app in "$FALLBACK_APP" "$DMG_DIR"/*.app "$DMG_DIR"/../macos/*.app "$DMG_DIR"/../mac*/*.app; do
+          if [[ -n "$cand_app" ]] && [[ -d "$cand_app" ]]; then
+            FOUND_APP="$cand_app"
+            break
+          fi
+        done
+        if [[ -z "$FOUND_APP" ]]; then
+          echo "ERROR: 当前终端处于受限沙箱无法调用 hdiutil 挂载 ${DMG_PATH}，且未在同级构建目录找到配套 .app 包（可在第 4 参数传入 .app 路径或在非沙箱终端执行 verify-dmg）！" >&2
+          exit 1
+        fi
+      fi
+      if [[ -z "$FOUND_APP" ]]; then
+        echo "ERROR: 挂载 ${DMG_PATH} 后未在镜像内找到任何 .app 应用包！" >&2
+        exit 1
+      fi
+      APP_BUNDLE_NAME="$(basename "$FOUND_APP")"
+      PLIST_PATH="${FOUND_APP}/Contents/Info.plist"
+      if [[ -f "$PLIST_PATH" ]] && [[ -x "/usr/libexec/PlistBuddy" ]]; then
+        BUNDLE_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH" 2>/dev/null || true)"
+        if [[ -n "$BUNDLE_VER" ]] && [[ "$BUNDLE_VER" != "$RAW_VER" ]] && [[ "$BUNDLE_VER" != "${RAW_VER%%-*}" ]]; then
+          echo "ERROR: 应用包 Info.plist 版本号 (${BUNDLE_VER}) 与目标发版号 (${RAW_VER}) 不一致！请先运行 sync-version 再重新打包。" >&2
+          exit 1
+        fi
+      fi
+      # Gate R6: 生产包零测试后门污染阻断（流式扫描 Contents/MacOS 与 Frameworks，禁止将 --features isolated-test 编入正式 .dmg）
+      if [[ "${ALLOW_WEBDRIVER_IN_DMG:-0}" != "1" ]]; then
+        python3 - "$FOUND_APP" <<'PY'
+import os, sys
+app_root = sys.argv[1]
+NEEDLES = (b"TAURI_WEBDRIVER_PORT", b"tauri_plugin_wdio_webdriver")
+max_n = max(len(n) for n in NEEDLES)
+
+def scan_file(fp, rel_label):
+    tail = b""
+    with open(fp, "rb") as fh:
+        while True:
+            chunk = fh.read(4194304)
+            if not chunk:
+                break
+            buf = tail + chunk
+            for nd in NEEDLES:
+                if nd in buf:
+                    sys.stderr.write("ERROR [Gate R6 生产包测试后门污染阻断]: 正式 .dmg 应用二进制 (%s) 内检出测试插件符号 %s！正式生产包严禁开启 --features isolated-test，请分离纯净生产构建与实机测试构建！\n" % (rel_label, nd.decode("ascii")))
+                    sys.exit(1)
+            tail = buf[-max_n:]
+
+macos_dir = os.path.join(app_root, "Contents", "MacOS")
+if os.path.isdir(macos_dir):
+    for name in sorted(os.listdir(macos_dir)):
+        fp = os.path.join(macos_dir, name)
+        if os.path.isfile(fp) and not os.path.islink(fp):
+            scan_file(fp, "Contents/MacOS/" + name)
+
+fw_dir = os.path.join(app_root, "Contents", "Frameworks")
+if os.path.isdir(fw_dir):
+    for root, _, files in os.walk(fw_dir):
+        for name in sorted(files):
+            fp = os.path.join(root, name)
+            if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
+                scan_file(fp, os.path.relpath(fp, app_root))
+PY
+      fi
+      if codesign --verify --deep --strict "$FOUND_APP" >/dev/null 2>&1; then
+        CODESIGN_STATE="verified_strict"
+      elif [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]]; then
+        echo "ERROR: 应用签名校验失败 (codesign --verify --deep --strict 未通过)！" >&2
+        exit 1
+      else
+        CODESIGN_STATE="unsigned_or_adhoc_warning"
+      fi
+      STAGED_DIR="${QA_DIR}/staged-app"
+      rm -rf "$STAGED_DIR" && mkdir -p "$STAGED_DIR"
+      ditto "$FOUND_APP" "${STAGED_DIR}/${APP_BUNDLE_NAME}"
+      cleanup_dmg
+      trap - EXIT
+    elif [[ -n "$FALLBACK_APP" ]] && [[ -d "$FALLBACK_APP" ]]; then
+      FOUND_APP="$FALLBACK_APP"
+      APP_BUNDLE_NAME="$(basename "$FOUND_APP")"
+      if [[ "${ALLOW_WEBDRIVER_IN_DMG:-0}" != "1" ]]; then
+        python3 - "$FOUND_APP" <<'PY'
+import os, sys
+app_root = sys.argv[1]
+NEEDLES = (b"TAURI_WEBDRIVER_PORT", b"tauri_plugin_wdio_webdriver")
+max_n = max(len(n) for n in NEEDLES)
+
+def scan_file(fp, rel_label):
+    tail = b""
+    with open(fp, "rb") as fh:
+        while True:
+            chunk = fh.read(4194304)
+            if not chunk:
+                break
+            buf = tail + chunk
+            for nd in NEEDLES:
+                if nd in buf:
+                    sys.stderr.write("ERROR [Gate R6 生产包测试后门污染阻断]: 正式 .dmg 应用二进制 (%s) 内检出测试插件符号 %s！正式生产包严禁开启 --features isolated-test，请分离纯净生产构建与实机测试构建！\n" % (rel_label, nd.decode("ascii")))
+                    sys.exit(1)
+            tail = buf[-max_n:]
+
+macos_dir = os.path.join(app_root, "Contents", "MacOS")
+if os.path.isdir(macos_dir):
+    for name in sorted(os.listdir(macos_dir)):
+        fp = os.path.join(macos_dir, name)
+        if os.path.isfile(fp) and not os.path.islink(fp):
+            scan_file(fp, "Contents/MacOS/" + name)
+
+fw_dir = os.path.join(app_root, "Contents", "Frameworks")
+if os.path.isdir(fw_dir):
+    for root, _, files in os.walk(fw_dir):
+        for name in sorted(files):
+            fp = os.path.join(root, name)
+            if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
+                scan_file(fp, os.path.relpath(fp, app_root))
+PY
+      fi
+      if [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]]; then
+        echo "ERROR: 非 macOS 宿主机无法执行 codesign 严格签名核验 (REQUIRE_STRICT_CODESIGN=1)，请切回本地 macOS 主机执行 verify-dmg！" >&2
+        exit 1
+      fi
+    elif [[ "${ALLOW_NON_DARWIN_DMG_HASH_ONLY:-0}" != "1" ]]; then
+      echo "ERROR: macOS .dmg 真包挂载、Info.plist 版本核验、codesign 签名校验与 Gate R6 二进制验毒必须在 macOS (Darwin) 宿主机执行！" >&2
+      exit 1
+    fi
+
+    python3 - "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt" "$DMG_PATH" "$DMG_SHA256" "$APP_BUNDLE_NAME" "$CODESIGN_STATE" "$HEAD_SHA" <<'PY'
+import json, os, sys
+out_p, sums_p, dmg_p, sha, app_name, cs, v_sha = sys.argv[1:8]
+fname = os.path.basename(dmg_p)
+entry = {
+    "dmg_path": os.path.abspath(dmg_p),
+    "dmg_filename": fname,
+    "sha256": sha,
+    "app_bundle": app_name,
+    "codesign": cs,
+}
+artifacts = []
+if os.path.isfile(out_p):
+    try:
+        prev = json.load(open(out_p, "r", encoding="utf-8"))
+        if isinstance(prev, dict) and prev.get("verified_sha") == v_sha:
+            for item in prev.get("artifacts", []):
+                if isinstance(item, dict) and item.get("dmg_filename") != fname:
+                    artifacts.append(item)
+    except Exception:
+        artifacts = []
+artifacts.append(entry)
+payload = dict(entry)
+payload["verified_sha"] = v_sha
+payload["artifacts"] = artifacts
+with open(out_p, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+with open(sums_p, "w", encoding="utf-8") as sf:
+    for item in artifacts:
+        sf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+PY
+    # 若当前 HEAD 已获 judge 签发 QA_APPROVED（如第 6B 步拉回多架构/多区域远端商业签名 .dmg 二次复验），同步刷新 RELEASE_VERIFICATION.md 中的全部正式包指纹
+    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]] && [[ -f "${QA_DIR}/matrix.json" ]] && [[ -f "${QA_DIR}/scope.json" ]]; then
+      python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
+import json, os, sys
+qa_dir, tag, sha = sys.argv[1:4]
+matrix = json.load(open(os.path.join(qa_dir, "matrix.json"), "r", encoding="utf-8"))
+scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
+d = json.load(open(os.path.join(qa_dir, "dmg-verified.json"), "r", encoding="utf-8"))
+m_items = matrix.get("items", [])
+pass_cnt = sum(1 for x in m_items if x.get("status") == "PASS")
+skip_cnt = sum(1 for x in m_items if x.get("status") == "SKIP_EXTERNAL")
+summary_str = ("%d/%d PASS" % (pass_cnt, len(m_items))) if skip_cnt == 0 else ("%d PASS + %d SKIP_EXTERNAL (contract-tested) / %d total" % (pass_cnt, skip_cnt, len(m_items)))
+b_label = "%s (diff base: `%s`, release-notes base: `%s`)" % (
+    scope.get("baseline_mode", "strict_delta"),
+    scope.get("diff_base_tag") or scope.get("last_tag") or "INITIAL",
+    scope.get("notes_start_tag") or scope.get("last_stable_tag") or "INITIAL",
+)
+lines = [
+    "### Release Readiness & Real-Environment Verification (%s)" % tag,
+    "- Verified Commit: `%s` (Freeze Anchor: `%s`, Baseline: %s)" % (sha[:7], str(scope.get("freeze_sha", ""))[:7], b_label),
+    "- Feature & Golden Journey Matrix: **%s** (100%% diff traceability, persistence reload & zero-error telemetry)" % summary_str,
+]
+for art in (d.get("artifacts") or [d]):
+    lines.append("- Packaged Desktop Artifact: `%s` (`SHA256: %s`, codesign: `%s`)" % (art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+if scope.get("migration_files") or scope.get("env_templates_changed"):
+    lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
+with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
+    out.write("\n".join(lines) + "\n")
+PY
+    fi
+    echo "[DMG 真包校验通过] ${DMG_PATH} (SHA256=${DMG_SHA256:0:16}..., codesign=${CODESIGN_STATE})，已提取至 ${QA_DIR}/staged-app 供实机一图一测。"
+    ;;
+
+  verify-evidence)
+    TAG="${2:?用法: scripts/release-preflight.sh verify-evidence <vX.Y.Z>}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    require_clean_tracked_tree
+
+    HEAD_SHA="$(git rev-parse HEAD)"
+
+    python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import zlib
+
+repo_root, qa_dir, tag, head_sha = sys.argv[1:5]
+expected_ver = tag[1:] if tag.startswith("v") else tag
+errors = []
+
+scope_p = os.path.join(qa_dir, "scope.json")
+build_p = os.path.join(qa_dir, "build.json")
+matrix_p = os.path.join(qa_dir, "matrix.json")
+
+for req_p, label in ((scope_p, "init-matrix"), (build_p, "record-build"), (matrix_p, "matrix.json")):
+    if not os.path.isfile(req_p):
+        sys.stderr.write("ERROR: 缺少 %s 阶段产物 (%s)，请按顺序执行发版预检流程！\n" % (label, req_p))
+        sys.exit(1)
+
+with open(scope_p, "r", encoding="utf-8") as _f:
+    scope = json.load(_f)
+with open(build_p, "r", encoding="utf-8") as _f:
+    build = json.load(_f)
+with open(matrix_p, "r", encoding="utf-8") as _f:
+    matrix = json.load(_f)
+
+if build.get("built_sha") != head_sha:
+    errors.append("构建印章过期: build.json 记录 SHA (%s) != 当前 HEAD (%s)，修代码后必须重跑 record-build！" % (str(build.get("built_sha"))[:7], head_sha[:7]))
+
+if matrix.get("tested_sha") != head_sha:
+    errors.append("验收账本过期: matrix.json tested_sha (%s) != 当前 HEAD (%s)！" % (str(matrix.get("tested_sha"))[:7], head_sha[:7]))
+
+build_epoch = float(build.get("build_epoch", 0.0))
+
+dmg_meta_p = os.path.join(qa_dir, "dmg-verified.json")
+if os.path.isfile(dmg_meta_p):
+    try:
+        with open(dmg_meta_p, "r", encoding="utf-8") as _df:
+            dmg_meta = json.load(_df)
+        if dmg_meta.get("verified_sha") != head_sha:
+            errors.append("DMG 验签记录过期: dmg-verified.json SHA (%s) != 当前 HEAD (%s)，重打包后必须重新执行 verify-dmg！" % (str(dmg_meta.get("verified_sha"))[:7], head_sha[:7]))
+    except Exception as exc:
+        errors.append("读取 dmg-verified.json 失败: %s" % exc)
+
+# Gate R3: Multi-manifest version consistency verification (including package-lock.json & regional tauri.*.conf.json)
+def check_manifests():
+    import glob
+    pkg_has_ver = False
+    pkg_p = os.path.join(repo_root, "package.json")
+    if os.path.isfile(pkg_p):
+        try:
+            with open(pkg_p, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            if "version" in d:
+                pkg_has_ver = True
+                if str(d["version"]) != expected_ver:
+                    errors.append("清单版本不一致 (package.json): 当前 '%s' != 目标 '%s'（请先执行 sync-version 并重新 record-build）" % (d["version"], expected_ver))
+        except Exception as exc:
+            errors.append("解析 package.json 失败: %s" % exc)
+
+    lock_p = os.path.join(repo_root, "package-lock.json")
+    if pkg_has_ver and os.path.isfile(lock_p):
+        try:
+            with open(lock_p, "r", encoding="utf-8") as fh:
+                ld = json.load(fh)
+            if isinstance(ld, dict):
+                if "version" in ld and str(ld["version"]) != expected_ver:
+                    errors.append("清单版本不一致 (package-lock.json root): 当前 '%s' != 目标 '%s'（请执行 sync-version 同步锁文件根版本号）" % (ld["version"], expected_ver))
+                root_pkg = ld.get("packages", {}).get("") if isinstance(ld.get("packages"), dict) else None
+                if isinstance(root_pkg, dict) and "version" in root_pkg and str(root_pkg["version"]) != expected_ver:
+                    errors.append("清单版本不一致 (package-lock.json packages['']): 当前 '%s' != 目标 '%s'" % (root_pkg["version"], expected_ver))
+        except Exception as exc:
+            errors.append("解析 package-lock.json 失败: %s" % exc)
+
+    tauri_cands = []
+    for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
+        for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
+            if os.path.isfile(ab):
+                rel = os.path.relpath(ab, repo_root).replace("\\", "/")
+                if rel not in tauri_cands:
+                    tauri_cands.append(rel)
+
+    for tauri_rel in tauri_cands:
+        tp = os.path.join(repo_root, tauri_rel)
+        if os.path.isfile(tp):
+            try:
+                with open(tp, "r", encoding="utf-8") as fh:
+                    d = json.load(fh)
+                if not isinstance(d, dict):
+                    continue
+                tv = d.get("version") if "version" in d else (d.get("package", {}).get("version") if isinstance(d.get("package"), dict) else None)
+                if tv is not None and str(tv) != expected_ver:
+                    errors.append("清单版本不一致 (%s): 当前 '%s' != 目标 '%s'" % (tauri_rel, tv, expected_ver))
+            except Exception as exc:
+                errors.append("解析 %s 失败: %s" % (tauri_rel, exc))
+
+    def _step_toml_ml(raw_line, ml_delim):
+        i = 0
+        n = len(raw_line)
+        in_sq = False
+        in_dq = False
+        while i < n:
+            if ml_delim:
+                if ml_delim == '"""' and raw_line[i] == "\\":
+                    i += 2
+                    continue
+                if raw_line.startswith(ml_delim, i):
+                    ml_delim = ""
+                    i += 3
+                    continue
+                i += 1
+            else:
+                ch = raw_line[i]
+                if not in_sq and not in_dq and ch == "#":
+                    break
+                if not in_sq and raw_line.startswith('"""', i):
+                    ml_delim = '"""'
+                    i += 3
+                    continue
+                if not in_dq and raw_line.startswith("'''", i):
+                    ml_delim = "'''"
+                    i += 3
+                    continue
+                if ch == '"' and not in_sq:
+                    in_dq = not in_dq
+                elif ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                elif ch == "\\" and in_dq:
+                    i += 2
+                    continue
+                i += 1
+        return ml_delim
+
+    def _parse_toml_sec(raw_line):
+        s = raw_line.strip()
+        m = re.match(r"^(\[\[?)([^\]]+?)(\]\]?)(?:\s*#.*)?$", s)
+        if not m or len(m.group(1)) != len(m.group(3)):
+            return None
+        inner = m.group(2).strip()
+        if not inner or not re.match(r"^[A-Za-z_]", inner) or re.search(r"[,=]", inner):
+            return None
+        norm = re.sub(r"\s*\.\s*", ".", inner)
+        return ("[[" + norm + "]]") if len(m.group(1)) == 2 else norm
+
+    def check_toml_ver(rel_p, sections):
+        ab = os.path.join(repo_root, rel_p)
+        if not os.path.isfile(ab):
+            return
+        cur_sec = ""
+        ml_st = ""
+        seen_sec = set()
+        with open(ab, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if ml_st:
+                    ml_st = _step_toml_ml(line, ml_st)
+                    continue
+                sec_hdr = _parse_toml_sec(line)
+                if sec_hdr is not None:
+                    cur_sec = sec_hdr
+                    continue
+                if cur_sec in sections and cur_sec not in seen_sec:
+                    mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', line)
+                    if mv:
+                        seen_sec.add(cur_sec)
+                        if mv.group(2) != expected_ver:
+                            errors.append("清单版本不一致 (%s [%s]): 当前 '%s' != 目标 '%s'" % (rel_p, cur_sec, mv.group(2), expected_ver))
+                ml_st = _step_toml_ml(line, ml_st)
+
+    _ws_ver_re = re.compile(r"^\s*version(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})")
+    _skip_cargo_dirs = {".git", "target", "node_modules", ".wt-meta", ".wt-target"}
+    checked_lock_pairs = set()
+
+    def extract_local_cargo_names(cargo_rel):
+        ab = os.path.join(repo_root, cargo_rel)
+        if not os.path.isfile(ab):
+            return set()
+        names = set()
+        has_ws_ver = False
+        cs = ""
+        ml_s = ""
+        p_name = ""
+        p_ver = False
+        for ln in open(ab, "r", encoding="utf-8", errors="ignore"):
+            if ml_s:
+                ml_s = _step_toml_ml(ln, ml_s)
+                continue
+            sec_hdr = _parse_toml_sec(ln)
+            if sec_hdr is not None:
+                cs = sec_hdr
+                continue
+            if cs == "package":
+                mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+                if mn and not p_name:
+                    p_name = mn.group(2)
+                if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _ws_ver_re.match(ln):
+                    p_ver = True
+            elif cs == "workspace.package" and re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
+                has_ws_ver = True
+            ml_s = _step_toml_ml(ln, ml_s)
+        if p_name and p_ver:
+            names.add(p_name)
+        if has_ws_ver:
+            bd = os.path.dirname(ab) or repo_root
+            for wroot, wdirs, wfiles in os.walk(bd):
+                wdirs[:] = sorted(d for d in wdirs if d not in _skip_cargo_dirs)
+                if "Cargo.toml" not in wfiles:
+                    continue
+                mp = os.path.join(wroot, "Cargo.toml")
+                if os.path.abspath(mp) == os.path.abspath(ab):
+                    continue
+                mcs = ""
+                mml = ""
+                mn_v = ""
+                u_ws = False
+                for mln in open(mp, "r", encoding="utf-8", errors="ignore"):
+                    if mml:
+                        mml = _step_toml_ml(mln, mml)
+                        continue
+                    msec = _parse_toml_sec(mln)
+                    if msec is not None:
+                        mcs = msec
+                        continue
+                    if mcs == "package":
+                        mmn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
+                        if mmn and not mn_v:
+                            mn_v = mmn.group(2)
+                        if _ws_ver_re.match(mln):
+                            u_ws = True
+                    mml = _step_toml_ml(mln, mml)
+                if mn_v and u_ws:
+                    names.add(mn_v)
+        return names
+
+    def check_cargo_lock_ver(lock_rel, pkg_names):
+        lp = os.path.join(repo_root, lock_rel)
+        if not pkg_names or not os.path.isfile(lp):
+            return
+        blocks = []
+        cur = []
+        for ln in open(lp, "r", encoding="utf-8", errors="ignore"):
+            if _parse_toml_sec(ln) is not None and cur:
+                blocks.append(cur)
+                cur = [ln]
+            else:
+                cur.append(ln)
+        if cur:
+            blocks.append(cur)
+        for blk in blocks:
+            if _parse_toml_sec(blk[0]) != "[[package]]":
+                continue
+            if any(re.match(r"^\s*source\s*=", bln) for bln in blk[1:]):
+                continue
+            b_name = ""
+            b_ver = None
+            for bln in blk[1:]:
+                mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", bln)
+                if mn:
+                    b_name = mn.group(1)
+                mv = re.match(r"""^\s*version\s*=\s*["']([^"']+)["']""", bln)
+                if mv and b_ver is None:
+                    b_ver = mv.group(1)
+            if b_name in pkg_names and (lock_rel, b_name) not in checked_lock_pairs:
+                checked_lock_pairs.add((lock_rel, b_name))
+                if b_ver is not None and b_ver != expected_ver:
+                    errors.append("清单版本不一致 (%s [[package]] %s): 当前 '%s' != 目标 '%s'（请执行 sync-version 同步 Cargo.lock 本地包版本）" % (lock_rel, b_name, b_ver, expected_ver))
+
+    def _inspect_cargo_raw(raw_txt):
+        if not raw_txt:
+            return False, None, None
+        has_pkg = False
+        pkg_v = None
+        ws_v = None
+        cs = ""
+        ml_st = ""
+        for ln in raw_txt.splitlines():
+            if ml_st:
+                ml_st = _step_toml_ml(ln, ml_st)
+                continue
+            sec_hdr = _parse_toml_sec(ln)
+            if sec_hdr is not None:
+                cs = sec_hdr
+                if cs == "package":
+                    has_pkg = True
+                continue
+            mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
+            if cs == "package" and mv and pkg_v is None:
+                pkg_v = mv.group(2)
+            elif cs == "workspace.package" and mv and ws_v is None:
+                ws_v = mv.group(2)
+            ml_st = _step_toml_ml(ln, ml_st)
+        return has_pkg, pkg_v, ws_v
+
+    def _inspect_cargo_ver(rel_p):
+        ab = os.path.join(repo_root, rel_p)
+        if not os.path.isfile(ab):
+            return False, None, None
+        with open(ab, "r", encoding="utf-8", errors="ignore") as _cf:
+            return _inspect_cargo_raw(_cf.read())
+
+    def _git_cargo_ver(gref, rel_p):
+        try:
+            raw_out = subprocess.check_output(
+                ["git", "-C", repo_root, "show", "%s:%s" % (gref, rel_p)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            return _inspect_cargo_raw(raw_out)
+        except Exception:
+            return False, None, None
+
+    def _check_indep_virtual_root_ws():
+        r_has_pkg, _, r_ws_v = _inspect_cargo_ver("Cargo.toml")
+        _, t_pkg_v, _ = _inspect_cargo_ver("src-tauri/Cargo.toml")
+        if r_has_pkg or not r_ws_v or not t_pkg_v:
+            return False
+        if r_ws_v == t_pkg_v or r_ws_v == expected_ver:
+            return False
+        cand_refs = []
+        for _tk in ("diff_base_tag", "last_tag", "last_stable_tag"):
+            _tv = scope.get(_tk)
+            if isinstance(_tv, str) and _tv:
+                _tr = "refs/tags/%s^{tree}" % (_tv[10:] if _tv.startswith("refs/tags/") else _tv)
+                if _tr not in cand_refs:
+                    cand_refs.append(_tr)
+        for _hr in ("HEAD", "HEAD~1", "HEAD~2", "HEAD~3"):
+            cand_refs.append(_hr)
+        for _gref in cand_refs:
+            _, _, sr_ws = _git_cargo_ver(_gref, "Cargo.toml")
+            _, st_pkg, _ = _git_cargo_ver(_gref, "src-tauri/Cargo.toml")
+            if sr_ws and st_pkg and sr_ws == st_pkg:
+                return False
+        return True
+
+    _skip_indep_root_ws = _check_indep_virtual_root_ws()
+
+    for cargo_rel, lock_cands in (("Cargo.toml", ("Cargo.lock",)), ("src-tauri/Cargo.toml", ("src-tauri/Cargo.lock", "Cargo.lock"))):
+        if cargo_rel == "Cargo.toml" and _skip_indep_root_ws:
+            continue
+        check_toml_ver(cargo_rel, {"package", "workspace.package"})
+        c_names = extract_local_cargo_names(cargo_rel)
+        for lc in lock_cands:
+            check_cargo_lock_ver(lc, c_names)
+    check_toml_ver("pyproject.toml", {"project", "tool.poetry"})
+
+check_manifests()
+
+# Dim 1A: Golden Journeys mandatory check
+golden_path = os.path.join(repo_root, "docs", "GOLDEN_JOURNEYS.md")
+golden_ids = []
+if os.path.isfile(golden_path):
+    with open(golden_path, "r", encoding="utf-8") as gf:
+        for line in gf:
+            m = re.match(r"^(?:###\s+|[-*]\s+\*\*)(S\d{2,})\b", line.strip())
+            if m and m.group(1) not in golden_ids:
+                golden_ids.append(m.group(1))
+if not golden_ids:
+    errors.append("横向完备性缺失: docs/GOLDEN_JOURNEYS.md 不存在或未定义任何 S01.. 黄金冒烟主干！")
+
+items = matrix.get("items")
+if not isinstance(items, list) or len(items) == 0:
+    errors.append("验收账本为空: matrix.json items 不能为空！")
+    items = []
+
+item_ids = set()
+covered_files = set()
+cross_item_png_hashes = {}
+
+ALLOWED_KINDS = {"web_ui", "desktop_gui", "api_stateful", "cli_script", "internal_module"}
+ALLOWED_SKIP_CATS = {"oauth_3p", "payment_qr", "sms_mfa", "hardware_usb"}
+
+def inspect_png(abs_path):
+    with open(abs_path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 64 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return "非合法 PNG 文件头"
+    pos = 8
+    width = height = 0
+    saw_iend = False
+    idat_parts = []
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        if pos + 12 + length > len(data):
+            return "PNG 数据块截断损坏 (chunk=%r)" % ctype
+        chunk_body = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk_body) >= 13:
+            width, height = struct.unpack(">II", chunk_body[:8])
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk_body)
+        elif ctype == b"IEND":
+            saw_iend = True
+            break
+    if not saw_iend:
+        return "PNG 缺少尾部结束块 (IEND)，疑似截图未写完即中断"
+    if width < 200 or height < 150:
+        return "截图尺寸过小 (%dx%d，要求 >= 200x150)" % (width, height)
+    if not idat_parts:
+        return "PNG 缺少像素数据块 (IDAT)"
+    try:
+        raw_scan = zlib.decompress(b"".join(idat_parts))
+    except zlib.error as exc:
+        return "PNG IDAT 解压损坏 (%s)" % exc
+    distinct_vals = len(set(raw_scan))
+    recomp_len = len(zlib.compress(raw_scan, 6))
+    if distinct_vals < 12 or recomp_len < 350:
+        return "疑似纯白屏/纯黑屏或未渲染空白残图 (distinct_bytes=%d, compressed_entropy=%dB)" % (distinct_vals, recomp_len)
+    return None
+
+def register_item_png_hash(iid, label, abs_path):
+    with open(abs_path, "rb") as _pf:
+        sh = hashlib.sha256(_pf.read()).hexdigest()
+    prev = cross_item_png_hashes.get(sh)
+    if prev and prev[0] != iid:
+        errors.append("[%s] 检测到跨用例复制重命名假图 (%s)！与 [%s] (%s) 的 PNG SHA-256 完全雷同 (%s)" % (iid, label, prev[0], prev[1], sh[:12]))
+    elif not prev:
+        cross_item_png_hashes[sh] = (iid, label)
+
+real_qa_dir = os.path.realpath(os.path.join(qa_dir, "evidence"))
+
+def resolve_ev(rel_or_abs):
+    if not rel_or_abs or not isinstance(rel_or_abs, str):
+        return None
+    cands = [rel_or_abs] if os.path.isabs(rel_or_abs) else [os.path.join(qa_dir, rel_or_abs), os.path.join(repo_root, rel_or_abs)]
+    for cand in cands:
+        if os.path.lexists(cand):
+            if os.path.islink(cand):
+                errors.append("证据路径安全阻断: 严禁使用软链接伪造实机证据 (%s)" % rel_or_abs)
+                return None
+            if os.path.isfile(cand):
+                rp = os.path.realpath(cand)
+                try:
+                    in_qa = os.path.commonpath([real_qa_dir, rp]) == real_qa_dir
+                except ValueError:
+                    in_qa = False
+                if not in_qa:
+                    errors.append("证据路径越界阻断: 实机证据必须真实落盘于当前版本专属证据目录 %s/evidence/ 内 (%s)" % (qa_dir, rel_or_abs))
+                    return None
+                return rp
+    return None
+
+for idx, it in enumerate(items):
+    iid = str(it.get("id", "ITEM_%d" % idx)).strip()
+    if iid in item_ids:
+        errors.append("[%s] matrix.json 中存在重复用例 ID！" % iid)
+    item_ids.add(iid)
+    kind = str(it.get("kind", "")).strip()
+    status = str(it.get("status", "")).strip()
+    for cf in it.get("covered_files", []) or []:
+        norm_cf = re.sub(r"^\./+", "", str(cf).strip().replace("\\", "/")).lstrip("/")
+        if norm_cf:
+            covered_files.add(norm_cf)
+
+    if kind not in ALLOWED_KINDS:
+        errors.append("[%s] 非法 kind='%s'（可选: %s）" % (iid, kind, ",".join(sorted(ALLOWED_KINDS))))
+        continue
+
+    if status == "PASS":
+        if not str(it.get("user_journey", "")).strip():
+            errors.append("[%s] 缺少真实用户操作路径描述 (user_journey)" % iid)
+        if not str(it.get("boundary_check", "")).strip():
+            errors.append("[%s] 纵向完备性缺失: 未记录负向/空值/异常边界防御校验结果 (boundary_check)" % iid)
+
+        prim = resolve_ev(it.get("primary_evidence"))
+        if not prim:
+            errors.append("[%s] 找不到主实机证据文件 (primary_evidence=%s)" % (iid, it.get("primary_evidence")))
+        else:
+            if os.path.getmtime(prim) + 1.0 < build_epoch:
+                errors.append("[%s] 主证据时间戳早于本次生产打包时间（陈旧截图/回执严禁复用）: %s" % (iid, prim))
+            if kind in ("web_ui", "desktop_gui"):
+                if not prim.lower().endswith(".png"):
+                    errors.append("[%s] UI 功能 (%s) 主证据必须为真实 .png 截图: %s" % (iid, kind, prim))
+                else:
+                    png_err = inspect_png(prim)
+                    if png_err:
+                        errors.append("[%s] 主截图无效: %s (%s)" % (iid, png_err, os.path.basename(prim)))
+                    else:
+                        register_item_png_hash(iid, "primary_evidence", prim)
+            elif os.path.getsize(prim) < 16:
+                errors.append("[%s] 回执证据文件过小或为空: %s" % (iid, prim))
+
+        if kind in ("web_ui", "desktop_gui", "api_stateful"):
+            pers = resolve_ev(it.get("persistence_evidence"))
+            if not pers:
+                errors.append("[%s] 纵向持久化缺失 (%s): 必须提供页面硬刷新/应用重启/数据库回读后的持久化证据 (persistence_evidence)！" % (iid, kind))
+            else:
+                if os.path.getmtime(pers) + 1.0 < build_epoch:
+                    errors.append("[%s] 持久化证据时间戳早于本次打包时间: %s" % (iid, pers))
+                if prim and os.path.samefile(pers, prim):
+                    errors.append("[%s] 持久化证据不能与主截图指向同一个文件，必须刷新/回读后独立采集！" % iid)
+                if pers.lower().endswith(".png"):
+                    p_err = inspect_png(pers)
+                    if p_err:
+                        errors.append("[%s] 持久化截图无效: %s" % (iid, p_err))
+                    else:
+                        register_item_png_hash(iid, "persistence_evidence", pers)
+                elif os.path.getsize(pers) < 16:
+                    errors.append("[%s] 持久化回执证据过小或为空: %s" % (iid, pers))
+
+        tel = it.get("telemetry")
+        if not isinstance(tel, dict):
+            errors.append("[%s] 缺少伴生遥测对象 telemetry（需记录 console_errors/uncaught_exceptions/unexpected_5xx/process_panics）" % iid)
+        else:
+            for tk in ("console_errors", "uncaught_exceptions", "unexpected_5xx", "process_panics"):
+                val = tel.get(tk)
+                if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+                    errors.append("[%s] 遥测零报错门禁拦截: telemetry.%s = %r (必须严格为整数 0)" % (iid, tk, val))
+
+    elif status == "SKIP_EXTERNAL":
+        cat = str(it.get("skip_category", "")).strip()
+        if cat not in ALLOWED_SKIP_CATS:
+            errors.append("[%s] 非法 SKIP_EXTERNAL 豁免类别 '%s'（严禁跳过内部功能；仅限外部物理阻断: %s）" % (iid, cat, ",".join(sorted(ALLOWED_SKIP_CATS))))
+        pre_ev = resolve_ev(it.get("pre_block_evidence"))
+        if not pre_ev:
+            errors.append("[%s] SKIP_EXTERNAL 必须提供抵达外部拦截界面前一刻的实机截图/回执 (pre_block_evidence)" % iid)
+        else:
+            if os.path.getmtime(pre_ev) + 1.0 < build_epoch:
+                errors.append("[%s] SKIP_EXTERNAL 拦截前证据时间戳早于本次打包时间: %s" % (iid, pre_ev))
+            if pre_ev.lower().endswith(".png"):
+                pre_err = inspect_png(pre_ev)
+                if pre_err:
+                    errors.append("[%s] SKIP_EXTERNAL 拦截前截图无效: %s" % (iid, pre_err))
+                else:
+                    register_item_png_hash(iid, "pre_block_evidence", pre_ev)
+            elif os.path.getsize(pre_ev) < 16:
+                errors.append("[%s] SKIP_EXTERNAL 拦截前回执文件过小或为空: %s" % (iid, pre_ev))
+        if not str(it.get("fallback_automated_test", "")).strip():
+            errors.append("[%s] SKIP_EXTERNAL 必须提供覆盖内部逻辑的自动化测试通过记录 (fallback_automated_test)" % iid)
+    else:
+        errors.append("[%s] 状态未收敛: status='%s'（发版前所有项必须为 PASS 或合规 SKIP_EXTERNAL）" % (iid, status))
+
+for gid in golden_ids:
+    if gid not in item_ids:
+        errors.append("黄金主干漏测: docs/GOLDEN_JOURNEYS.md 中的核心链路 [%s] 未出现在 matrix.json 验收结果中！" % gid)
+
+# Live re-compute changed_prod_files across refs/tags/<diff_base_tag>..head_sha so RC self-healing commits cannot introduce untraced files or exposed TODO(stub)s
+diff_base_tag = scope.get("diff_base_tag") or scope.get("last_tag", "")
+last_stable_tag = scope.get("last_stable_tag", "")
+b_mode = scope.get("baseline_mode", "strict_delta")
+DELTA_MODES = ("strict_delta", "prerelease_delta", "rc_promoted_delta", "custom_base_delta")
+
+def tag_commit_ref(t):
+    return ("refs/tags/%s^{commit}" % t) if t and not t.startswith("refs/") else t
+
+def tag_tree_ref(t):
+    return ("refs/tags/%s" % t) if t and not t.startswith("refs/") else t
+
+PURE_MANIFEST_AND_GOV_FILES = {
+    "AGENTS.md",
+    "CLAUDE.md",
+    "REVIEW.md",
+    "CONCEPTS.md",
+    "CHANGELOG.md",
+    ".config/wt.toml", ".gitignore",
+    ".worktreeinclude",
+    ".mcp.json",
+    "scripts/local-peer-review.sh",
+    "scripts/release-preflight.sh",
+    "package.json",
+    "Cargo.toml",
+    "src-tauri/Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+}
+
+_TAURI_CONF_RE = re.compile(r"(^|/)(?:src-tauri/)?tauri(?:\.[A-Za-z0-9_.-]+)?\.conf\.json$")
+_tauri_conf_cache = {}
+
+def _strip_tauri_ver(obj):
+    if not isinstance(obj, dict):
+        return obj
+    cp = dict(obj)
+    cp.pop("version", None)
+    if isinstance(cp.get("package"), dict):
+        pcp = dict(cp["package"])
+        pcp.pop("version", None)
+        cp["package"] = pcp
+    return cp
+
+def is_version_only_tauri_conf(p, base_ref=None):
+    ref = diff_base_tag if base_ref is None else base_ref
+    ck = (ref, p)
+    if ck in _tauri_conf_cache:
+        return _tauri_conf_cache[ck]
+    if not ref:
+        res = True
+    else:
+        try:
+            old_raw = subprocess.check_output(
+                ["git", "-C", repo_root, "show", "%s:%s" % (tag_tree_ref(ref), p)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            new_raw = subprocess.check_output(
+                ["git", "-C", repo_root, "show", "%s:%s" % (head_sha, p)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            res = _strip_tauri_ver(json.loads(old_raw)) == _strip_tauri_ver(json.loads(new_raw))
+        except Exception:
+            res = False
+    _tauri_conf_cache[ck] = res
+    return res
+
+def is_non_prod(p, base_ref=None):
+    if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
+        return True
+    if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
+        return True
+    if re.search(r"(\.md$|\.lockb?$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Cargo\.lock|Package\.resolved)$|\.snap$)", p):
+        return True
+    if re.search(r"((^|/)(tests?|__tests__|e2e|fixtures)/|(^|/)(playwright|vitest|jest|cypress)\.config\.[A-Za-z0-9]+$|(^|/)test_[^/]+\.py$|_test\.(go|py|rs)$|\.(test|spec)\.[A-Za-z0-9]+$|Tests?\.(java|kt|cs)$)", p):
+        return True
+    return False
+
+if diff_base_tag and b_mode in DELTA_MODES:
+    live_diff = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
+        text=True,
+    ).splitlines()
+    live_prod_files = sorted({f for f in live_diff if f and not is_non_prod(f, base_ref=diff_base_tag)})
+else:
+    tracked_all = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "ls-files"],
+        text=True,
+    ).splitlines()
+    live_prod_files = sorted({f for f in tracked_all if f and not is_non_prod(f, base_ref=diff_base_tag)})
+
+stub_scan_files = set(live_prod_files)
+if b_mode == "rc_promoted_delta" and last_stable_tag and last_stable_tag != diff_base_tag:
+    cycle_diff = subprocess.check_output(
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
+        text=True,
+    ).splitlines()
+    stub_scan_files.update(f for f in cycle_diff if f and not is_non_prod(f, base_ref=last_stable_tag))
+
+stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB)")
+live_stubs = []
+for rel in sorted(stub_scan_files):
+    ab = os.path.join(repo_root, rel)
+    if os.path.isfile(ab):
+        try:
+            with open(ab, "r", encoding="utf-8", errors="ignore") as fh:
+                for lno, line in enumerate(fh, 1):
+                    if stub_pattern.search(line):
+                        live_stubs.append("%s:%d" % (rel, lno))
+        except OSError:
+            pass
+if live_stubs:
+    errors.append("R2 半截工程拦截: 生产代码中存在未拔除的临时桩标记: %s" % ", ".join(live_stubs[:10]))
+
+if b_mode in DELTA_MODES + ("initial_release",):
+    orphans = [f for f in live_prod_files if f not in covered_files]
+    if orphans:
+        errors.append("横向双向追溯失败 — 发现 %d 个未映射到任何一图一测用例的孤儿生产改动文件: %s" % (len(orphans), ", ".join(orphans[:15])))
+
+if errors:
+    sys.stderr.write("=== [一图一测四维完备性门禁未通过 (%d 项阻断)] ===\n" % len(errors))
+    for e in errors:
+        sys.stderr.write("  - %s\n" % e)
+    sys.exit(1)
+
+with open(os.path.join(qa_dir, "EVIDENCE_VERIFIED"), "w", encoding="utf-8") as vf:
+    vf.write(head_sha + "\n")
+print("[四维完备性硬校验通过] 共核验 %d 项功能/黄金链路（清单版本一致、零孤儿改动文件、持久化齐全、PNG 像素熵合规、遥测零报错）。" % len(items))
+PY
+    ;;
+
+  judge)
+    TAG="${2:?用法: scripts/release-preflight.sh judge <vX.Y.Z>}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    require_clean_tracked_tree
+
+    HEAD_SHA="$(git rev-parse HEAD)"
+    if [[ ! -f "${QA_DIR}/EVIDENCE_VERIFIED" ]] || [[ "$(cat "${QA_DIR}/EVIDENCE_VERIFIED")" != "$HEAD_SHA" ]]; then
+      echo "ERROR: 当前 HEAD (${HEAD_SHA:0:7}) 尚未通过确定性完备性校验，请先运行: scripts/release-preflight.sh verify-evidence ${TAG}" >&2
+      exit 1
+    fi
+
+    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]]; then
+      echo "[Info] 当前 HEAD (${HEAD_SHA:0:7}) 已获得异构多模态验图 APPROVED 通行证。"
+      exit 0
+    fi
+
+    QA_STATE="${QA_DIR}/qa-state.env"
+    QA_ROUND=0
+    if [[ -f "$QA_STATE" ]]; then
+      # shellcheck disable=SC1090
+      source "$QA_STATE"
+    fi
+
+    if (( QA_ROUND >= 3 )); then
+      echo "ERROR [发版 3 轮自愈硬熔断已触发]: ${TAG} 实机验收已连续自愈满 3 轮仍未收敛！严禁带病强发 Tag，请人类检视 ${QA_DIR}/judge-verdict.md 与截图证据裁决。" >&2
+      exit 42
+    fi
+
+    if [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]]; then
+      echo "ERROR: 当前提交 (${HEAD_SHA:0:7}) 已在第 ${QA_ROUND}/3 轮验图中被打回，尚未检测到新修复提交！请先提交修复与回归单测，并重跑 local-peer-review.sh、record-build 与 verify-evidence 后再调用 judge（本次未重复扣减自愈轮次）。" >&2
+      exit 1
+    fi
+
+    IMG_LIST="$(python3 - "$REPO_ROOT" "$QA_DIR" <<'PY'
+import json, os, sys
+repo_root, qa_dir = sys.argv[1:3]
+m = json.load(open(os.path.join(qa_dir, "matrix.json"), "r", encoding="utf-8"))
+sc_p = os.path.join(qa_dir, "scope.json")
+g_ids = set(json.load(open(sc_p, "r", encoding="utf-8")).get("golden_ids", [])) if os.path.isfile(sc_p) else set()
+items = m.get("items", [])
+ordered_items = [it for it in items if str(it.get("id", "")).strip() not in g_ids] + [it for it in items if str(it.get("id", "")).strip() in g_ids]
+imgs = []
+real_qa = os.path.realpath(os.path.join(qa_dir, "evidence"))
+def safe_qa_file(v):
+    if not isinstance(v, str) or not v:
+        return None
+    cands = [v] if os.path.isabs(v) else [os.path.join(qa_dir, v), os.path.join(repo_root, v)]
+    for c in cands:
+        if os.path.isfile(c) and not os.path.islink(c):
+            rp = os.path.realpath(c)
+            try:
+                if os.path.commonpath([real_qa, rp]) == real_qa:
+                    return rp
+            except ValueError:
+                pass
+    return None
+
+for k in ("primary_evidence", "persistence_evidence", "pre_block_evidence"):
+    for it in ordered_items:
+        v = it.get(k)
+        if isinstance(v, str) and v.lower().endswith(".png"):
+            p = safe_qa_file(v)
+            if p and p not in imgs:
+                imgs.append(p)
+print("\n".join(imgs[:24]))
+PY
+)"
+
+    JUDGE_PROMPT="${QA_DIR}/judge-prompt.txt"
+    JUDGE_OUT="${QA_DIR}/judge-verdict.md"
+    {
+      cat <<EOF
+你是只读异构多模态发版质量终审官（Generator != QA Judge）。
+目标发版标签: ${TAG} | 候选提交 SHA: ${HEAD_SHA}
+
+请独立核查下方发版范围 (scope.json)、常驻黄金冒烟主干 (docs/GOLDEN_JOURNEYS.md) 与实机一图一测验收账本 (matrix.json)，并读取核验其中列出的本地实机截图/回执文件：
+1. 每项功能的用户路径 (user_journey)、主证据截图/回执与重载持久化证据 (persistence_evidence) 是否真实证明业务功能闭环可用（而非停留在报错弹窗、404 页面、未登录拦截框或空壳状态）？
+2. 负向/异常边界校验 (boundary_check) 是否合理覆盖？
+3. 若存在 SKIP_EXTERNAL 项，其外部物理阻断理由与替代自动化测试是否真实合规（严禁借口环境未配好跳过内部功能）？
+
+若全部真实完备可安全对外发布，请在最后一行单独输出：
+VERDICT: APPROVED
+若发现任何虚假通过、画面错误、漏测核心交互或不当豁免，请按 [Q1]..[Qk] 列出具体缺陷与复现修复指引，并在最后一行单独输出：
+VERDICT: CHANGES_REQUESTED
+
+=== 发版范围 (scope.json) ===
+EOF
+      cat "${QA_DIR}/scope.json"
+      cat <<'EOF'
+
+=== 常驻黄金主干 (docs/GOLDEN_JOURNEYS.md) ===
+EOF
+      [[ -f "${REPO_ROOT}/docs/GOLDEN_JOURNEYS.md" ]] && cat "${REPO_ROOT}/docs/GOLDEN_JOURNEYS.md"
+      cat <<'EOF'
+
+=== 实机一图一测验收账本 (matrix.json) ===
+EOF
+      cat "${QA_DIR}/matrix.json"
+      python3 - "$REPO_ROOT" "$QA_DIR" <<'PY'
+import json, os, sys
+repo_root, qa_dir = sys.argv[1:3]
+with open(os.path.join(qa_dir, "matrix.json"), "r", encoding="utf-8") as fh:
+    m = json.load(fh)
+print("\n=== 已解析实机证据绝对路径与非图片回执摘要 ===")
+real_qa = os.path.realpath(os.path.join(qa_dir, "evidence"))
+for it in m.get("items", []):
+    iid = it.get("id", "?")
+    for k in ("primary_evidence", "persistence_evidence", "pre_block_evidence"):
+        v = it.get(k)
+        if not isinstance(v, str) or not v:
+            continue
+        p = None
+        for c in ([v] if os.path.isabs(v) else [os.path.join(qa_dir, v), os.path.join(repo_root, v)]):
+            if os.path.isfile(c) and not os.path.islink(c):
+                rp = os.path.realpath(c)
+                try:
+                    if os.path.commonpath([real_qa, rp]) == real_qa:
+                        p = rp
+                        break
+                except ValueError:
+                    pass
+        if p:
+            print("[%s] %s -> %s" % (iid, k, p))
+            if not p.lower().endswith(".png"):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as rf:
+                        snippet = rf.read(2048).strip()
+                    print("--- %s content preview ---\n%s\n---" % (os.path.basename(p), snippet))
+                except OSError:
+                    pass
+PY
+    } > "$JUDGE_PROMPT"
+
+    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_OUT" "$IMG_LIST"
+
+    VERDICT="$(awk '
+      {
+        line = $0
+        gsub(/\r$/, "", line)
+        gsub(/^[ \t*\140]+|[ \t*\140]+$/, "", line)
+        if (line == "VERDICT: APPROVED") res = "APPROVED"
+        else if (line == "VERDICT: CHANGES_REQUESTED") res = "CHANGES_REQUESTED"
+      }
+      END { print res }
+    ' "$JUDGE_OUT")"
+
+    if [[ "$VERDICT" != "APPROVED" ]] && [[ "$VERDICT" != "CHANGES_REQUESTED" ]]; then
+      echo "ERROR: 异构验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_OUT}），本轮不扣减自愈次数！" >&2
+      exit 3
+    fi
+
+    NEXT_ROUND=$(( QA_ROUND + 1 ))
+    printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\n' "$NEXT_ROUND" "$VERDICT" "$HEAD_SHA" > "$QA_STATE"
+
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      echo "$HEAD_SHA" > "${QA_DIR}/QA_APPROVED"
+      python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
+import json, os, sys
+qa_dir, tag, sha = sys.argv[1:4]
+matrix = json.load(open(os.path.join(qa_dir, "matrix.json"), "r", encoding="utf-8"))
+scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
+dmg_p = os.path.join(qa_dir, "dmg-verified.json")
+m_items = matrix.get("items", [])
+pass_cnt = sum(1 for x in m_items if x.get("status") == "PASS")
+skip_cnt = sum(1 for x in m_items if x.get("status") == "SKIP_EXTERNAL")
+summary_str = ("%d/%d PASS" % (pass_cnt, len(m_items))) if skip_cnt == 0 else ("%d PASS + %d SKIP_EXTERNAL (contract-tested) / %d total" % (pass_cnt, skip_cnt, len(m_items)))
+b_label = "%s (diff base: `%s`, release-notes base: `%s`)" % (
+    scope.get("baseline_mode", "strict_delta"),
+    scope.get("diff_base_tag") or scope.get("last_tag") or "INITIAL",
+    scope.get("notes_start_tag") or scope.get("last_stable_tag") or "INITIAL",
+)
+lines = [
+    "### Release Readiness & Real-Environment Verification (%s)" % tag,
+    "- Verified Commit: `%s` (Freeze Anchor: `%s`, Baseline: %s)" % (sha[:7], str(scope.get("freeze_sha", ""))[:7], b_label),
+    "- Feature & Golden Journey Matrix: **%s** (100%% diff traceability, persistence reload & zero-error telemetry)" % summary_str,
+]
+if os.path.isfile(dmg_p):
+    d = json.load(open(dmg_p, "r", encoding="utf-8"))
+    for art in (d.get("artifacts") or [d]):
+        lines.append("- Packaged Desktop Artifact: `%s` (`SHA256: %s`, codesign: `%s`)" % (art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+if scope.get("migration_files") or scope.get("env_templates_changed"):
+    lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
+with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
+    out.write("\n".join(lines) + "\n")
+PY
+      echo "[异构多模态验图通过] 已签发发版准出证 (${HEAD_SHA:0:7}) 并生成 ${QA_DIR}/RELEASE_VERIFICATION.md！"
+      exit 0
+    else
+      rm -f "${QA_DIR}/QA_APPROVED"
+      if (( NEXT_ROUND >= 3 )); then
+        echo "ERROR [发版 3 轮自愈硬熔断触发]: 第 3 轮异构验图仍未通过（详见 ${JUDGE_OUT}）！立即停止打 Tag 并交人类裁决。" >&2
+        exit 42
+      fi
+      echo "[异构验图打回 · 第 ${NEXT_ROUND}/3 轮] 请按 ${JUDGE_OUT} 修复缺陷并补回归测试、跑通 local-peer-review.sh 后重打真包复测！" >&2
+      exit 1
+    fi
+    ;;
+
+  status)
+    TAG="${2:?用法: scripts/release-preflight.sh status <vX.Y.Z>}"
+    validate_tag_and_qa_dir "$TAG"
+    HEAD_NOW="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "发版标签: ${TAG} | 当前分支: $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) | HEAD: ${HEAD_NOW:0:7}"
+    [[ -f "${QA_DIR}/qa-state.env" ]] && cat "${QA_DIR}/qa-state.env" || echo "QA_ROUND=0"
+    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_NOW" ]]; then
+      echo "RELEASE_QA_STATUS=APPROVED (${HEAD_NOW:0:7})"
+    else
+      echo "RELEASE_QA_STATUS=PENDING"
+    fi
+    ;;
+
+  reset)
+    TAG="${2:?用法: scripts/release-preflight.sh reset <vX.Y.Z>}"
+    validate_tag_and_qa_dir "$TAG"
+    rm -rf "$QA_DIR"
+    if [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && command -v gh >/dev/null 2>&1; then
+      CUR_FREEZE_VAR="$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)"
+      if [[ "$CUR_FREEZE_VAR" == "$TAG" ]]; then
+        gh variable delete RELEASE_FREEZE_TAG >/dev/null 2>&1 || true
+        echo "已同步解除远端主干封版软锁 (RELEASE_FREEZE_TAG=${TAG})。"
+      fi
+    fi
+    echo "已重置 ${TAG} 的本地发版预检与实机验收状态。"
+    ;;
+
+  *)
+    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | status <vX.Y.Z> | reset <vX.Y.Z>}"
+    exit 1
+    ;;
+esac
+```
+
+### 阶段 3：无损改造存量 `AGENTS.md` + 编译内置 `/ship-stack` 与 `/ship-release` 双技能 + 落盘治理手册
+
+#### 3.1 存量老项目 `AGENTS.md` / `CLAUDE.md` 无损改造三步法（严禁粗暴覆盖原业务规则！）
+
+- **若为全新项目（无任何现存 `AGENTS.md` / `CLAUDE.md` / `.cursorrules`）**：直接按下方模板编译根 `AGENTS.md`（`< 85 行`），并创建仅含一行 `@AGENTS.md` 的 `CLAUDE.md`。
+- **若为存量老项目（已存在 `AGENTS.md`、`CLAUDE.md`、`.cursorrules` 或 `.github/copilot-instructions.md`）**，**必须执行以下三步「剥离保魂 + 清洗冲突 + 重铸总纲」**：
+  1. **Step 1 · 原项目业务灵魂 100% 无损抽离至 `docs/PROJECT_CONTEXT.md`**：
+     将旧 `AGENTS.md` / `CLAUDE.md` / `.cursorrules` 中所有**项目专属的业务领域背景、模块架构分层、数据库/API 命名规范、特殊三方库用法与历史约定**完整迁移保存到 `docs/PROJECT_CONTEXT.md`（若特定子目录规则极长，可同步下沉为 `<subdir>/AGENTS.md`）。**执行 `git diff` 自检，确保原项目领域知识零丢失！**
+  2. **Step 2 · 精准剔除 4 类旧冲突习惯（含根 `AGENTS.md` 动态版本号解耦）**：
+     在迁移后的内容中，仅删除与本治理体系直接冲突的旧描述：① 允许直推 `main` 或跳过门禁手工 `gh pr merge`；② 在主仓库目录内建 `.worktrees/` 子目录；③ 已废弃失效的旧测试命令；④ **在受 `Gate 1` 保护的根 `AGENTS.md` 中硬编码随每次发版改动的当前版本号（如 `当前版本 X.Y.Z`）**——必须将 `package.json` / `Cargo.toml` / `pyproject.toml` 与 Git Tag 设为唯一版本真相源，并同步更新项目内任何旧版“N 文件版本同步说明”（如 `.claude/skills/release/SKILL.md` 或 `CHANGELOG.md` 头部说明，同步检查单测无硬编码断言依赖），从根源杜绝发版 `release-train` PR 修改 `AGENTS.md` 撞击 CI `Gate 1`。
+  3. **Step 3 · 编译 `< 85 行` 根 `AGENTS.md` 总纲并统一 `CLAUDE.md` 指针**：
+     按下方模板生成根 `AGENTS.md`（在第 2 节挂载 `docs/PROJECT_CONTEXT.md` 必读指针），并将根 `CLAUDE.md` 替换为单行 `@AGENTS.md`，使 Claude Code、Codex、OpenCode、Gemini 永远读取同一份真理源：
+
+~~~~markdown
+# AGENTS.md — 仓库多 Agent 协同总纲（v3.3 分层契约深审、经验同车沉淀、零粘贴滚动合入与实机发版版）
+
+## 1. 默认自动流水线（非主干 Worktree 收到需求即自动触发，无需人类粘贴流程提示词）
+1. **指令优先级**：人类当前指令 > 战术手册（`docs/agent-playbooks/*`） > 子目录 `AGENTS.md` > `docs/PROJECT_CONTEXT.md` > 本根文件；**禁改路径与门禁红线不可逾越**。
+2. **日常功能/修复分支态自动闭环（等同于内置 `/ship-stack` 技能）**：当 `HEAD` 位于常规开发分支时，自动按 4 步推进到底：
+   - **① 分层前置审查（单域微审 vs 脊柱契约深审）**：常规单域需求写代码前运行 `scripts/local-peer-review.sh plan <计划路径>`（30 秒微审，`< 30 行` 小修可豁免）；**跨 Worktree 共享契约或 `docs/specs/<module>/design.md` 架构蓝图严禁跑微审，必须运行 `scripts/local-peer-review.sh contract-spec <蓝图路径>`（及 `contract-spec-r2`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章后方可编码**。
+   - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；单层跑 `r1`，`>= 2` 层栈先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1`（`r1 -> r2` 或收敛态 `r2 -> r3`）必须**静默直接补齐修复与回归单测推进，严禁输出 A/B 选项暂停请示人类，严禁擅自运行 `reset` 或 `continue-sealed`**；仅在触发退出码 `42`、须破坏已发布公共契约或申诉被驳回时停机交人类裁决。
+   - **③ 非交互提交正式 Open PR**：单层 `git push -u origin HEAD && gh pr create`；多层栈 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`。
+   - **④ 双挡位云端绿灯自动合入**：高危变更（`contract-spine` 公共契约及一切命中 CI `Gate 4b` 的共享 Schema/Migration/IPC 改动 / 核心鉴权计费）必须挂 `contract-spine` 标签并用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停在绿灯交人类拍板（单层契约 PR 严禁自动 `gh pr merge`）；常规多层栈先 `gh stack bottom` 再调 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 滚入主干，单层独立 PR 盯绿后执行 `gh pr merge #<PR号> --squash`。
+3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或用户触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带异构评审的自愈修复、自适应双路径打标回流与 `.dmg`/二进制草稿挂包转正。
+
+## 2. 项目业务上下文与已验证命令（由 Initializer 实测填入）
+- **项目专属业务与架构规范（编码前必读）**：`<存量项目填 docs/PROJECT_CONTEXT.md；全新项目填 README.md 或对应架构文档>`
+- 主干分支：`<填入 main 或 master（严禁在本文件硬编码随发版变动的当前版本号，版本号唯一真相源为清单文件与 Git Tag）>`
+- 安装依赖：`<填入真实命令，如 pnpm install --frozen-lockfile>`
+- 本地快速确定性校验（`LOCAL_VERIFY_CMD`）：`<填入增量 Lint + Typecheck + 单模块测试命令>`
+- 合入前全量测试：`<填入真实全量命令>`
+- 发版全量生产构建（`RELEASE_BUILD_CMD`）：`<填入全量测试 + 生产打包命令，如 pnpm test && pnpm build>`
+
+## 3. Worktree 物理隔离与安全红线
+- **强制外部平级 Worktree**：主仓库常驻主干分支；一切功能开发与 `release/vX.Y.Z` 封版硬化一律在外部同级目录进行（Cursor/VS Code：`wt switch -c <branch> --no-cd -x cursor -- .`；终端 CLI：`wt switch -c <branch> -x agy` 或 `-x claude`；Antigravity 桌面端：先 `wt switch -c <branch> --no-cd` 再从 Projects 打开该目录，勿在 `main` 会话用 `/wt-switch-create`），**严禁**在主目录内建 `.worktrees/`，严禁软链接 `node_modules`。
+- **严禁绕过门禁裸合入或裸打标**：严禁直推/强推主干、严禁在未通过 `release-preflight.sh` 四维实机验图前打正式 `v*` Tag、严禁对 `>= 2` 层受管栈调普通 `gh pr merge`。
+- **禁改保护路径**：无人类 `allow-governance-edit` 标签时，严禁修改 `.github/**`、`.config/wt.toml`、`.worktreeinclude`、`.contract-paths`、`REVIEW.md`、`AGENTS.md`、`CLAUDE.md`、`CONCEPTS.md`、`scripts/local-peer-review.sh`、`scripts/release-preflight.sh`、`.agents/skills/ship-stack/**`、`.agents/skills/ship-release/**`、`.claude/commands/ship-stack.md` 与 `.claude/commands/ship-release.md`。
+- **存量雷区地图（Landmines）**：`<填入阶段 1 探测到的高危历史模块、全局单例或脆弱老测试>`。
+
+## 4. PR 粒度、经验沉淀库与战术手册按需路由
+- **粒度红线**：单层核心手写业务逻辑 **150–250 行**（硬上限 400 行；每层含配套单测且可独立绿灯合入；纯重构或 `git mv` 与业务修改物理拆单）。
+- **问题沉淀库（编码或排障涉及相关领域前必先检索）**：`docs/solutions/`（按 `problem_type` 类别分目录存放已验证排障根因与解法，含 `module` / `tags` / `problem_type` 等 YAML frontmatter 供快速检索；新沉淀仅在本地封账前通过 `/ce-compound mode:headless` 随当前业务 PR 写入 `docs/solutions/` 并以 `git -C "$(git rev-parse --show-toplevel)"` 强制还原根治理文件与清理 `CONCEPTS.md`，严禁修改 `AGENTS.md` / `CLAUDE.md` 或新建根 `CONCEPTS.md`）。
+- **场景手册**：常规并行/分级修 Bug → `docs/agent-playbooks/01-daily-feature-and-bugfix.md` | 上万行新模块四波次 → `docs/agent-playbooks/02-large-module-waves.md` | 上万行老代码重构 → `docs/agent-playbooks/03-large-refactoring.md` | 滚动排水与防雪崩 → `docs/agent-playbooks/04-pr-governance-and-rework.md` | 全自动发版与一图一测 → `docs/agent-playbooks/05-release-and-versioning.md`
+~~~~
+
+#### 3.2 生成仓库内置日常交付技能 `/ship-stack`（跨客户端零粘贴触发器）
+
+同时创建 `.agents/skills/ship-stack/SKILL.md` 与 `.claude/commands/ship-stack.md`，写入以下相同内容：
+
+~~~~markdown
+---
+name: ship-stack
+description: 将业务需求按 Plan 前置微审、单层/多层智能分流 TDD、本地异构封账单调收敛（R1-R2-R3 零请示补测收口）、正式 PR 提交与云端绿灯全自动合入主干。
+---
+
+请针对用户传入的业务需求，严格按以下 5 步**全程无人值守自治推进**直至全部代码合入主干：
+
+> **【补测试与确定性修复零请示铁律】**：在流水线推进期间，凡属**「补充/强化单测与回归断言、对齐已有开关/空值/并发门禁边界、修复编译/Lint/类型错误、拆层满足 Gate 4 行数预算」**，均属于无需人类决策的确定性工程义务——**绝对禁止暂停输出 A/B/1/2 选择题等待人类拍板，必须静默直接修完并继续推进下一栈层**！全流程仅允许在以下 3 种法定情形停机呼叫人类：① `local-peer-review.sh` 返回退出码 `42`（严禁 Agent 擅自运行 `reset` 或 `continue-sealed --human-approved` 绕过熔断）；② 修复必须破坏已合入的 `contract-spine` 公共契约、外部 API 签名或生产 DB 表结构；③ 编码方认定评审意见违背明确业务需求、写入 `rebuttal.md` 申诉后仍被驳回（或远端 CI 遭遇不可自愈的外部阻塞）。
+
+1. **上下文加载与分层前置审查（单域 30s 微审 vs 脊柱契约 `contract-spec` 六维深审）**：
+   - 先读取根 `AGENTS.md`（及其中引用的 `docs/PROJECT_CONTEXT.md`）与 `docs/solutions/` 相关经验；若当前仍在 `main`/`master` 主工作树，立即停止并按客户端提示用户切入外部 Worktree（Cursor/VS Code：`wt switch -c feat/<slug> --no-cd -x cursor -- .`；终端 CLI：`wt switch -c feat/<slug> -x agy` 或 `-x claude`；Antigravity 桌面端：先跑 `wt switch -c feat/<slug> --no-cd` 再从左侧 Projects 打开新目录对话，切勿在 `main` 会话用 `/wt-switch-create`）。
+   - 使用 Superpowers 评估代码体量：若核心手写逻辑 `<= 250` 行则规划为**单层 PR**（勿把单一逻辑强拆成伪栈）；若 `> 250` 行则拆解为 **`>= 2` 层堆叠栈**（每层 150–250 行、上限 400 行且每层可独立绿灯合入主干；注意 `tests/`、`*.test.*`、`*_test.*` 免计入 Gate 4 行数预算，Rust 单测若使 `src/*.rs` 逼近 400 行可拆至 `tests/*.rs` 或 `#[cfg(test)] #[path = "<mod>_test.rs"] mod tests;`）。**分层前置门禁**：若仅属单域常规功能/修复（不改跨模块共享接口、DB 表结构或 Tauri IPC 权限），生成 `<plan.md>` 后运行 `scripts/local-peer-review.sh plan <plan.md>` 完成 30 秒微审（`< 30` 行明确小修可豁免）；**若涉及跨 Worktree 公共契约、`Wave 0` 模块架构蓝图（`docs/specs/<module>/design.md`）或共享 Schema 设计，严禁使用 `plan` 微审，必须运行 `scripts/local-peer-review.sh contract-spec <design.md>`（需修订时跑 `contract-spec-r2` / `contract-spec-r3`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章**！
+2. **红绿 TDD、提审前 4 项左移测试自检与本地封账单调收敛（`r1 / contract-r1 -> r2 -> r3`）**：
+   - 加载 `source .wt-meta/env.sh`（若存在），记录起始分支名 `BASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"`。
+   - **提审前 4 项左移单测硬自检**（从源头消灭漏补测试与空壳契约漏审）：① **双态覆盖**：新增/修改布尔开关、枚举或 `Option`/`null` 参数时，单测必须同时覆盖开启与关闭（非空与 `null`）正反双路径；② **并发确定性计数断言**：锁、原子忙碌槽与去重轮询必须在释放阻塞点**之前**断言精确调用计数，严禁靠 `sleep` 猜时序；③ **契约线级黄金单测（严禁纯接口/Stub 零测试裸提）**：凡定义或修改跨模块/跨进程 DTO、IPC 命令、Proto/OpenAPI Schema、契约强类型（Newtype）或 DB Migration，**必须同单编写序列化往返黄金快照单测、旧版缺省字段反序列化兼容单测及强类型不变量单测**，并显式运行 `scripts/local-peer-review.sh contract-r1`（触碰共享契约路径时普通 `r1` 亦会自动升档六维契约深审）；④ **评审修复连坐补测**：修复 `r1`/`r2` 指出的任何逻辑或契约边界项时，**必须同 commit 绑定对应的回归/契约测试**。
+   - **疑难经验封账前同车沉淀（严禁 PR 合入后再跑 `/ce-compound` 另开新 PR，严禁触碰 `AGENTS.md`）**：仅当本单真正攻克了非平凡疑难根因（如并发竞态死锁、跨端协议/编码陷阱、第三方库底层缺陷或评审暴露的隐蔽架构坑）时，在当前分支（多层栈须在 `gh stack add` 派生子层前或统一挂在栈顶层，严禁回改已有子层的父分支）**提交最终本地评审前**（无论在首轮 TDD 还是 `r2`/`r3` 修复评审暴露的深层缺陷时，均须在拿到最终 `APPROVED` 之前完成）调用 `/ce-compound mode:headless` 生成 `docs/solutions/<category>/<slug>.md`，并立即执行锚定仓库根目录与 `HEAD` 的逐文件机械防污守卫：`_root="$(git rev-parse --show-toplevel)" && [[ -n "$_root" ]] && for _gf in AGENTS.md CLAUDE.md REVIEW.md CONCEPTS.md; do if git -C "$_root" cat-file -e "HEAD:${_gf}" 2>/dev/null; then git -C "$_root" checkout -f HEAD -- "${_gf}" >/dev/null 2>&1 || true; else git -C "$_root" rm -f --ignore-unmatch -- "${_gf}" >/dev/null 2>&1 || true; rm -f "${_root}/${_gf}"; fi; done`（即便当前 Shell 位于子目录、旧版插件已 `git add` 暂存或某文件尚未入库，均逐个精确还原至 `HEAD` 并彻底清理越界新建的根 `CONCEPTS.md`），确保新增沉淀严格只落在 `docs/solutions/**/*.md` 并随当前业务提交一起接受 `local-peer-review.sh` 密钥/质量封账与同单合入；常规 CRUD、样式文案与机械配置改动直接跳过。
+   - **单层模式**：在当前分支完成 TDD（及可选同车 `docs/solutions/` 沉淀）与 `git commit`，运行 `scripts/local-peer-review.sh r1`；若返回码 `1`（有待修项），静默提交独立增量 commit（严禁 `--amend`）后运行 `scripts/local-peer-review.sh r2`；若 `r2` 判定账单单调收敛自动解锁 `r3`（返回码仍为 `1`），**严禁停机请示人类、严禁运行 `reset`**，直接针对残余尾项补齐修复与单测、独立 commit 后运行 `scripts/local-peer-review.sh r3` 拿 `APPROVED`（退出码 `3` 直接重试 CLI；仅退出码 `42` 立即停机汇报人类）。
+   - **多层堆叠模式（`>= 2` 层）**：第 1 层运行 `gh stack init "$BASE_BRANCH"` 直接纳管当前分支，TDD 提交后按上述 `r1 -> r2 (-> r3)` 收敛闭环拿 `APPROVED`；第 2 层起运行 `gh stack add "${BASE_BRANCH}-l2"`（`l3`...），每层提交后显式指定上一层父分支运行 `scripts/local-peer-review.sh r1 <上一层分支名>`（后续增量核销跑无参 `r2` / `r3`）拿到绑定当前 `HEAD` 的 `APPROVED`。
+3. **非交互提交正式 Open PR 并填报边界**：
+   - **单层模式**：`git push -u origin HEAD` 并 `gh pr create` 创建正式 Open PR（严禁 `--draft`，填妥 `Declared File Bounds`——若有同车经验沉淀一并列入 `docs/solutions/`——与本地 `APPROVED` SHA；若属脊柱契约或命中 `Gate 4b` 路径则直接附带 `--label "contract-spine"`）。
+   - **多层堆叠模式**：运行 `gh stack submit --auto --open` 一次性创建正式 Open PR 栈，通过 `gh stack view --json` 获取每层 PR 编号并用 `gh pr edit` 填妥 `Declared File Bounds`（涉及契约层同步加 `--add-label "contract-spine"`）。
+4. **双挡位绿灯自动合入主干**：
+   - 若属 `contract-spine` 公共契约（含一切命中 CI `Gate 4b` 的 `migrations/`、`schema.prisma`、`proto/`、`openapi*`、`contracts/`、Tauri `capabilities/` 及 `.contract-paths` 变更）、破坏性 DB 迁移或核心鉴权计费修改：**必须先通过 `gh pr edit --add-label "contract-spine"` 挂载契约标签**，再调用 `/ce-babysit-pr #<底PR号> posture:stack-ready mode:pipeline` 盯修至 CI 绿灯稳态后**立即停驻交人类终审拍板（单层契约 PR 亦严禁自动执行 `gh pr merge`）**。
+   - 若属常规功能/修复：
+     - **多层堆叠模式**：先运行 `gh stack bottom` 切回栈底分支，再调用 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`，自动盯 CI 绿灯 → `gh stack merge --yes --squash` → `gh stack sync` 级联 Rebase 上层并重推 → 直至整栈 `MERGED` 入主干。
+     - **单层模式**：调用 `/ce-babysit-pr #<PR号> mode:pipeline` 盯修至 CI `governance-and-verify` 绿灯稳态后，执行 `gh pr merge #<PR号> --squash` 合入主干（远端分支由仓库 `delete_branch_on_merge` 自动清理；外部 Worktree 内勿传 `--delete-branch` 以免触发本地切回主干冲突）。
+5. **收尾清理与槽位回收（严禁合入后再写文件另开 PR）**：合入完成后（多层栈先跑 `gh stack sync --prune`），保持工作区干净，直接输出已合入 PR 摘要（及已随车归档的 `docs/solutions/` 路径，若有）与主控目录槽位回收提示（`git -C <主仓库> pull --ff-only && wt remove <起始分支>`）。
+~~~~
+
+#### 3.3 生成仓库内置全自动发版与实机「一图一测」技能 `/ship-release`
+
+同时创建 `.agents/skills/ship-release/SKILL.md` 与 `.claude/commands/ship-release.md`，写入以下相同内容：
+
+~~~~markdown
+---
+name: ship-release
+description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动完成自适应版本号同步、真包/DMG 挂载、四维完备性实机一图一测、最多 3 轮带异构评审的自愈修复、自适应双路径打标回流与 GitHub Release 发布。
+---
+
+请针对用户指定的目标版本号 `vX.Y.Z`（若用户传 `patch` / `minor` / `major`，先读取最新正式 Tag 自动推算目标 `vX.Y.Z`；可选参数 `--freeze-main`），**全程无人值守全自动推进到底**（不设机械的人工确认停顿；仅在触发退出码 `42` 连续 3 轮自愈熔断、回流主干发生代码冲突或检测到破坏性单向门故障时停机呼叫人类）：
+
+1. **瞬态 `release/vX.Y.Z` 远端最新快照隔离校验（T0 强校验 `origin/<主干>`，防过期本地主干漏提交）**：
+   - 加载 `source .wt-meta/env.sh`（若存在）。核对当前分支必须为 `release/vX.Y.Z`（若当前仍在 `main`/`master`，立即停止并按客户端指引**先 `git fetch origin` 再显式基于最新 `origin/<主干>`** 创建外部瞬态 Worktree：`git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> --no-cd -x cursor -- .` 或 `git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> -x agy`，Antigravity 桌面端运行 `git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> --no-cd` 后从 Projects 打开该目录运行 `/ship-release vX.Y.Z`，杜绝基于落后的本地 `main`/`master` 切出发版分支）。
+   - **可选主干软封锁**：仅当用户显式传入 `--freeze-main` 时，执行 `gh variable set RELEASE_FREEZE_TAG --body "vX.Y.Z"`（并在第 6 步结束或熔断时执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁）；默认绝不锁 `main`，允许其他 Worktree 照常合入下一版新功能。
+
+2. **预检建账（SemVer 分层增量基线 + `refs/tags/` 消歧）、黄金主干冷启动与版本/发版文档对齐**：
+   - 运行 `scripts/release-preflight.sh init-matrix vX.Y.Z`（首次执行自动校验 `FREEZE_SHA` 未落后于最新 `origin/<主干>`——若触发「发版基线过期阻断」且用户未指定锁定历史快照，立即自动执行 `git fetch origin && git rebase "origin/<主干>"` 对齐最新远端主干后重跑 `init-matrix`；所有标签对比强制走完整引用 `refs/tags/<tag>` 防同名分支歧义）：
+     - **预发布版（`-alpha.N` / `-beta.N` / `-rc.N`）**：自动以现存最高前置有效标签为 `DIFF_BASE_TAG` 与 `NOTES_START_TAG`（`prerelease_delta`，仅追溯上一预发布/正式版以来的净增量生产文件 + 常驻黄金主干）；
+     - **跨 RC 晋升正式版（`vX.Y.Z` 且存在同序列 `vX.Y.Z-rc.N`）**：自动启用 `rc_promoted_delta`，实机增量矩阵锚定最近 `vX.Y.Z-rc.N`（支持零业务代码改动的纯净 RC 转正，同时仍对 `LAST_STABLE_TAG..HEAD` 全周期扫描 `Gate R2` 残桩与迁移告警，并将 `NOTES_START_TAG` 锚定上一正式版 `LAST_STABLE_TAG`；若需强制全量重测可传 `--full-since-stable` 或 `--base-tag <tag>`）；
+     - 同时读取输出的 `TAG_POLICY`（`adaptive` 或 `trunk-first`）、`CI_CREATES_RELEASE` 与 `DOC_COVERAGE_SCRIPT`。
+   - 若输出提示 `GOLDEN_STATUS=MISSING_NEEDS_INIT`（首次发版尚无 `docs/GOLDEN_JOURNEYS.md`），立即扫描应用顶层路由、桌面窗口入口或 CLI 核心子命令，创建 `docs/GOLDEN_JOURNEYS.md`（使用 `### S01: <核心链路名>` 标题格式固化 3–5 条黄金冒烟主链路：冷启动、核心鉴权/主页加载、核心创建保存与持久化回读、关键配置导出）。
+   - **打包前同步版本号与项目专属发版文档门禁（严禁触碰受保护根 `AGENTS.md`）**：运行 `scripts/release-preflight.sh sync-version vX.Y.Z`；若仓库存在项目级发版文档覆盖脚本或发版附属清单（如 `DOC_COVERAGE_SCRIPT=scripts/release-doc-coverage.mjs` 或 `.claude/skills/release/SKILL.md`），立即以 `--base "$NOTES_START_TAG"` 生成覆盖清单并补齐 `CHANGELOG.md`、`RELEASE_NOTES*.md`、`docs/` 等要求文件（**严禁修改受 `Gate 1` 保护的根 `AGENTS.md` / `REVIEW.md` / `.github/**`**），并在本地跑通该文档覆盖校验脚本确保零漏项。若产生了清单或发版文档变更，立即 `git add && git commit -m "chore(release): prepare vX.Y.Z"` 并重跑一次 `scripts/release-preflight.sh init-matrix vX.Y.Z` 刷新基线。
+
+3. **全量生产构建与零 Mock 真实产物拉起（严禁用 `dev` 模式或 Mock 顶替）**：
+   - 执行 `scripts/release-preflight.sh record-build vX.Y.Z`（跑通 `AGENTS.md` 中的 `RELEASE_BUILD_CMD` 全量测试与生产打包，生成构建时间戳印章）。
+   - 按项目真实交付形态拉起实机环境：
+     - **macOS 桌面端（`.dmg` / Tauri 2 双轨零污染 / Electron / 原生）**：生产构建严禁开启测试插件；若本地产出 `.dmg`，执行 `scripts/release-preflight.sh verify-dmg vX.Y.Z <path/to/app.dmg>`（静默挂载核验 `Info.plist` 版本号、`codesign` 签名与 `Gate R6` 二进制零测试后门污染，并将 `.app` 提取至 `.wt-meta/release-qa/vX.Y.Z/staged-app/`）。若为已接入 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 **Tauri 2** 应用，按 `05-release-and-versioning.md` 第四节在构建受测二进制时通过 Tauri CLI 编译期 `--config '{"identifier":"<prod.id>.verify.<tag_slug>"}'`（或 `TAURI_CONFIG`）烘焙独立 Bundle ID（防 `tauri-plugin-single-instance` `/tmp/{id}_si.sock` 冲突秒退，切勿误把 `--config` 当作已编译二进制的运行时参数），再注入独立沙箱 `HOME`（`.wt-meta/release-qa/vX.Y.Z/isolated-home`）与动态 `127.0.0.1:0` `TAURI_WEBDRIVER_PORT` 拉起同一 `HEAD` SHA 的受测进程并轮询 `/status` 就绪；其余桌面应用直接拉起提取出的真实 `.app`。
+     - **Web / 全栈应用**：以 Production 模式在 `.wt-meta/env.sh` 隔离端口 `$PORT` 启动生产产物与真实本地 DB/容器。
+     - **纯 Go / API 服务**：启动编译出的生产二进制并完成健康探活；**纯 CLI / 脚本仓库**：在干净的 `mktemp -d` 沙箱目录按真实安装形态调用。
+
+4. **四维完备性「一图一测」执行与异构多模态验图**：
+   - 补全 `.wt-meta/release-qa/vX.Y.Z/matrix.json`（设置 `tested_sha` 为当前 `HEAD` SHA）：必须覆盖 **全部 `S01..` 黄金主链路** + **100% 映射 `scope.json` 中的每一个 `changed_prod_files`（零孤儿改动文件）**。
+   - 像真实用户一样逐项实机运行并留存证据至 `.wt-meta/release-qa/vX.Y.Z/evidence/`：
+     - **Tauri 2 首选（进程内零抢焦点、免 macOS TCC 录屏权限）**：通过 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 W3C WebDriver 端点（或仓库内置的鉴权 Trace Proxy + `mcp-tauri-automation` / 只读日志证据 MCP）在进程内驱动真实 DOM 交互、调用 `POST /session/:id/refresh`（或重启受测实例重连同一 `isolated-home`）验证状态持久化，并调用 `GET /session/:id/screenshot`（或 `/element/:id/screenshot`）从 `WKWebView` 内存直接导出渲染 PNG 截图（全程不移动物理鼠标、不弹窗索要 macOS 录屏权限），同时汇总前端错误计数与 Rust 结构化 JSONL `app_log` / `stderr` `panic` 计数写入 `telemetry`；**未接入该插件的存量原生 macOS / 旧版 Tauri 兜底**使用 macOS 无障碍树 + 窗口级静默捕获（`osascript` + `screencapture -x -o -l <CGWindowID>` 或 `Peekaboo` CLI/MCP）；**Web 应用**优先使用 `/ce-dogfood` 或 `/ce-test-browser`；**Electron** 使用 Playwright `_electron` / CDP；**后端/CLI** 落盘真实请求响应/终端快照回执 JSON。
+     - **每项 `PASS` 必须具备**：① `primary_evidence`（UI 类必为真实渲染 `.png` 截图）；② `persistence_evidence`（UI/有状态接口必须在**硬刷新页面、重启 `.app` 窗口或重查数据库后**采集独立持久化证据，严禁与主截图共用同一文件）；③ `boundary_check`（至少 1 次空值/非法输入边界验证不崩溃）；④ `telemetry` 零报错记录（`console_errors`、`uncaught_exceptions`、`unexpected_5xx`、`process_panics` 全为 `0`）。内部功能一律禁止跳过（仅真实第三方扫码/短信/硬件外设可按白名单申报 `SKIP_EXTERNAL` 并附拦截前截图与自动化契约测试）。
+   - 依次运行硬门禁与异构多模态验图：
+     `scripts/release-preflight.sh verify-evidence vX.Y.Z && scripts/release-preflight.sh judge vX.Y.Z`（若退出码为 `3` 属 CLI 瞬时限流，直接重试 `judge`）。
+
+5. **最多 3 轮带异构代码评审的自动修 Bug 自愈闭环**：
+   - 若实机测试、`verify-evidence` 或 `judge` 发现缺陷（且未触发退出码 `42`）：
+     1. 定位根因，在 `release/vX.Y.Z` 分支编写修复代码并**强制补写一条覆盖该缺陷的自动化回归测试**（若本次封版捕获了非平凡疑难缺陷需沉淀经验，须在 `git commit` 提审 `r1` 前调用 `/ce-compound mode:headless` 并执行根受保护文件防污守卫，严禁触碰 `AGENTS.md` / `CONCEPTS.md`），`git commit` 提交；
+     2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
+     3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（及 `verify-dmg`）重打最新真包，更新受影响项（含本次修复新增涉及的生产文件）与黄金主干的实机截图，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
+
+6. **受控分支感知打标（`trunk-first` vs `adaptive`）、`.dmg` 挂包转正与发完即焚清理**：
+   - **6A · 锁定 `TAG_TARGET_SHA`（自动适配 `TAG_POLICY=trunk-first` 受控主干打标门禁与常规双路径）**：
+     执行 `git fetch origin --tags` 读取最新远端主干 `LATEST_TRUNK_SHA="$(git rev-parse origin/<主干>)"`、`CANDIDATE_SHA="$(git rev-parse HEAD)"`，以及 `scope.json` 中的 `FREEZE_SHA`、`NOTES_START_TAG`、`TAG_POLICY` 与 `CI_CREATES_RELEASE`：
+     - **发版 PR 标签安全自检**：提交发版 PR 前核查 `git diff --name-only "$FREEZE_SHA" "$CANDIDATE_SHA"` 原则上不得包含 `Gate 1` 受保护路径；仅当尚未解耦的存量仓库被既有单测强制要求同步根 `AGENTS.md` 内的纯版本号行（经 `git diff "$FREEZE_SHA" "$CANDIDATE_SHA" -- AGENTS.md` 确认仅改动版本号字面量）时，方可同时附加 `--label "allow-governance-edit"`。
+     - **路径 A0（无清单仓库且零代码修改，`CANDIDATE_SHA == FREEZE_SHA`）**：无需提 PR，令 `TAG_TARGET_SHA="$FREEZE_SHA"`、`NEED_FORWARD_SYNC=0`。
+     - **路径 A1（`LATEST_TRUNK_SHA == FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`，或 `TAG_POLICY == trunk-first` 强制受控分支先合入再打标）**：
+       - **若 `TAG_POLICY == trunk-first`（仓库配有 `verify-release-ci.*` 等受控分支 CI 证据校验，严禁走路径 B 直接对 `release/vX.Y.Z` 推 Tag！）且期间主干已前进（`LATEST_TRUNK_SHA != FREEZE_SHA`）**：若主干新提交可纳入本版，先 `git rebase "origin/<主干>"` 并删除 `scope.json` 重跑第 2–4 步（重新 `init-matrix`、`record-build`、刷新新 `HEAD` 实机截图证据、`verify-evidence` 与 `judge`，确保截图时间戳与新 `HEAD` 构建印章严格自洽）；若主干已合入下个大版本不可混入的特性，则保持本地分支仍检出在 `release/vX.Y.Z` 不变，直接将候选提交推送/合入远端受控维护分支 `git push origin HEAD:refs/heads/release/X.Y`（满足 `^release/[0-9]+\.[0-9]+$`），等待该受控分支 `ci.yml` push 全绿后对其打标。
+       - 推送 `git push -u origin release/vX.Y.Z`，创建正式 PR（标题 `chore(release): vX.Y.Z`，按 `git diff --name-only "origin/<主干>...HEAD"` 精确填妥 `Declared File Bounds`，添加标签 `release-train`，若仅含版本号与发版文档变更（无封版期代码修复）则加 `skip-release-notes`），待 `governance-and-verify` 及仓库全部必过 PR 检查（含发版文档覆盖检查）绿灯后执行 `gh pr merge #<PR号> --squash` 并 `git push origin --delete release/vX.Y.Z 2>/dev/null || true`（保持当前 Worktree 本地 `HEAD` 不切回主干，切勿传 `--delete-branch`）；合并成功后 `git fetch origin`、校验 `git diff --quiet HEAD "origin/<主干>"` 确认字节树 100% 一致，**若 `TAG_POLICY == trunk-first` 还须轮询确认合入后 `origin/<主干>` 最新提交上的 `ci.yml` push 工作流跑绿**，随后令 `TAG_TARGET_SHA="$(git rev-parse origin/<主干>)"`、`NEED_FORWARD_SYNC=0`（仅在 `TAG_POLICY == adaptive` 且 `gh pr merge` 因最后一秒其他 Worktree 插队被拒止时，方可执行 `gh pr close #<PR号> 2>/dev/null || true` 转入路径 B）。
+     - **路径 B（仅限 `TAG_POLICY == adaptive` 且主干已有并行新功能合入，`LATEST_TRUNK_SHA != FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`）**：**绝不先合入主干再打标，也绝不在挂包转正前切分支覆盖本地构建产物**！先 `git push -u origin release/vX.Y.Z` 将纯净候选提交锚定至远端，令 `TAG_TARGET_SHA="$CANDIDATE_SHA"`、`NEED_FORWARD_SYNC=1`，立即进入 6B 完成打标与挂包发布。
+   - **6B · 单枚推送 Annotated Tag + 自适应协同远端 Tag Release 工作流 / 本地 Draft 挂包转正**：
+     1. 若 `vX.Y.Z` 含预发布后缀（`-rc.` / `-alpha.` / `-beta.`）则设 `PRERELEASE_FLAG="--prerelease"`，否则设为空；执行 `git tag -a vX.Y.Z "$TAG_TARGET_SHA" -m "Release vX.Y.Z"` 并单枚推送 `git push origin "refs/tags/vX.Y.Z"`（用本地认证身份唤醒远端所有 Tag 构建工作流）；
+     2. **分支一（`CI_CREATES_RELEASE == true`，如仓库自带 `desktop-release.yml` 在 Tag 推送后校验 CI 并自动创建 GitHub Release）**：**严禁在本地抢跑 `gh release create --draft` 与远端工作流撞车**！立即通过 `gh run list` / `gh run watch` 盯紧该 Tag 工作流及下游独立商业签名部署流跑绿并创建好 GitHub Release（**预发布防误标保护**：若 `vX.Y.Z` 含 `-alpha.` / `-beta.` / `-rc.`，立即核查 `gh release view vX.Y.Z --json isPrerelease -q .isPrerelease`，若远端工作流未自动置为 `true` 则立即执行 `gh release edit vX.Y.Z --prerelease=true` 防止预发布版误抢占 Latest 正式版自动更新通道）；待远端正式签名 `.dmg`（含多区域/通用包及 `.sha256`）全部挂载至 Release 后，使用 `gh release download vX.Y.Z --pattern "*.dmg" --pattern "*.sha256" -D <临时目录>` 下载复核哈希并执行 `REQUIRE_STRICT_CODESIGN=1 scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg>` 完成二次验签与 `Gate R6` 二进制验毒，将 `.wt-meta/release-qa/vX.Y.Z/SHA256SUMS.txt` 补传至该 Release；
+     3. **分支二（`CI_CREATES_RELEASE == false`，标准本地受控草稿挂包流）**：执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z" --notes "$(cat .wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md)"`；上传本地已验签产物与 `SHA256SUMS.txt`（若有独立远端签名流则待其产出后下载执行 `REQUIRE_STRICT_CODESIGN=1 verify-dmg` 二次验签与 `Gate R6` 验毒后再 `--clobber` 上传），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+   - **6C · 路径 B 主干前向回流同步与发完即焚清理**：
+     - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干后执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。
+     - 若开启了 `--freeze-main` 则执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干；输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）。
+~~~~
+
+#### 3.4 生成封账型评审宪章 `REVIEW.md`
+
+~~~~markdown
+# REVIEW.md — 异构对抗代码评审宪章（分层契约深审、封账滚动合入与实机发版版 v3.3）
+
+所有代码评审与发版多模态验图必须由**与生成方不同的模型家族（Generator != Reviewer / Judge）**在只读权限下执行。忽略锁文件与自动生成物，严格遵守以下收敛铁律：
+
+## 一、 阻断阈值与封账单调收敛协议（严禁多轮拉锯与移动球门）
+1. **仅限 P0 / P1 确凿缺陷阻断（禁绝吹毛求疵）**：
+   - **允许打回（`CHANGES_REQUESTED`）的唯一条件**：存在可复现的崩溃/空指针/越界、核心状态机或业务逻辑错误、并发竞态/死锁/事务漏回滚、鉴权绕过/注入/密钥泄露、越界修改禁改路径、**堆叠栈单层独立先合入主干会导致主干编译失败或功能损坏**、重构破坏外部可观测行为等价、或核心逻辑变更缺失自动化测试（含删改弱化既有断言、布尔/可空开关缺失反向分支测试）。
+   - **严禁打回的 P2 / P3 事项**：变量/函数命名偏好、拆小函数或目录审美、注释风格、假想的未来扩展性需求、以及已被 Linter 覆盖的格式问题一律**禁止**作为阻断理由（仅可作为末尾非阻断备忘，判定仍须为 `APPROVED`）。
+2. **第 1 轮一次性封账（`R1` Sealed Ledger：常规代码上限 5 条，脊柱契约深审上限 8 条）**：
+   - 初审必须针对本层相对于父分支的净增量（`parent..HEAD`）一次性列出不超过 5 条 `[B1]..[B5]` P0/P1 阻断项（**脊柱契约深审模式上限为 8 条**：蓝图态 `[C1]..[C8]`、代码态 `[B1]..[B8]`），写明精确文件位置、触发故障机制与最小修复及单测标准，并在 `VERDICT` 前一行输出 `BLOCKER_COUNT: <N>`。
+3. **第 2 轮增量核销与单调收敛判别（`R2` Delta Verification & Monotonic Gate）**：
+   - 次轮复审**仅允许检视 `PRE_FIX_SHA..HEAD` 的修复增量补丁与第 1 轮封账账单**：逐项标明 `- [Bi]: RESOLVED` 或 `- [Bi]: UNRESOLVED`，并在 `VERDICT` 前输出 `UNRESOLVED_COUNT`、`NEW_REGRESSIONS` 与 `ESCALATION_REASON`（`NONE` 或 `ARCH_CONTRACT_CONFLICT`）。
+   - **严禁在第 2 轮对第 1 轮未报错的未改动代码追加新挑刺！** 若账单呈单调收敛（残余数下降，或单一条目已提交实质代码仅剩局部边界/测试收口且零新增回归）且非契约冲突，自动解锁 `R3` 静默收口；若发散、纯申诉驳回或触及公共契约冲突，立即触发退出码 `42` 熔断交人类裁决。
+4. **第 3 轮封账尾项终审收口（`R3` Final Sealed Tail Verification）**：
+   - **所有在 `R2` 中已判定 `RESOLVED` 的条目永久销号免追诉，严禁翻案重审！** `R3` 仅核查 `R2` 残留的尾项及收口补丁本身是否闭环；若 `R3` 仍未通过，立即触发退出码 `42` 硬熔断转交人类 30 秒拍板（人类指示继续修补时使用 `continue-sealed --human-approved` 保封账续审，避免 `reset` 重开盲审）。
+
+## 二、 专项必查红线
+1. **范围与混装检查**：严禁越出 `Declared File Bounds` 修改无关业务模块（随当前单同车新增/更新的常规 `docs/solutions/**/*.md` 疑难经验沉淀属合法伴生文档，仅核查其未泄露真实凭据且与代码修复一致，不得判为越界混装；但严禁常规业务 PR 修改根 `AGENTS.md` / `CLAUDE.md` / `REVIEW.md` 或新建根 `CONCEPTS.md`）；严禁在业务功能层混入大面积格式化或目录搬迁。
+2. **Bug Fix（含封版自愈修复）先红后绿校验**：必须包含能稳定复现原缺陷的回归测试（若撤销本次业务修复代码，该测试必须必定失败），且修复上游根因而非下游吞异常。
+3. **Refactor 100% 行为等价差分审计**：重构单必须逐项保持空值/默认值、异常类型/错误码、调用与事件时序、事务边界及数值精度 100% 外部等价（发现历史老 Bug 仅允许保留原行为并加 `TODO` 注释，严禁同单顺手修 Bug）；阶段 0 锁定的表征测试文件必须零修改、零删除、零改名禁用；`git mv` 必须与逻辑修改拆为独立 PR。
+4. **测试驱动插件生产零污染红线**：桌面端/服务端实机自动化测试钩子（如 `tauri-plugin-wdio-webdriver`、`TAURI_WEBDRIVER_PORT` 或 Mock Auth）必须严格置于 `optional = true` 与非默认 Feature（如 `#[cfg(feature = "isolated-test")]`）条件编译隔离之下，严禁混入 `default` features 或正式发布包。
+5. **`contract-spine` 与 `Wave 0 / Wave 1` 脊柱契约六维深审红线（严禁空壳接口免测放水）**：
+   凡评审跨模块契约蓝图（`contract-spec`）或共享契约/Schema/Migration/IPC 代码 PR（`contract-r1` 或命中契约路径自动升档），**严禁因“仅含接口定义 / `TODO(stub)` 无运行时崩溃”而轻率放行**，必须逐项严审以下 6 条地基红线（任一缺失均按 P0/P1 打回）：
+   - **① 多 Worktree 物理正交与防合并冲突接缝**：各并行子域实现文件与注册机制必须物理隔离，严禁让多个子域同时高频修改同一个中心巨型 `enum`、`match` 分发器或中心路由表而未预留模块化分片接缝；
+   - **② 业务不变量与双态开关强类型收口（Parse, Don't Validate）**：前缀剥离、ID 格式规范化、单位/时区/精度、三态空值（未传 / `null` / 空串）及状态机跃迁必须在契约层收口为唯一强类型（Newtype）或单一受控解析入口，严禁把“裸原始类型 + 布尔配置开关”裸露给下游多处重复手写分支；
+   - **③ 前后向线级兼容与 Expand-Contract 演进**：跨进程/前后端序列化命名（`camelCase` / `snake_case`）、缺省值（如 `serde(default)`）、未知枚举变体兜底必须向后兼容；DB Migration 严禁无默认值直接加 `NOT NULL` 列或执行锁表破坏性删改；
+   - **④ 错误模型、幂等、取消超时与并发所有权**：显式区分可重试瞬态错误与不可重试终态错误码，写操作定义跨边界幂等键或乐观锁版本号（`revision` / CAS），明确异步取消与锁持有边界（禁跨 I/O 持锁）；
+   - **⑤ 契约黄金单测硬门槛（废除“纯接口免测”）**：任何非纯文档的契约代码 PR **必须自带可运行的序列化往返黄金快照单测、旧版缺省报文反序列化兼容单测、契约强类型正反双态单测或 Migration 实跑校验**（且严禁用 `#[ignore]` / `.skip` 空壳糊弄）；
+   - **⑥ 未完成能力零外泄围栏**：所有 `TODO(stub)` 桩代码与未完入口必须严密收束在默认 `false` 的 Feature Flag 围栏内，确保主干随时可安全封版。
+~~~~
+
+#### 3.5 生成 `docs/agent-playbooks/` 下的 5 份战术手册与 `docs/solutions/.gitkeep`
+
+创建 `docs/solutions/.gitkeep` 空文件，并落盘以下 5 份按需加载手册：
+
+1. **`docs/agent-playbooks/01-daily-feature-and-bugfix.md`**：
+
+~~~~markdown
+# 01 · 常规并行功能开发与分级 Bug 修复 SOP
+
+## 一、 常规多 Agent 并行 Feature（契约先行 + 本地封账 + 自动合入）
+1. **Step 0 脊柱契约先行（强制六维深审 + 契约黄金单测）**：2–3 个 Worktree 并行开发同一特性的不同切面时，先独立提交 50–150 行 `contract-spine` PR（冻结共享接口/强类型不变量/DB 表结构 + 默认关闭的 Feature Flag + **序列化往返与缺省兼容黄金单测**），本地跑通 `scripts/local-peer-review.sh contract-r1` 六维契约深审，挂载 `--label "contract-spine"` 并走 `posture:stack-ready` 由人类终审确认后先合入主干（严禁把契约修改混入普通 `feat` 栈静默自动合入）。
+2. **Step 1 外部建树与一句话启动**：按客户端拉起外部 Worktree（Cursor/VS Code 用 `wt switch -c feat/<issue>-<slug> --no-cd -x cursor -- .`；终端 CLI 用 `wt switch -c feat/<issue>-<slug> -x agy` 或 `-x claude`；Antigravity 桌面端先 `wt switch -c feat/<issue>-<slug> --no-cd` 再从 Projects 打开新目录），直接输入业务需求（或 `/ship-stack <需求>`），自动完成 `local-peer-review.sh plan` 微审、双态单测自检 TDD 与 `local-peer-review.sh r1/r2(/r3)` 零请示本地封账收敛。
+3. **Step 2 推云端绿灯自动合入**：单层需求（`<= 250` 行）直接 `gh pr create` + `/ce-babysit-pr #<PR号> mode:pipeline` 盯绿后 `gh pr merge --squash`；多层需求（`>= 2` 层）通过 `gh stack submit --auto --open` + `gh stack bottom` + `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline` 级联滚动入主干，随后 `wt remove` 回收工作树。
+
+## 二、 Bug Fix 反转流程与三级分流（Red-Test First）
+1. **四步铁律**（Superpowers `systematic-debugging`）：① 定位根因调用链 → ② 先写稳定复现红灯单测 → ③ 写最小修复变绿 → ④ 零顺手重构。
+2. **三级分流**：
+   - **P0 线上紧急止血（`< 30 行`）**：声明 `quick fix, skip brainstorming`，最小止血 + 1 个回归单测快审合入；若需沉淀根因，直接随止血单封账前跑 `/ce-compound mode:headless`（配受保护文件防污守卫）同车带入 `docs/solutions/`，或并入紧随其后的加固 PR，严禁在合入后为改 `AGENTS.md` 单开文档 PR。
+   - **常规局部缺陷（`< 100 行`）**：免写 Plan 文档，走“红灯复现 → 最小修复 → `local-peer-review.sh r1` → 单 PR 绿灯自动合入”。
+   - **跨模块架构缺陷（改共享契约或 `> 200 行`）**：升级拆分为“主干向后兼容契约补丁 PR（人工确认） + 业务修复 PR（自动合入）”。
+~~~~
+
+2. **`docs/agent-playbooks/02-large-module-waves.md`**：
+
+~~~~markdown
+# 02 · 几千至上万行大型新模块：四波次推进与 `gh stack` 全自动滚动排水规范
+
+## 一、 四波次（Wave 0–3）标准推进流
+1. **Wave 0 · 架构蓝图与脊柱契约封账深审（0 行业务代码，严禁用 30s 微审替代）**：在 `docs/specs/<module>/design.md` 划分 2–3 个目录完全互斥的子域、强类型不变量、错误/幂等模型与契约测试清单，运行 **`scripts/local-peer-review.sh contract-spec docs/specs/<module>/design.md`**（自动挂载 `docs/PROJECT_CONTEXT.md` 与存量接口上下文；若有待修项则修订后跑 `contract-spec-r2` 逐条销号直至签发 `SPEC_APPROVED` 印章），再交人类架构拍板。
+2. **Wave 1 · 行走骨架、契约黄金单测与可编译 Stub 先行（200–400 行入主干）**：一次性提交目录骨架、跨子域全部强类型接口、DB Migration、默认 `false` 的 Feature Flag、带 `TODO(stub)` 标记的可编译 Stub 类以及**序列化往返/缺省兼容黄金单测与 Migration 校验测试**；运行 **`scripts/local-peer-review.sh contract-r1`** 完成六维契约深审，挂 `--label "contract-spine"` 走 `posture:stack-ready` 经人类确认合入主干（`TODO(stub)` 未拔除前发版 `release-preflight.sh` 会自动阻断防半截工程外泄）。
+3. **Wave 2 · 多 Worktree 子域并行 × `/ship-stack` 自动滚动排水（消化 80% 代码）**：
+   - 每个外部 Worktree 负责一个独立子域，直接运行 `/ship-stack 实现 <子域名>（遵循 docs/specs/<module>/design.md）`：
+     - 本地通过 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` + `gh stack add` 逐层完成 TDD（开关隔离下每层上限 300–450 行）并对上一层父分支跑通 `local-peer-review.sh r1` 封账。
+     - 全栈本地 `APPROVED` 后 `gh stack submit --auto --open` 提正式 Open PR 并填妥每层 `Declared File Bounds`，执行 `gh stack bottom` 跳回栈底后自动调用 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 绿灯合入栈底 + `gh stack sync` 级联变基重推上层，一路滚入 `main`。
+4. **Wave 3 · 拔桩联调与开闸**：单开联调 Worktree 将 `TODO(stub)` 替换为真实实现并跑通 E2E 测试，最后提独立配置微单开启 Feature Flag。
+
+## 二、 防崩盘护栏
+1. **20 行向后兼容插队契约补丁**：中途缺接口字段必须单提 `< 20 行` 向后兼容（带默认值/可选语义 + 序列化兼容单测）的 `contract-spine` 小 PR，跑通 `contract-r1` 并挂 `contract-spine` 标签经人类确认先入主干，各 Worktree 执行 `gh stack sync` 同步。
+2. **每 2 层强制 `/clear` 重置编码上下文**：编码阶段每完成 2 个 Stack 层清空一次对话上下文，从 `design.md` 与 Git 状态干净接力。
+~~~~
+
+3. **`docs/agent-playbooks/03-large-refactoring.md`**：
+
+~~~~markdown
+# 03 · 几千至上万行存量模块重构：五步先扩后缩演进规范
+
+## 一、 五阶段不断流重构流水线（先锁、再扩、后迁、终删）
+1. **阶段 0 · 表征测试与黄金快照锁定（0 行业务重构）**：先为老模块补齐表征测试（Characterization Tests）合入主干，固化包含历史怪癖在内的全部真实输入输出。
+2. **阶段 1 · 植入抽象接缝或适配桥（Expand 起点）**：100–200 行小 PR 植入 Facade 或新旧签名转发层，100% 流量仍走旧实现。
+3. **阶段 2 · 并行构建新核与影子双跑（Shadow 模式）**：平级 Worktree 并行编写新核并通过 `posture:stack-land mode:pipeline` 滚动合入主干；开启异步影子双跑比对直至差异归零。
+4. **阶段 3 · 调用点迁移**：80% 机械替换用 `ast-grep` / `jscodeshift` 单提 `mechanical-codemod` PR；20% 复杂语义按互斥目录派多 Worktree 并行改写。
+5. **阶段 4 · 切流与整包删除（Contract 收尾）**：100% 切流稳定后，提纯删除 PR 清理 `Legacy*` 旧代码与临时开关。
+
+## 二、 重构期四条铁血纪律
+1. **严禁重构与改业务/修老 Bug 同单**：外部行为必须 100% 等价；发现历史老 Bug 仅保留原行为并标 `// TODO(issue): legacy behavior preserved`。
+2. **存量测试 CI 只读锁**：`refactor-pure` / `refactor` PR 严禁修改、删除或改名禁用既有测试文件（CI Gate 3 硬拦截）。
+3. **移动与修改物理拆单**：`git mv` 文件搬迁必须单独提第 1 个 PR（含测试目录时由人工核准加 `allow-test-edit` 标签），合入后再提第 2 个 PR 改内部逻辑。
+4. **本地封账强制核对等价性**：`local-peer-review.sh r1` 严格按 `REVIEW.md` 核查空值、异常、时序、事务与精度等价。
+~~~~
+
+4. **`docs/agent-playbooks/04-pr-governance-and-rework.md`**：
+
+~~~~markdown
+# 04 · 左移封账单调收敛、`posture:stack-land` 自动级联合入与防雪崩熔断 SOP
+
+## 一、 四道自动化防线与状态机流转
+1. **Gate 0 · 分层前置审查（单域 30s 微审 vs 跨模块 `contract-spec` 六维封账深审）**：常规单域任务跑 `scripts/local-peer-review.sh plan <plan.md>`；跨 Worktree 架构蓝图（`docs/specs/<module>/design.md`）强制跑 `scripts/local-peer-review.sh contract-spec <design.md>`（及 `contract-spec-r2`）挂载仓库上下文拿 `SPEC_APPROVED` 印章，未拿章前代码 `r1` 硬拒收。
+2. **Gate 1 · 本地异构封账单调收敛（常规 5 条 vs 脊柱契约六维深审 8 条）**：常规层跑 `local-peer-review.sh r1 <父分支>`，脊柱契约层跑 `contract-r1`（或触碰契约/Schema/IPC 路径自动升档，强制校验序列化黄金单测）；需修补则独立 commit（同提交绑定回归单测）后跑 `r2` 仅审增量补丁；若账单单调收敛剩局部边界或单测尾项，自动静默进入封账态 `r3` 免重置收口（补单测与确定性修复全程零请示；CLI 限流退出码 `3` 免扣轮次）；仅在发散死锁、纯申诉驳回、契约冲突或 `r3` 满轮未过时返回退出码 `42` 交人类 30 秒拍板（人工放行续修用 `continue-sealed --human-approved`，严禁 Agent 擅自调用或 `reset`）。
+3. **Gate 2 · 云端 `Gate 4b` 契约防夹带与双挡位自动排水**：触碰共享契约/Schema/IPC 路径的 PR 由 CI `Gate 4b` 强校验 `contract-spine` 标签并走 `posture:stack-ready` 停绿灯等人类拍板；常规业务变更自动排水：
+   - **`>= 2` 层受管栈**：`gh stack submit --auto --open` 创建正式 Open PR 栈，补充各层 `Declared File Bounds`，执行 `gh stack bottom` 回到栈底分支后启动 `/ce-babysit-pr #<栈底PR_1> posture:stack-land mode:pipeline`——绿灯即自动执行 `gh stack merge #<PR_1> --yes --squash` + `gh stack sync --prune` 级联 Rebase 上层并重推，循环直至全栈落入 `main`。
+   - **单层独立 PR**：`/ce-babysit-pr #<PR> mode:pipeline` 盯修至 CI 绿灯稳态后执行 `gh pr merge #<PR> --squash`。
+4. **Gate 3 · 防雪崩急停保险丝**：若触发 CI 门禁红灯无法自愈或 `gh stack sync` 撞上并行冲突，服务端 Ruleset 物理拒止合入并挂起 `escalate:human` 标签，绝不污染 `main`。整栈合入后运行 `gh stack sync --prune`，并在主仓库 `git pull --ff-only` 与 `wt remove <起始分支>` 回收槽位。
+~~~~
+
+5. **`docs/agent-playbooks/05-release-and-versioning.md`**：
+
+~~~~markdown
+# 05 · 瞬态快照封版、四维完备性实机「一图一测」与 `.dmg`/二进制不可变发布 SOP
+
+## 一、 封版隔离原则：锁 `FREEZE_SHA` 不锁 `main`，发完即焚
+1. **统一基于最新 `origin/<主干>` 拉起外部发版 Worktree**：每次发版必须先 `git fetch origin` 并显式传 `--base origin/<主干>` 拉起 `release/vX.Y.Z` 外部 Worktree（`init-matrix` 首次运行会自动拦截落后于远端主干的过期本地分支）。日常无需锁死 `main`，其他 Worktree 照常合入下一版新功能，物理隔绝未测代码窜入当前安装包（特殊重大版本可传 `--freeze-main` 临时开启 `RELEASE_FREEZE_TAG` 软门禁）。
+2. **先对齐全量多清单版本号再打真包**：`scripts/release-preflight.sh sync-version vX.Y.Z` 自动原子对齐 `package.json`（及 `package-lock.json` 双根版本字段）、`Cargo.toml`（独立虚拟 Workspace 版本自动免误伤跳过）与 `Cargo.lock` 本地包版本、`src-tauri/Cargo.toml`、`tauri.conf.json` 及携带版本号的多区域变体配置 `tauri.*.conf.json`、`pyproject.toml`（纯 Go/脚本无清单仓库自动走 `tag_only` 模式），确保编译出的 `.dmg` `Info.plist` 与二进制内嵌版本号 100% 匹配目标 Tag。
+
+## 二、 四维完备性「一图一测」硬门禁（缺一不可）
+1. **SemVer 分层增量基线与零孤儿文件追溯（`refs/tags/` 全引用消歧）**：`docs/GOLDEN_JOURNEYS.md` 常驻 `S01..` 黄金主干必测；预发布版（`-alpha`/`-beta`/`-rc`）自动锚定上一任意有效标签为 `DIFF_BASE_TAG`（仅追溯净增量生产文件），跨多轮 RC 晋升正式版自动启用 `rc_promoted_delta`（实机增量锚定同序列最近 `-rc.N`、Release Notes 与 `Gate R2` 残桩扫描仍覆盖 `LAST_STABLE_TAG..HEAD` 全周期，亦支持 `--full-since-stable` 或 `--base-tag`），确保 `DIFF_BASE_TAG..HEAD` 零孤儿改动文件。
+2. **纵向持久化重载与边界验证**：UI 与有状态功能除主交互截图外，必须在硬刷新页面、重启 `.app` 或回读数据库后采集独立的 `persistence_evidence`，并记录至少 1 项空值/非法输入 `boundary_check`。
+3. **图像像素熵与零报错遥测**：`verify-evidence` 纯标准库校验 PNG 尺寸、压缩信息熵（拦截纯白/纯黑空壳图）、跨功能 SHA-256 去重、时间戳晚于 `record-build`，且 `console_errors / uncaught_exceptions / unexpected_5xx / process_panics` 必须全为 `0`。
+4. **异构多模态裁判终审与 3 轮自愈**：`judge` 自动调用另一模型家族看图核验；发现缺陷则在 `release/vX.Y.Z` 内补回归测试修 Bug、跑通 `local-peer-review.sh r1/r2(/r3)` 封账收敛后重打真包复测（满 3 轮未愈返回码 `42` 熔断）。
+
+## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与 `.dmg` 挂包转正
+- **`TAG_POLICY=trunk-first`（配有 `verify-release-ci.*` 等受控主干/维护分支 CI 校验的仓库）**：**严禁对 `release/vX.Y.Z` 直接推 Tag**；常规与预发布一律经 `release-train` PR 先合入主干（或 `release/X.Y` 维护分支）并等待受控分支 `ci.yml` push 全绿后再打 Annotated Tag。
+- **`TAG_POLICY=adaptive`（通用仓库）**：主干未漂移时先合入主干再打标；主干已进下一版新功能时直接对实机泡通的 `release/vX.Y.Z` 打标发纯净包，随后自动提 `release-train` + `skip-release-notes` 回流 PR。
+- **发布协同顺序**：单枚推送 `git push origin refs/tags/vX.Y.Z`；若 `CI_CREATES_RELEASE=true`（远端 Tag 工作流自动建 Release）则盯绿远端工作流与签名部署流并下载 `.dmg` 完成 `REQUIRE_STRICT_CODESIGN=1 verify-dmg` 复验；否则本地 `gh release create --verify-tag --draft --generate-notes --notes-start-tag <NOTES_START_TAG>` 挂齐资产后 `--draft=false` 公开。
+
+## 四、 Tauri 2 桌面端零抢焦点、免 TCC 权限实机「一图一测」标准底座（`isolated-test` + `tauri-plugin-wdio-webdriver`）
+
+针对 Tauri 2 桌面应用，**严禁在正式发布包中残留测试后门，也无需依赖易抢占鼠标焦点且触发 macOS「屏幕录制 / 辅助功能」TCC 授权弹窗的系统级截屏**，标准采用以下**编译期双轨隔离 + 进程内 W3C WebDriver 内存导出截图与双端 JSONL 遥测**方案：
+
+1. **编译期物理隔离（生产 `.dmg` 0 字节污染，`verify-dmg` `Gate R6` 二进制自动验毒）**：
+   在 `src-tauri/Cargo.toml` 中将 `tauri-plugin-wdio-webdriver` 声明为 `optional = true`（该插件 `permissions/default.toml` 为空，不授予前端任何额外 Tauri IPC 权限，亦无需开启 `withGlobalTauri`），仅挂入非默认的 `isolated-test` feature：
+   ```toml
+   [dependencies]
+   tauri = { version = "2", features = ["image-png"] }
+   tauri-plugin-single-instance = "2"
+   tauri-plugin-wdio-webdriver = { version = "1.5.1", optional = true }
+
+   [features]
+   default = []
+   isolated-test = ["dep:tauri-plugin-wdio-webdriver"]
+   ```
+   - **生产真包轨道**：`RELEASE_BUILD_CMD`（如 `pnpm tauri build --bundles dmg`）**绝不启用** `isolated-test`，`verify-dmg` 会自动扫描 `Contents/MacOS/*` 二进制，一旦检出 `TAURI_WEBDRIVER_PORT` 或 `tauri_plugin_wdio_webdriver` 符号即触发 `Gate R6` 硬阻断。
+   - **实机验图轨道（严格后置，防覆盖裸二进制）**：**必须先完成纯净生产打包与 `verify-dmg` 哈希封存**，随后再针对同一 `HEAD` SHA 执行 `pnpm tauri build --no-bundle --features isolated-test --config '{"identifier":"<prod.id>.verify.<tag_slug>"}'` 编译挂载生产前端静态产物的受测二进制（严禁用 `dev` 模式 HMR 顶替，且严禁将后编译的 `target/release/<bin>` 裸二进制当作生产发布物上传），完成全套交互与截图取证。
+
+2. **Rust 侧显式动态端口注入与 Fail-Closed 门禁（禁用默认固定 `4445` 端口防多 Worktree 串线）**：
+   在 `src-tauri/src/verify_webdriver.rs`（仅 `#[cfg(feature = "isolated-test")]` 编译）中强制从环境变量 `TAURI_WEBDRIVER_PORT` 解析 `1..=65535` 端口并调用 `init_with_port(port)`，缺失或非法时直接报错退出，**绝不回退**插件默认 `4445` 端口：
+   ```rust
+   #[cfg(feature = "isolated-test")]
+   pub fn register<R: tauri::Runtime>(app: &mut tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
+       let raw = std::env::var(tauri_plugin_wdio_webdriver::PORT_ENV_VAR)
+           .map_err(|_| "isolated-test requires explicit TAURI_WEBDRIVER_PORT")?;
+       let port: u16 = raw.trim().parse()
+           .map_err(|_| format!("invalid TAURI_WEBDRIVER_PORT: {raw}"))?;
+       if port == 0 {
+           return Err("TAURI_WEBDRIVER_PORT must be in 1..=65535".into());
+       }
+       app.plugin(tauri_plugin_wdio_webdriver::init_with_port(port))?;
+       Ok(())
+   }
+   ```
+
+3. **运行时三隔离启动协议（防 `single-instance` 秒退与宿主机真实数据污染）**：
+   - **动态回环端口预留与 `/status` 探活**：启动前先在 `127.0.0.1:0` 绑定临时端口获取空闲端口号传入 `TAURI_WEBDRIVER_PORT`，拉起受测进程后轮询 `GET http://127.0.0.1:<port>/status` 直至返回 JSON `value.ready === true`。
+   - **编译期动态覆写 `identifier` 破解单实例锁**：Tauri 2 的 `tauri::generate_context!()` 在**编译期**将 `identifier` 静态烘焙进二进制（已编译产物运行时不解析 `--config` 参数），且 `tauri-plugin-single-instance` 在 macOS 上通过 `/tmp/{identifier}_si.sock` 判重——若宿主机正开着正式版 App，同 ID 受测进程会静默退出 `0`；因此编译受测二进制时必须通过 Tauri CLI `--config '{"identifier":"<prod.id>.verify.<tag_slug>"}'`（或编译环境变量 `TAURI_CONFIG`）注入独立 Bundle ID。
+   - **沙箱 `HOME` 与测试钥匙串隔离**：将受测进程 `HOME` 指向 `.wt-meta/release-qa/vX.Y.Z/isolated-home`（隔离本地 SQLite/配置目录），系统 Keychain 访问在 `isolated-test` 下自动切换独立测试 service 前缀。
+
+4. **进程内免权限截图、硬刷新持久化、双端 JSONL 遥测与可选鉴权 MCP 封装**：
+   - **零抢焦点截图与持久化取证**：通过 W3C WebDriver 标准端点驱动真实 DOM 点击与输入，调用 `POST /session/:id/refresh`（或重启受测进程重连同一 `isolated-home`）验证状态持久化，并调用 `GET /session/:id/screenshot`（或 `/session/:id/element/:eid/screenshot`）直接从进程内 `WKWebView` 渲染缓冲区导出 PNG 落盘至 `.wt-meta/release-qa/vX.Y.Z/evidence/*.png`——**后台静默执行、不移动物理鼠标、不弹窗索要 macOS 录屏权限**。
+   - **前后端双端遥测归零**：通过 `/session/:id/execute/sync` 读取前端注入的 `console.error` / `uncaught_exceptions` 计数器，同时解析受测实例写入 `isolated-home` 的 Rust 结构化 JSONL `app_log`（统计 `ERROR` 条数）与进程 `stderr` `panic` 计数，如实填入 `matrix.json` 的 `telemetry`。
+   - **可选本地鉴权 Trace Proxy + 双 MCP 进阶封装**：大型 Tauri 项目可在随机 `127.0.0.1:0` 端口前置一层白名单 W3C Trace Proxy（校验 `0600` 连接文件中的随机 Token + `timingSafeEqual`，自动记录 `trace.jsonl`），向上挂载受控版 `mcp-tauri-automation`（禁用不受控 `launch_app` 与 `execute_tauri_command`，锁定 `screenshotDir`）与只读日志证据 MCP（`read_backend_log` / `get_trace` / `get_scenario_evidence`），供编码与验图 Agent 直接以结构化 MCP 工具走查取证。
+
+5. **远端独立商业签名仓兼容（Apple `.p12` 私钥零本地落地）**：
+   若团队将 Apple Developer `.p12` 证书与公证凭据隔离存放在独立私有部署仓 CI 的临时 Keychain 中：本地第 3 步先用无私钥纯净生产构建 + `isolated-test` 完成全套四维一图一测；第 6B 步推送 Tag 触发远端签名流水线产出正式通用 `.dmg` 与 `.sha256` 后，将其下载至本地临时目录执行 `shasum -a 256 -c` 与 `REQUIRE_STRICT_CODESIGN=1 scripts/release-preflight.sh verify-dmg vX.Y.Z <signed.dmg>`（双重核验商业签名有效、`Info.plist` 版本一致且无测试插件符号残留），通过后再执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+~~~~
+
+### 阶段 4：由 Initializer Agent 全自动装配 CI 门禁、Release 配置、创建标签、提基建 PR 与双 Ruleset 锁仓
+
+#### 4.1 生成 `.github/PULL_REQUEST_TEMPLATE.md`、`.github/release.yml` 与 `.github/CODEOWNERS`
+
+生成 `.github/PULL_REQUEST_TEMPLATE.md`：
+
+~~~~markdown
+## 变更摘要（首行使用祈使句简述核心目的）
+
+
+## 变更分类与左移评审凭证
+- 关联 Issue / Spec 路径：Closes #
+- 变更类型（保留唯一适用项）：`feat`
+  <!-- 可选值: feat | bugfix | refactor-pure | contract-spine | mechanical-codemod | hotfix | release -->
+- 编码模型 vs 本地异构评审模型：`<!-- 例如 Generator: Claude -> Local Reviewer: Codex (R1/R2/R3 Approved) -->`
+
+## 声明修改边界（Declared File Bounds）
+```text
+# 取消下方注释并列出本 PR 允许修改的目录或精确文件路径（每行一个）：
+# src/orders/
+# tests/orders/
+```
+
+## 本地左移封账与滚动合入自检清单
+- [ ] 核心手写业务逻辑新增在 250 行以内（受开关隔离新子域上限 400 行），且本层单独合入主干可正常编译并通过全量测试
+- [ ] 已在本地通过 `scripts/local-peer-review.sh` 异构封账评审（`APPROVED` 快照 SHA）：`________`
+- [ ] 若为 `bugfix`：已包含稳定复现原缺陷的回归测试（撤销修复代码该测试必败）
+- [ ] 若为 `refactor-pure`：外部可观测行为 100% 等价，且未修改、重命名或删除既有测试文件
+- [ ] 若为 `contract-spine`（或触碰共享 Schema / Migration / Proto / OpenAPI / Tauri IPC 权限）：已通过 `contract-r1` 六维契约深审、补齐序列化往返与缺省兼容黄金单测，并挂载 `contract-spine` 标签走 `posture:stack-ready` 交人类拍板
+~~~~
+
+生成 `.github/release.yml`（使 `gh release create --generate-notes` 自动剔除基建治理、发版回流同步与机器人噪音，并按破坏性变更 / 新特性 / 修复结构化分组）：
+
+```yaml
+# .github/release.yml — GitHub 官方自动生成 Release Notes 分组与去噪配置
+changelog:
+  exclude:
+    labels:
+      - allow-governance-edit
+      - skip-release-notes
+      - mechanical-codemod
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: "Breaking Changes"
+      labels:
+        - breaking-change
+        - contract-spine
+    - title: "New Features"
+      labels:
+        - feat
+        - enhancement
+    - title: "Bug Fixes"
+      labels:
+        - bugfix
+        - fix
+        - hotfix
+        - release-train
+    - title: "Other Improvements"
+      labels:
+        - "*"
+```
+
+若尚无 `.github/CODEOWNERS`（或在其末尾幂等追加治理与发版保护项），填入探测到的仓库所有者 GitHub 用户名：
+
+```text
+/.github/                         @<填入仓库所有者GitHub用户名>
+/.config/wt.toml                  @<填入仓库所有者GitHub用户名>
+/.worktreeinclude                 @<填入仓库所有者GitHub用户名>
+/.contract-paths                  @<填入仓库所有者GitHub用户名>
+/.agents/skills/ship-stack/       @<填入仓库所有者GitHub用户名>
+/.agents/skills/ship-release/     @<填入仓库所有者GitHub用户名>
+/.claude/commands/ship-stack.md   @<填入仓库所有者GitHub用户名>
+/.claude/commands/ship-release.md @<填入仓库所有者GitHub用户名>
+/AGENTS.md                        @<填入仓库所有者GitHub用户名>
+/CLAUDE.md                        @<填入仓库所有者GitHub用户名>
+/REVIEW.md                        @<填入仓库所有者GitHub用户名>
+/CONCEPTS.md                      @<填入仓库所有者GitHub用户名>
+/scripts/local-peer-review.sh     @<填入仓库所有者GitHub用户名>
+/scripts/release-preflight.sh     @<填入仓库所有者GitHub用户名>
+```
+
+#### 4.2 生成 `.github/workflows/agent-pr-gate.yml`（老项目与原 CI 并存，不删改原 CI）
+
+```yaml
+name: Agent PR Governance Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+  merge_group:
+
+concurrency:
+  group: agent-pr-gate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  governance-and-verify:
+    name: governance-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history for merge-base diffing
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve True Merge-Base and Head SHAs
+        id: shas
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git fetch origin "$PR_BASE" --quiet 2>/dev/null || git fetch origin "$BASE_REF" --quiet || true
+            fi
+            if ! git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
+              git fetch origin "$PR_HEAD" --quiet 2>/dev/null || true
+            fi
+            if git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              BASE_CANDIDATE="$PR_BASE"
+            else
+              git fetch origin "$BASE_REF" --quiet || true
+              BASE_CANDIDATE="origin/${BASE_REF}"
+            fi
+            MBASE="$(git merge-base "$BASE_CANDIDATE" "$PR_HEAD" 2>/dev/null || git rev-parse "$BASE_CANDIDATE")"
+            echo "base=${MBASE}" >> "$GITHUB_OUTPUT"
+            echo "head=${PR_HEAD}" >> "$GITHUB_OUTPUT"
+          else
+            if ! git cat-file -e "${MG_BASE}^{commit}" 2>/dev/null; then
+              git fetch origin "$MG_BASE" --quiet 2>/dev/null || true
+            fi
+            if ! git cat-file -e "${MG_HEAD}^{commit}" 2>/dev/null; then
+              git fetch origin "$MG_HEAD" --quiet 2>/dev/null || true
+            fi
+            echo "base=${MG_BASE}" >> "$GITHUB_OUTPUT"
+            echo "head=${MG_HEAD}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gate 0 — Optional Release Freeze Soft Lock (Active Only When RELEASE_FREEZE_TAG Is Set)
+        if: github.event_name == 'pull_request'
+        env:
+          FREEZE_TAG: ${{ vars.RELEASE_FREEZE_TAG }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [[ -n "$FREEZE_TAG" ]] && [[ "$BASE_REF" == "$DEFAULT_BRANCH" ]]; then
+            if ! grep -Eq '"(release-train|allow-governance-edit)"' <<< "$PR_LABELS"; then
+              echo "::error::主干当前处于显式封版软锁定期 (${FREEZE_TAG})，仅放行携带 release-train 或 allow-governance-edit 标签的发版修复/回流 PR！封版完成后将自动解锁。"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 1 — Protected Governance, Built-in Skills and CI Path Guard
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          HIT_PROTECTED="$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA" | awk '
+            index($0, ".github/") == 1 { hit=1 }
+            index($0, ".agents/skills/ship-stack/") == 1 { hit=1 }
+            index($0, ".agents/skills/ship-release/") == 1 { hit=1 }
+            $0 == ".claude/commands/ship-stack.md" { hit=1 }
+            $0 == ".claude/commands/ship-release.md" { hit=1 }
+            $0 == "scripts/local-peer-review.sh" { hit=1 }
+            $0 == "scripts/release-preflight.sh" { hit=1 }
+            $0 == ".config/wt.toml" { hit=1 }
+            $0 == ".worktreeinclude" { hit=1 }
+            $0 == ".contract-paths" { hit=1 }
+            $0 == "REVIEW.md" { hit=1 }
+            $0 == "AGENTS.md" { hit=1 }
+            $0 == "CLAUDE.md" { hit=1 }
+            $0 == "CONCEPTS.md" { hit=1 }
+            END { print hit + 0 }
+          ')"
+          if (( HIT_PROTECTED == 1 )); then
+            if ! grep -Fq '"allow-governance-edit"' <<< "$PR_LABELS"; then
+              echo "::error::禁止常规 Agent PR 修改治理宪章（含 AGENTS.md / CLAUDE.md / REVIEW.md / CONCEPTS.md）、内置 /ship-stack 与 /ship-release 技能、本地评审/发版预检脚本或 CI 门禁！确属基建维护请添加 allow-governance-edit 标签。"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 2 — Declared File Bounds Strict Boundary Check
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          if grep -Eq '"(allow-scope-expansion|mechanical-codemod|allow-governance-edit)"' <<< "$PR_LABELS"; then
+            exit 0
+          fi
+          BOUNDS="$(awk '
+            { gsub(/\r$/, "") }
+            /Declared File Bounds/ { in_sec=1; next }
+            in_sec && /^\140\140\140/ { if (in_code) exit; in_code=1; next }
+            in_code && !/^[ \t]*(#|$)/ {
+              sub(/[ \t]+#.*$/, "")
+              gsub(/^[ \t]+|[ \t]+$/, "")
+              sub(/^[-*][ \t]+/, "")
+              gsub(/^\140|\140$/, "")
+              gsub(/^[ \t]+|[ \t]+$/, "")
+              gsub(/\\/, "/")
+              sub(/^\.\//, "")
+              sub(/^\//, "")
+              sub(/\/\*\*?$/, "/")
+              if ($0 == "") $0 = "."
+              print
+            }
+          ' <<< "$PR_BODY")"
+          if [[ -z "$BOUNDS" ]]; then
+            echo "::warning::PR 描述未填写 Declared File Bounds，建议明确列出授权修改目录或文件。"
+            exit 0
+          fi
+          while IFS= read -r bcheck; do
+            if [[ "$bcheck" == "." ]] || [[ "$bcheck" =~ ^\*+/?$ ]]; then
+              echo "::error::Declared File Bounds 严禁填写全局通配符 ('$bcheck')，请列出具体目录或文件路径！"
+              exit 1
+            fi
+          done <<< "$BOUNDS"
+          OUT_OF_BOUNDS=0
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            MATCHED=0
+            # 允许随业务 PR 同车新增/更新常规非符号链接的 docs/solutions/**/*.md 经验沉淀文档（兼容 UTF-8 文件名；删除、可执行文件、隐藏/横杠前缀或符号链接仍须显式授权）
+            if [[ "$file" == "docs/solutions/.gitkeep" ]] || { [[ "$file" == docs/solutions/*.md ]] && [[ "$file" != *//* ]] && [[ "$file" != *\\* ]] && [[ ! "$file" =~ (^|/)[.-] ]] && [[ ! "$file" =~ [[:cntrl:]] ]]; }; then
+              SOL_OK="$(git --literal-pathspecs -c core.quotepath=false ls-tree "$HEAD_SHA" -- "$file" | SOL_FILE="$file" awk -F '\t' '$2 == ENVIRON["SOL_FILE"] { split($1, a, " "); if (a[1] == "100644" && a[2] == "blob") print "1"; exit }')"
+              if [[ "$SOL_OK" == "1" ]]; then
+                MATCHED=1
+              fi
+            fi
+            if (( MATCHED == 0 )); then
+              while IFS= read -r bound; do
+                [[ -z "$bound" ]] && continue
+                NORM_DIR="${bound%/}/"
+                if [[ "$file" == "$bound" ]] || [[ "$file" == "$NORM_DIR"* ]]; then
+                  MATCHED=1
+                  break
+                fi
+              done <<< "$BOUNDS"
+            fi
+            if (( MATCHED == 0 )); then
+              echo "::error::文件越界修改: '$file' 不在 Declared File Bounds 授权范围内！"
+              OUT_OF_BOUNDS=1
+            fi
+          done < <(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")
+          exit "$OUT_OF_BOUNDS"
+
+      - name: Gate 3 — Refactor Test Immutability Lock (Audits Old and New Paths)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          IS_REFACTOR=false
+          CLEAN_BODY="$(perl -0777 -pe 's/<!--.*?-->//gs' <<< "$PR_BODY")"
+          if grep -qi 'refactor' <<< "$PR_LABELS"; then IS_REFACTOR=true; fi
+          if grep -Eiq '(变更类型|Change[ \t]+Type|PR[ \t]+Type)[^`\n]*`?refactor(-pure)?`?' <<< "$CLEAN_BODY"; then IS_REFACTOR=true; fi
+          if [[ "$IS_REFACTOR" == "true" ]] && ! grep -Fq '"allow-test-edit"' <<< "$PR_LABELS"; then
+            MOD_TESTS="$(git -c core.quotepath=false diff -M --diff-filter=MDR --name-status "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+              function is_test(p) {
+                if (p ~ /(^|\/)docs\// || p ~ /\.md$/) return 0
+                return (p ~ /(^|\/)(tests?|__tests__|e2e)\// ||
+                        p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                        p ~ /_test\.(go|py|rs)$/ ||
+                        p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                        p ~ /Tests?\.(java|kt|cs)$/)
+              }
+              is_test($2) || ($3 != "" && is_test($3)) {
+                print $1 "\t" $2 ($3 != "" ? " -> " $3 : "")
+              }
+            ')"
+            if [[ -n "$MOD_TESTS" ]]; then
+              echo "::error::重构类 PR 触发【测试只读锁】！严禁修改、删除或改名禁用既有测试文件。确需调整请人工审核后添加 allow-test-edit 标签。"
+              echo "$MOD_TESTS"
+              exit 1
+            fi
+          fi
+
+      - name: Gate 4 — Net Core Logic LOC Budget Audit (Target <=250, Cap <=400)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          if grep -Eq '"(allow-large-pr|mechanical-codemod|allow-governance-edit|release-train)"' <<< "$PR_LABELS"; then
+            exit 0
+          fi
+          NET_LOGIC_ADDED="$(git -c core.quotepath=false diff -M --numstat --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" | awk -F '\t' '
+            $1 == "-" { next }
+            {
+              p = $3
+              if (p ~ / => /) {
+                if (match(p, /\{[^}]* => [^}]*\}/)) {
+                  pre = substr(p, 1, RSTART - 1)
+                  mid = substr(p, RSTART + 1, RLENGTH - 2)
+                  suf = substr(p, RSTART + RLENGTH)
+                  sub(/^.* => /, "", mid)
+                  p = pre mid suf
+                } else {
+                  sub(/^.* => /, "", p)
+                }
+              }
+            }
+            p ~ /(\.lockb?$|(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Package\.resolved)$|\.snap$|\.generated\.|_pb2(_grpc)?\.pyi?$|\.pb\.go$|(^|\/)docs\/|\.md$)/ { next }
+            p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// { next }
+            p ~ /(^|\/)test_[^\/]+\.py$/ { next }
+            p ~ /_test\.(go|py|rs)$/ { next }
+            p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ { next }
+            p ~ /Tests?\.(java|kt|cs)$/ { next }
+            { sum += $1 }
+            END { print sum + 0 }
+          ')"
+          echo "核算核心手写业务逻辑新增行数: ${NET_LOGIC_ADDED} 行"
+          if (( NET_LOGIC_ADDED > 400 )); then
+            echo "::error::核心业务逻辑新增达 ${NET_LOGIC_ADDED} 行（超 400 行硬上限）！请用 gh stack add 拆层或由管理员添加 allow-large-pr 标签。"
+            exit 1
+          elif (( NET_LOGIC_ADDED > 250 )); then
+            echo "::warning::核心业务逻辑新增 ${NET_LOGIC_ADDED} 行（超 250 行黄金区间），仅建议在特性开关隔离的全新子域放行。"
+          fi
+
+      - name: Gate 4b — Shared Contract, Schema and IPC Modification Guard
+        if: github.event_name == 'pull_request'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          CUSTOM_CONTRACT_BOUNDS=""
+          if [[ -f ".contract-paths" ]] && [[ ! -L ".contract-paths" ]]; then
+            CUSTOM_CONTRACT_BOUNDS="$(awk '
+              {
+                gsub(/\r$/, "")
+                sub(/[ \t]*#.*$/, "")
+                gsub(/^[ \t]+|[ \t]+$/, "")
+                sub(/^[-*][ \t]+/, "")
+                gsub(/^\140|\140$/, "")
+                gsub(/^[ \t]+|[ \t]+$/, "")
+                gsub(/\\/, "/")
+                sub(/^\.\//, "")
+                sub(/^\//, "")
+                sub(/\/\*\*?$/, "/")
+              }
+              $0 != "" && $0 != "." && $0 !~ /^\*+\/?$/ { print }
+            ' .contract-paths)"
+          fi
+          HIT_CONTRACTS=""
+          while IFS= read -r cfile; do
+            [[ -z "$cfile" ]] && continue
+            if awk -v p="$cfile" 'BEGIN {
+              if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+              if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+                  p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                  p ~ /_test\.(go|py|rs)$/ ||
+                  p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                  p ~ /Tests?\.(java|kt|cs)$/) exit 1
+              if (p ~ /(^|\/)migrations\// ||
+                  p ~ /(^|\/)alembic\/versions\// ||
+                  p ~ /(^|\/)schema\.prisma$/ ||
+                  p ~ /(^|\/)schema\.sql$/ ||
+                  p ~ /(^|\/)drizzle\/.*schema\.(ts|js)$/ ||
+                  p ~ /(^|\/)(db|database|sql)\/schema\.(sql|rb|ts|go|rs)$/ ||
+                  p ~ /\.proto$/ || p ~ /(^|\/)proto\// ||
+                  p ~ /\.(graphql|gql)$/ ||
+                  p ~ /(^|\/)(openapi|swagger)\.(ya?ml|json)$/ || p ~ /(^|\/)openapi\// ||
+                  p ~ /(^|\/)(contracts|api-contracts|shared-types|ipc-contracts)\// ||
+                  p ~ /(^|\/)src-tauri\/(capabilities|permissions)\//) exit 0
+              exit 1
+            }'; then
+              HIT_CONTRACTS="${HIT_CONTRACTS}${cfile}"$'\n'
+              continue
+            fi
+            if [[ -n "$CUSTOM_CONTRACT_BOUNDS" ]]; then
+              if awk -v p="$cfile" 'BEGIN {
+                if (p ~ /(^|\/)docs\// || p ~ /\.md$/) exit 1
+                if (p ~ /(^|\/)(tests?|__tests__|e2e|testdata)\// ||
+                    p ~ /(^|\/)test_[^\/]+\.py$/ ||
+                    p ~ /_test\.(go|py|rs)$/ ||
+                    p ~ /\.(test|spec)\.[A-Za-z0-9]+$/ ||
+                    p ~ /Tests?\.(java|kt|cs)$/) exit 1
+                exit 0
+              }'; then
+                while IFS= read -r cb; do
+                  [[ -z "$cb" ]] && continue
+                  NORM_CB="${cb%/}/"
+                  if [[ "$cfile" == "$cb" ]] || [[ "$cfile" == "$NORM_CB"* ]]; then
+                    HIT_CONTRACTS="${HIT_CONTRACTS}${cfile}"$'\n'
+                    break
+                  fi
+                done <<< "$CUSTOM_CONTRACT_BOUNDS"
+              fi
+            fi
+          done < <(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")
+          if [[ -n "$HIT_CONTRACTS" ]]; then
+            if ! grep -Eq '"(contract-spine|breaking-change|release-train|allow-governance-edit)"' <<< "$PR_LABELS"; then
+              echo "::error::检测到共享契约 / 数据库迁移 / IDL Schema / Tauri IPC 权限边界变更，严禁混入常规业务 PR 静默自动合入！请完成本地 contract-r1 六维契约深审并补齐序列化/Schema 黄金单测，为本 PR 添加 contract-spine（或 breaking-change）标签后使用 posture:stack-ready 交人类开发者终审拍板。"
+              printf '%s' "$HIT_CONTRACTS"
+              exit 1
+            fi
+            echo "::notice::已验证脊柱契约变更标签放行（请人类终审核对六维契约兼容性与黄金单测）："
+            printf '%s' "$HIT_CONTRACTS"
+          fi
+
+      - name: Gate 5 — Project Build, Lint and Automated Tests
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
+        run: |
+          echo "<Initializer Agent 替换为阶段 1 实测通过的构建、检查与测试脚本；存量老项目对增量文件执行棘轮检查>"
+```
+
+#### 4.3 由 Initializer Agent 直接在终端自动执行标签初始化、精确暂存、验绿合入与分支/Tag 双 Ruleset 锁仓
+
+**Initializer Agent 必须亲自调用 Bash 工具依次跑完以下自动化交付脚本**（仅当 `governance-and-verify` 门禁真实跑绿时才允许将基建 PR 合入主干，严禁带病合入）：
+
+```bash
+# 1. 本地双核心引擎语法冒烟校验
+chmod +x scripts/local-peer-review.sh scripts/release-preflight.sh
+bash -n scripts/local-peer-review.sh
+bash -n scripts/release-preflight.sh
+scripts/local-peer-review.sh status
+
+# 2. 自动预建 10 个治理、契约与发版标签（用 | 分隔字段以保护 escalate:human 中的冒号，--force 幂等且不吞 API 异常）
+for item in \
+  "allow-governance-edit|0e8a16|允许修改治理文件与CI配置" \
+  "allow-scope-expansion|1d76db|允许超出声明目录边界" \
+  "allow-test-edit|fbca04|允许重构PR修改既有测试" \
+  "allow-large-pr|5319e7|允许超出400行核心逻辑上限" \
+  "mechanical-codemod|0052cc|AST或Codemod纯机械批量替换" \
+  "contract-spine|b60205|跨模块脊柱契约或共享Schema/IPC变更（强制六维深审与人工拍板）" \
+  "breaking-change|e11d21|不兼容的破坏性契约或架构变更" \
+  "release-train|0e8a16|发版硬化与主干回流专用通道" \
+  "skip-release-notes|cfd3d7|发版回流或基建PR免入ReleaseNotes" \
+  "escalate:human|d93f0b|熔断或回流冲突需人工裁决"; do
+  IFS='|' read -r LBL_NAME LBL_COLOR LBL_DESC <<< "$item"
+  gh label create "$LBL_NAME" --color "$LBL_COLOR" --description "$LBL_DESC" --force >/dev/null
+done
+
+# 3. 精确暂存本次生成的 22 个治理与发版文件（绝不粗暴 git add docs/ 误吞老项目未跟踪草稿）
+git add -f .worktreeinclude .gitignore .config/wt.toml \
+  scripts/local-peer-review.sh scripts/release-preflight.sh \
+  AGENTS.md CLAUDE.md REVIEW.md \
+  .agents/skills/ship-stack/SKILL.md .claude/commands/ship-stack.md \
+  .agents/skills/ship-release/SKILL.md .claude/commands/ship-release.md \
+  docs/agent-playbooks/01-daily-feature-and-bugfix.md \
+  docs/agent-playbooks/02-large-module-waves.md \
+  docs/agent-playbooks/03-large-refactoring.md \
+  docs/agent-playbooks/04-pr-governance-and-rework.md \
+  docs/agent-playbooks/05-release-and-versioning.md \
+  docs/solutions/.gitkeep \
+  .github/PULL_REQUEST_TEMPLATE.md .github/release.yml .github/CODEOWNERS .github/workflows/agent-pr-gate.yml
+[[ -f docs/PROJECT_CONTEXT.md ]] && git add docs/PROJECT_CONTEXT.md
+[[ -f .contract-paths ]] && git add .contract-paths
+
+HARNESS_BRANCH="$(git symbolic-ref --quiet --short HEAD)"
+if [[ "$HARNESS_BRANCH" == "main" ]] || [[ "$HARNESS_BRANCH" == "master" ]]; then
+  HARNESS_BRANCH="chore/bootstrap-agent-harness"
+  git checkout -B "$HARNESS_BRANCH"
+fi
+git diff --cached --quiet || git commit -m "chore: bootstrap v3.3 multi-agent rolling stack and verified release harness"
+git push -u origin "$HARNESS_BRANCH"
+EXISTING_PR="$(gh pr list --head "$HARNESS_BRANCH" --state open --json url -q '.[0].url' 2>/dev/null || true)"
+if [[ -n "$EXISTING_PR" ]]; then
+  PR_URL="$EXISTING_PR"
+  gh pr edit "$PR_URL" --add-label "allow-governance-edit" --add-label "skip-release-notes" >/dev/null 2>&1 || true
+else
+  PR_URL="$(gh pr create \
+    --title "chore: bootstrap v3.3 multi-agent stack and verified release harness" \
+    --body "Initialize external worktree isolation, lossless AGENTS.md governance, /ship-stack and /ship-release built-in skills, 4D real-env release verification, and PR/Tag gates." \
+    --label "allow-governance-edit" \
+    --label "skip-release-notes")"
+fi
+echo "基建 PR 就绪: $PR_URL"
+
+# 仅定向轮询 statusCheckRollup 中 governance-and-verify（优先等待任何 QUEUED/IN_PROGRESS 运行完成）
+GATE_CONCL="MISSING"
+POLL_INTERVAL="${GATE_POLL_INTERVAL:-5}"
+sleep "${GATE_INITIAL_DELAY:-3}"
+for attempt in $(seq 1 36); do
+  ROLLUP_LINE="$(gh pr view "$PR_URL" --json statusCheckRollup -q '
+    [.statusCheckRollup[]? | select(.name=="governance-and-verify")] as $runs
+    | if ($runs | length) == 0 then "WAIT|UNREGISTERED"
+      elif any($runs[]; .status != "COMPLETED") then
+        ("WAIT|" + ([ $runs[] | select(.status != "COMPLETED") | .status ][0] // "IN_PROGRESS"))
+      else
+        ($runs | sort_by(.completedAt // "", .startedAt // "") | last) as $r
+        | if $r.conclusion == "CANCELLED" then "WAIT|CANCELLED_SUPERSEDED"
+          else ("DONE|" + ($r.conclusion // "UNKNOWN"))
+          end
+      end
+  ' 2>/dev/null || echo "WAIT|API_RETRY")"
+  STATE_TAG="${ROLLUP_LINE%%|*}"
+  STATE_VAL="${ROLLUP_LINE#*|}"
+  if [[ "$STATE_TAG" == "DONE" ]]; then
+    GATE_CONCL="$STATE_VAL"
+    break
+  fi
+  printf '[%02d/36] 等待 governance-and-verify 完成 (当前状态: %s)...\n' "$attempt" "$STATE_VAL"
+  sleep "$POLL_INTERVAL"
+done
+if [[ "$GATE_CONCL" != "SUCCESS" ]]; then
+  echo "ERROR: 基建 PR 的 governance-and-verify 检查未通过 (状态: ${GATE_CONCL})！请先检查并修复 Gate 5 测试命令后再合入主干。" >&2
+  exit 1
+fi
+
+TRUNK="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || echo main)"
+if gh pr merge "$PR_URL" --squash; then
+  git push origin --delete "$HARNESS_BRANCH" >/dev/null 2>&1 || true
+  WT_PORCELAIN="$(git worktree list --porcelain 2>/dev/null || true)"
+  if ! grep -Fq "branch refs/heads/${TRUNK}" <<< "$WT_PORCELAIN"; then
+    git checkout "$TRUNK" && git pull --ff-only
+    git branch -D "$HARNESS_BRANCH" >/dev/null 2>&1 || true
+  fi
+  command -v wt >/dev/null 2>&1 && wt config approvals add --yes >/dev/null 2>&1 || true
+else
+  echo "提示: 当前仓库已有分支保护审批或旧必过检查要求，请人工在浏览器合并基建 PR ($PR_URL) 后在主目录执行 git checkout $TRUNK && git pull --ff-only && wt config approvals add --yes。"
+fi
+
+# 4. 自动配置 Solo 主干 Branch Ruleset 与正式版本 v* Tag 防篡改 Ruleset
+REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+gh api -X PATCH "repos/${REPO_NWO}" -F delete_branch_on_merge=true >/dev/null || true
+
+RULESET_NAME="main-solo-rolling-stack-protection"
+EXISTING_ID="$(gh api "repos/${REPO_NWO}/rulesets" --jq ".[] | select(.name==\"${RULESET_NAME}\") | .id" 2>/dev/null | head -n1 || true)"
+if [[ -n "$EXISTING_ID" ]]; then API_METHOD="PUT"; API_PATH="repos/${REPO_NWO}/rulesets/${EXISTING_ID}"; else API_METHOD="POST"; API_PATH="repos/${REPO_NWO}/rulesets"; fi
+
+gh api -X "$API_METHOD" "$API_PATH" --input - <<'JSON' || echo "提示: GitHub Free 私有仓不支持远端 Rulesets (HTTP 403)，直接依靠仓库内 agent-pr-gate.yml 与 ce-babysit-pr 即可闭环。"
+{
+  "name": "main-solo-rolling-stack-protection",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": true
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [{ "context": "governance-and-verify" }]
+      }
+    }
+  ]
+}
+JSON
+
+TAG_RULESET_NAME="v-semver-release-tag-protection"
+EXISTING_TAG_ID="$(gh api "repos/${REPO_NWO}/rulesets" --jq ".[] | select(.name==\"${TAG_RULESET_NAME}\") | .id" 2>/dev/null | head -n1 || true)"
+if [[ -n "$EXISTING_TAG_ID" ]]; then TAG_API_METHOD="PUT"; TAG_API_PATH="repos/${REPO_NWO}/rulesets/${EXISTING_TAG_ID}"; else TAG_API_METHOD="POST"; TAG_API_PATH="repos/${REPO_NWO}/rulesets"; fi
+
+gh api -X "$TAG_API_METHOD" "$TAG_API_PATH" --input - <<'JSON' || echo "提示: GitHub Free 私有仓跳过远端 Tag Ruleset 配置，由 release-preflight.sh 本地同名 Tag 硬阻断与 --verify-tag 保护。"
+{
+  "name": "v-semver-release-tag-protection",
+  "target": "tag",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/tags/v*"],
+      "exclude": ["refs/tags/*-rc.*", "refs/tags/*-alpha.*", "refs/tags/*-beta.*"]
+    }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "update" }
+  ]
+}
+JSON
+```
+
+## 三、 人类开发者极简操作指南（建制 1 句话，日常开发与封版发版均零粘贴）
+
+### 1. 接入任意新/老项目（一次性，全程只需发 1 句话 + 回 1 个“确认”）
+安装 `yh-project-workflow` 插件/技能后，在目标项目根目录打开 Agent 直接发送 `/yh-workflow-bootstrap`（或未装插件时指定本地克隆路径）：
+> `/yh-workflow-bootstrap 初始化当前项目`
+> （或：`读取 <yh-project-workflow路径>/MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md 初始化当前项目`）
+
+看一眼 Agent 输出的 15 行体检单（含对原项目 `AGENTS.md`/`CLAUDE.md` 的无损保留方案及发版打包命令识别），回复 **`确认`**，Agent 就会把双引擎脚本、`/ship-stack` 与 `/ship-release` 双技能、10 个标签、基建 PR 验绿合入、`wt config approvals add --yes` 预授权及分支/Tag 双 Ruleset 全部自动办妥。
+
+### 2. 日常并行功能开发（按三类客户端精准拉起 Worktree，一句话 `/ship-stack`）
+1. **按你使用的客户端拉起外部同级 Worktree**（三选一；若主目录长时间未 `git pull`，建议先 `git fetch origin` 并加 `--base origin/<主干>` 确保基于最新远端主干切树）：
+   - **VS Code / Cursor**：在主控终端运行 `wt switch -c feat/order-timeout --no-cd -x cursor -- .`（VS Code 换为 `-x code -- .`）。
+   - **终端 CLI Agent（`agy` / `claude` / `codex` / `opencode`）**：运行 `wt switch -c feat/order-timeout -x agy`（**不加** `--no-cd` 和 `-- .`）。
+   - **Antigravity 2.0 Desktop App**：先在终端运行 `wt switch -c feat/order-timeout --no-cd`，再在桌面端左侧 **Projects** 打开生成的 `../<仓库名>.feat-order-timeout` 目录（切勿在 `main` 会话中使用 `/wt-switch-create`）。
+2. **在新目录中直接说一句业务需求**：
+   > `/ship-stack 给订单模块增加 30 分钟未支付自动关单`
+
+### 3. 全自动封版、实机「一图一测」与发 Release（一句话 `/ship-release`，不阻塞其他在途开发）
+当多个功能已陆续合入 `main` 准备发版（如 `v0.1.2`）时，**完全不需要叫停其他正在写下一版功能的 Worktree**：
+1. **先同步远端并显式基于 `origin/<主干>` 拉起瞬态封版 Worktree `release/v0.1.2`**（确保锁定最新远端主干 `FREEZE_SHA`，严防本地 `main`/`master` 未 `git pull` 导致漏掉线上新提交）：
+   - **VS Code / Cursor**：`git fetch origin && wt switch -c release/v0.1.2 --base origin/main --no-cd -x cursor -- .`（主干为 `master` 则换为 `--base origin/master`）
+   - **终端 CLI**：`git fetch origin && wt switch -c release/v0.1.2 --base origin/main -x agy`（或 `-x claude` / `-x codex`）
+   - **Antigravity 2.0 Desktop App**：终端运行 `git fetch origin && wt switch -c release/v0.1.2 --base origin/main --no-cd`，再从 Projects 打开 `../<仓库名>.release-v0.1.2`
+2. **直接对 Agent 发送一句话**：
+   > `/ship-release v0.1.2`
+
+Agent 会全自动无人值守跑完全程：同步多清单版本号（纯 Go/脚本仓自动跳过）→ 编译并静默挂载真实 `.dmg` / 生产包 → 对 `last_tag..FREEZE_SHA` 100% 生产改动文件 + 常驻黄金主干逐项执行真实环境交互、硬刷新持久化核验、PNG 像素熵防白屏与遥测零报错检查 → 唤起异构多模态裁判独立验图（发现缺陷最多 3 轮自动补回归单测修 Bug 并跑异构代码评审重打真包）→ 按 `main` 是否已有新功能插队自适应选择**合入主干打标**或**快照直接打标 + 自动回流 PR** → 创建 `--draft` Release 挂齐 `.dmg` 与 `SHA256SUMS.txt` 后正式公开。完成后在主控终端运行 `git pull --ff-only --tags && wt remove release/v0.1.2` 即无痕销毁临时封版目录（若需进一步启用密码学不可变发布，可在 GitHub 仓库 `Settings -> Releases` 勾选 `Enable release immutability`）。
+
+### 4. 已用上旧版（v2.x / v3.0 / v3.1 / v3.2）且有任务在途的项目：一句话零中断热升级到最新 v3.3
+即使当前已有开发 Worktree 正在并行写代码，也可直接在主目录（`main` / `master`）打开 Agent 发送：
+> `/yh-workflow-bootstrap 将当前项目治理基建无损热升级到最新 v3.3`
+> （或：`读取 <yh-project-workflow路径>/MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md 将当前项目治理基建无损热升级到最新 v3.3`）
+
+回复 **`确认`** 后，Agent 会 100% 保留已实测填妥的测试/打包命令、`Gate 5` 棘轮脚本、`docs/PROJECT_CONTEXT.md` 与 `CODEOWNERS`，无损增量升级支持分层脊柱契约六维深审（`contract-spec` / `contract-r1` / `Gate 4b`）与 `R1-R2-R3` 单调收敛的 `scripts/local-peer-review.sh`、`scripts/release-preflight.sh`、零请示版 `/ship-stack` 与 `/ship-release` 双技能、`01..05` 全套战术手册、`.github/release.yml` 及分支/`v*` Tag 双 Ruleset，通过 `allow-governance-edit` PR 验绿合入主干，对正在运行的开发 Worktree 零干扰。

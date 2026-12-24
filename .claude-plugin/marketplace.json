@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "yh-project-workflow",
+  "description": "Multi-agent parallel development, 6D contract spine deep-audit, and 4D real-environment verified release workflow skills.",
+  "version": "3.3.0",
+  "owner": {
+    "name": "jkt-check"
+  },
+  "plugins": [
+    {
+      "name": "yh-project-workflow",
+      "description": "Deterministic CLI + Skill suite for bootstrapping and running multi-agent PR stacks (/ship-stack) and verified releases (/ship-release) on Pure-CLI (Worktrunk v3.3) or Orca Fleet (v2.3).",
+      "source": "./",
+      "author": {
+        "name": "jkt-check"
+      },
+      "license": "MIT",
+      "category": "development-workflows",
+      "tags": [
+        "multi-agent",
+        "worktree",
+        "pr-governance",
+        "ship-stack",
+        "ship-release"
+      ],
+      "keywords": [
+        "multi-agent",
+        "worktree",
+        "pr-governance",
+        "ship-stack",
+        "ship-release"
+      ]
+    }
+  ]
+}
