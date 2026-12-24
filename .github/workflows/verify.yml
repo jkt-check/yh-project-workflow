@@ -11,12 +11,16 @@ permissions:
 
 jobs:
   verify:
-    name: Static AST, Bash, Skill Spec & E2E (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Static AST, Bash, Skill Spec & E2E (Python ${{ matrix.python-version }} on ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        python-version: ['3.9', '3.12']
+        include:
+          - os: ubuntu-24.04
+            python-version: '3.9'
+          - os: ubuntu-latest
+            python-version: '3.12'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
