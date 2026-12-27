@@ -311,35 +311,84 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
 
 
 def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly, detecting duplicates, exports, and invalid/dynamic forms."""
-    any_assign_re = re.compile(r"^[ \t]*(?:export[ \t]+)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$")
-    strict_val_re = re.compile(
-        r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s"'#]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
+    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly, skipping heredocs and failing closed on overrides/conditionals."""
+    col0_assign_re = re.compile(
+        r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
     )
+    strict_val_re = re.compile(
+        r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
+    )
+    heredoc_open_re = re.compile(
+        r"(?<!<)<<(?!<)(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=[ \t]*(?:$|[;#|&><)]))"
+    )
+    any_mutation_re = re.compile(
+        r"(?:\bDEFAULT_RELEASE_ASSET_PUBLISHER(?:\+?=)|\bunset(?:[ \t]+-[fv]+)*[ \t]+(?:[^\n#]*\s)?DEFAULT_RELEASE_ASSET_PUBLISHER\b|\$\{DEFAULT_RELEASE_ASSET_PUBLISHER:?=)"
+    )
+
+    def _strip_unquoted_comment(line: str) -> str:
+        in_sq = False
+        in_dq = False
+        esc = False
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and not in_sq:
+                esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t;"):
+                return line[:i]
+        return line
+
     matches: List[Tuple[str, Optional[str], Optional[str]]] = []
+    heredoc_end: Optional[str] = None
+    heredoc_strip_tabs = False
     for raw_ln in script_text.splitlines():
-        if raw_ln.lstrip().startswith("#"):
+        if heredoc_end is not None:
+            chk = raw_ln.lstrip("\t") if heredoc_strip_tabs else raw_ln
+            if chk == heredoc_end:
+                heredoc_end = None
+                heredoc_strip_tabs = False
             continue
-        m_any = any_assign_re.match(raw_ln)
-        if not m_any:
+        code_ln = _strip_unquoted_comment(raw_ln)
+        m_hd = heredoc_open_re.search(code_ln)
+        if m_hd:
+            heredoc_strip_tabs = m_hd.group(1) == "-"
+            heredoc_end = m_hd.group(3)
+        if not code_ln.strip():
             continue
-        rhs = m_any.group(1)
-        m_strict = strict_val_re.match(rhs)
-        if not m_strict:
-            matches.append((raw_ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {raw_ln.strip()!r}"))
+        m_col0 = col0_assign_re.match(raw_ln)
+        if m_col0:
+            rhs = m_col0.group(1)
+            m_strict = strict_val_re.match(rhs)
+            if not m_strict:
+                matches.append((raw_ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {raw_ln.strip()!r}"))
+                continue
+            if m_strict.group(1) is not None:
+                val = unescape_bash_double_quoted(m_strict.group(1))
+            elif m_strict.group(2) is not None:
+                val = m_strict.group(2)
+            else:
+                val = m_strict.group(3) or ""
+            if "<Initializer Agent" in val:
+                continue
+            if any(ch in val for ch in ("$", "`")):
+                matches.append((raw_ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {raw_ln.strip()!r}"))
+                continue
+            matches.append((raw_ln.strip(), val.strip(), None))
             continue
-        if m_strict.group(1) is not None:
-            val = unescape_bash_double_quoted(m_strict.group(1))
-        elif m_strict.group(2) is not None:
-            val = m_strict.group(2)
-        else:
-            val = m_strict.group(3) or ""
-        if "<Initializer Agent" in val:
-            continue
-        if any(ch in val for ch in ("$", "`")):
-            matches.append((raw_ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {raw_ln.strip()!r}"))
-            continue
-        matches.append((raw_ln.strip(), val.strip(), None))
+        if any_mutation_re.search(code_ln):
+            matches.append(
+                (
+                    raw_ln.strip(),
+                    None,
+                    f"Unsupported, indented, chained, or overriding DEFAULT_RELEASE_ASSET_PUBLISHER statement: {raw_ln.strip()!r}",
+                )
+            )
 
     if not matches:
         return None, None, None

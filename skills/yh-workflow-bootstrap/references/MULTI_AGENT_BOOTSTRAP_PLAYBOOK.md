@@ -5401,7 +5401,7 @@ out_p, tag, sha, ep, cmd = sys.argv[1:6]
 with open(out_p, "w", encoding="utf-8") as fh:
     json.dump({"tag": tag, "built_sha": sha, "build_epoch": float(ep), "build_cmd": cmd}, fh, indent=2)
 PY
-    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
+    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/LOCAL_DIST_ARTIFACTS.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
     echo "[Gate R4/R5 通过] 已签发生产构建基线印章 (SHA=${BUILT_SHA:0:7}, epoch=${BUILD_EPOCH})。"
     ;;
 
@@ -5503,7 +5503,7 @@ PY
           echo "ERROR: 严格验签 / --remote-official 模式下必须通过 hdiutil 实际挂载并校验 ${DMG_PATH}，禁止回退读取外部 .app 目录！" >&2
           exit 1
         fi
-      elif command -v hdiutil >/dev/null 2>&1 && hdiutil attach "$DMG_PATH" -nobrowse -readonly -noverify -mountpoint "$MNT_DIR" >/dev/null 2>&1; then
+      elif command -v hdiutil >/dev/null 2>&1 && hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR" >/dev/null 2>&1; then
         MOUNTED_OK=1
         FOUND_APP="$(find "$MNT_DIR" -maxdepth 2 -name "*.app" -type d | head -n 1 || true)"
       else
@@ -5794,6 +5794,96 @@ PY
     else
       echo "[DMG 本地验收通过] ${DMG_PATH} (SHA256=${DMG_SHA256:0:16}..., codesign=${CODESIGN_STATE})，已提取至 ${QA_DIR}/staged-app 供实机一图一测（本地验收通过不代表已获 Developer ID 签名、Apple 公证、系统扩展或双架构分发资格）。"
     fi
+    ;;
+
+  verify-artifacts)
+    TAG="${2:-}"
+    shift 2 2>/dev/null || true
+    if [[ -z "$TAG" ]] || (( $# == 0 )); then
+      echo "用法: scripts/release-preflight.sh verify-artifacts <vX.Y.Z> <file1> [file2 ...]" >&2
+      exit 1
+    fi
+    validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    if [[ ! -f "${QA_DIR}/build.json" ]]; then
+      echo "ERROR: 请先执行 record-build 生成当前提交的生产构建基线印章，再校验非 DMG 本地产物！" >&2
+      exit 1
+    fi
+    HEAD_SHA="$(git rev-parse HEAD)"
+    python3 - "$QA_DIR" "$HEAD_SHA" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "$@" <<'PY'
+import hashlib, json, os, sys
+qa_dir, head_sha, env_pub, cfg_pub = sys.argv[1:5]
+file_args = sys.argv[5:]
+bp = os.path.join(qa_dir, "build.json")
+b = json.load(open(bp, "r", encoding="utf-8"))
+if b.get("built_sha") != head_sha:
+    sys.stderr.write("ERROR: build.json 记录 SHA (%s) != 当前 HEAD (%s)，请先重跑 record-build 再执行 verify-artifacts！\n" % (str(b.get("built_sha"))[:7], head_sha[:7]))
+    sys.exit(1)
+build_epoch = float(b.get("build_epoch", 0.0))
+
+scope_p = os.path.join(qa_dir, "scope.json")
+ci_creates = False
+if os.path.isfile(scope_p):
+    try:
+        sc = json.load(open(scope_p, "r", encoding="utf-8"))
+        ci_creates = bool(sc.get("ci_creates_release"))
+    except Exception:
+        ci_creates = False
+eff_pub = env_pub.strip() or cfg_pub.strip() or ("ci-workflow" if ci_creates else "unspecified")
+
+BLOCKED_EXTS = (".dmg", ".app", ".pkg")
+seen_names = set()
+entries = []
+for raw_p in file_args:
+    abs_p = os.path.abspath(raw_p)
+    fn = os.path.basename(abs_p)
+    low_fn = fn.lower()
+    if any(low_fn.endswith(ext) for ext in BLOCKED_EXTS) or any(abs_p.lower().endswith(ext) for ext in BLOCKED_EXTS):
+        sys.stderr.write("ERROR: verify-artifacts 仅适用于非 Apple 安装包产物（如 CLI/tarball/wheel/Linux/Windows 包）；macOS .dmg/.app/.pkg 必须走 verify-dmg 严格签名核验，拒绝: %s\n" % raw_p)
+        sys.exit(1)
+    if not os.path.isfile(abs_p) or os.path.getsize(abs_p) <= 0:
+        sys.stderr.write("ERROR: 找不到有效的非空产物文件: %s\n" % raw_p)
+        sys.exit(1)
+    if os.path.getmtime(abs_p) + 1.0 < build_epoch:
+        sys.stderr.write("ERROR: 产物文件修改时间早于本次 record-build 构建时间（严禁复用旧构建产物）: %s\n" % raw_p)
+        sys.exit(1)
+    if not fn or "/" in fn or "\\" in fn or ".." in fn:
+        sys.stderr.write("ERROR: 产物文件名非法: %s\n" % fn)
+        sys.exit(1)
+    if fn in seen_names:
+        sys.stderr.write("ERROR: 产物文件名重复: %s\n" % fn)
+        sys.exit(1)
+    seen_names.add(fn)
+    h = hashlib.sha256()
+    with open(abs_p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1048576), b""):
+            h.update(chunk)
+    entries.append({
+        "path": abs_p,
+        "filename": fn,
+        "sha256": h.hexdigest(),
+        "distributable": bool(eff_pub == "local-explicit"),
+    })
+
+out_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
+with open(out_p, "w", encoding="utf-8") as out:
+    json.dump({"verified_sha": head_sha, "asset_publisher": eff_pub, "artifacts": entries}, out, indent=2)
+
+local_sums_p = os.path.join(qa_dir, "LOCAL_QA_SHA256SUMS.txt")
+with open(local_sums_p, "w", encoding="utf-8") as sf:
+    for item in entries:
+        sf.write("%s  %s\n" % (item["sha256"], item["filename"]))
+
+dist_sums_p = os.path.join(qa_dir, "SHA256SUMS.txt")
+if eff_pub == "local-explicit":
+    with open(dist_sums_p, "w", encoding="utf-8") as df:
+        for item in entries:
+            df.write("%s  %s\n" % (item["sha256"], item["filename"]))
+elif os.path.isfile(dist_sums_p):
+    os.unlink(dist_sums_p)
+print("[非 DMG 产物校验通过] 已校验 %d 份产物并写入 %s (asset_publisher=%s)。" % (len(entries), out_p, eff_pub))
+PY
     ;;
 
   verify-evidence)
@@ -6888,7 +6978,7 @@ if has_dmg_meta:
 non_dmg_artifacts = []
 non_dmg_stale = False
 non_dmg_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
-if not has_dmg_meta and os.path.isfile(non_dmg_p):
+if not local_qa and not local_dmg_stale and os.path.isfile(non_dmg_p):
     try:
         ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
         if isinstance(ndm, dict) and ndm.get("verified_sha") == head_sha and isinstance(ndm.get("artifacts"), list):
@@ -6905,28 +6995,59 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale:
     sums_pairs = _parse_checksum_manifest(os.path.join(qa_dir, "SHA256SUMS.txt"))
     if local_qa and not local_dmg_unsigned:
         expected_pairs = []
+        seen_fn = set()
         all_match = True
         for x in local_qa:
-            ap = x.get("dmg_path", "")
+            ap = str(x.get("dmg_path", ""))
             rec_sha = str(x.get("sha256", "")).lower()
             fn = str(x.get("dmg_filename", ""))
-            if not ap or not os.path.isfile(ap) or not rec_sha or not fn or _sha256_file(ap).lower() != rec_sha:
+            if (
+                not ap
+                or not os.path.isfile(ap)
+                or len(rec_sha) != 64
+                or any(c not in "0123456789abcdef" for c in rec_sha)
+                or not fn
+                or "/" in fn
+                or "\\" in fn
+                or ".." in fn
+                or os.path.basename(ap) != fn
+                or fn in seen_fn
+                or _sha256_file(ap).lower() != rec_sha
+            ):
                 all_match = False
                 break
+            seen_fn.add(fn)
             expected_pairs.append((rec_sha, fn))
         if all_match and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
             local_integrity_ok = True
             local_distributable = list(local_qa)
     elif non_dmg_artifacts:
         expected_pairs = []
+        seen_fn = set()
         all_match = True
         for x in non_dmg_artifacts:
-            ap = x.get("path", "")
+            ap = str(x.get("path", ""))
             rec_sha = str(x.get("sha256", "")).lower()
             fn = str(x.get("filename", ""))
-            if not ap or not os.path.isfile(ap) or not rec_sha or not fn or _sha256_file(ap).lower() != rec_sha:
+            low_ap = ap.lower()
+            low_fn = fn.lower()
+            if (
+                not ap
+                or not os.path.isfile(ap)
+                or len(rec_sha) != 64
+                or any(c not in "0123456789abcdef" for c in rec_sha)
+                or not fn
+                or "/" in fn
+                or "\\" in fn
+                or ".." in fn
+                or os.path.basename(ap) != fn
+                or fn in seen_fn
+                or any(low_ap.endswith(ext) or low_fn.endswith(ext) for ext in (".dmg", ".app", ".pkg"))
+                or _sha256_file(ap).lower() != rec_sha
+            ):
                 all_match = False
                 break
+            seen_fn.add(fn)
             expected_pairs.append((rec_sha, fn))
         if all_match and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
             local_integrity_ok = True
@@ -7000,7 +7121,7 @@ else:
     elif not local_qa and not non_dmg_artifacts:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_missing_local_artifact_verification"
-        guidance = "缺少当前 HEAD 的本地正式产物校验记录（verify-dmg 或 LOCAL_DIST_ARTIFACTS.json），禁止本机上传二进制（无附件发布请改用 source-only）。"
+        guidance = "缺少当前 HEAD 的本地正式产物校验记录（macOS .dmg 请先跑 verify-dmg；非 DMG 产物请先跑 verify-artifacts），禁止本机上传二进制（无附件发布请改用 source-only）。"
     elif local_qa and local_dmg_unsigned:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_unsigned_local_artifact"
@@ -7008,7 +7129,7 @@ else:
     elif not local_integrity_ok:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_artifact_integrity_mismatch"
-        guidance = "本地产物文件缺失、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 校验当前产物。"
+        guidance = "本地产物文件缺失、类型违规（如经 LOCAL_DIST_ARTIFACTS.json 夹带 .dmg/.app/.pkg）、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 或 verify-artifacts 校验当前产物。"
     else:
         allow_asset_write = True
         allow_supp_checksum = True
@@ -7107,7 +7228,7 @@ PY
     ;;
 
   *)
-    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> [fallback.app] [--remote-official] | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <status>] [--offline] | status <vX.Y.Z> | reset <vX.Y.Z>}"
+    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> [fallback.app] [--remote-official] | verify-artifacts <vX.Y.Z> <file...> | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <status>] [--offline] | status <vX.Y.Z> | reset <vX.Y.Z>}"
     exit 1
     ;;
 esac
@@ -7253,10 +7374,10 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
         - **模式 B（`ASSET_PUBLISHER == ci-workflow`，本仓 Tag CI 工作流负责构建与上传正式资产）**：**严禁抢跑 `gh release create` 或从本机上传/补传本地产物与 `SHA256SUMS.txt`**！先通过 `gh run list` / `gh run watch` 盯紧本仓 Tag 工作流完成，再重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z` 核查结果与预发布保护（`PRERELEASE_FIX_REQUIRED == true` 时立即执行 `gh release edit vX.Y.Z --prerelease=true`）；若 CI 失败或资产尚未到位，报告 `ci_distribution_failed` / `pending_ci_distribution` 并停止后续发布动作（严禁回退上传本地未签名验收包），随后仍须完成 6C 的主干回流与 `RELEASE_FREEZE_TAG` 解锁（保留 `release/vX.Y.Z` 工作树便于排查重试）；待远端正式资产挂载齐备后，按需执行只读 `verify-dmg --remote-official` 核验即可，绝不补传校验文件。
         - **模式 C（`ASSET_PUBLISHER == unspecified`，未明确声明允许本地分发——安全默认禁传）**：严禁上传本地产物或从本机转正含二进制的草稿，报告 `pending_distribution_policy_unspecified`，提示项目维护者通过 `DEFAULT_RELEASE_ASSET_PUBLISHER` 明确指定 `external-deploy`、`ci-workflow`、`source-only` 或 `local-explicit`（若 `CI_CREATES_RELEASE == false` 且远端无 Release，最多保留无附件发布说明草稿），并继续执行 6C 清理。
         - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；仅当 `publish-plan` 返回 `ALLOW_LOCAL_PUBLISH_RELEASE == true`（`CI_CREATES_RELEASE == false` 且远端无二进制附件）时，使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release（预发布加 `--prerelease`）。
-        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：仅当 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时，方可执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格验签的本地产物与干净 `SHA256SUMS.txt`（默认禁止 `--clobber` 覆盖远端已有资产），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
-   - **6C · 路径 B 主干前向回流同步与发完即焚清理**：
-     - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干后执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。
-     - 若开启了 `--freeze-main` 则执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干；输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）。
+        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：macOS `.dmg` 须先通过 `verify-dmg`，非 DMG 产物（tarball / wheel / CLI / Linux / Windows 安装包）须先通过 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <file...>` 落盘当前 HEAD 的校验清单与 `SHA256SUMS.txt`；仅当 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时，方可执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格校验的本地产物与干净 `SHA256SUMS.txt`（默认禁止 `--clobber` 覆盖远端已有资产），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+   - **6C · 路径 B 主干前向回流同步与按分发态收尾清理**：
+     - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。合入后按 6B 分发状态收尾远端分支：若正式分发已完成，执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`；若处于待分发 / 远端失败 / 阻塞状态（`pending_*` / `ci_distribution_failed` / `blocked_*`），仅删除 `chore/sync-release-vX.Y.Z`（保留 `release/vX.Y.Z` 远端与本地分支），并立即 `git checkout release/vX.Y.Z` 切回发版分支，确保后续排查重试或 `verify-dmg --remote-official` 只读复验仍通过分支门禁。
+     - 若开启了 `--freeze-main` 则务必执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干。若 6B 正式分发已完成，输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）；若 6B 处于待分发 / 远端失败 / 阻塞状态，则**保留 `release/vX.Y.Z` 工作树不输出 `wt remove` 指令**，仅输出当前分发状态摘要、固定 Tag/SHA 交接信息与后续只读复验/重试指引。
 ~~~~
 
 #### 3.4 生成封账型评审宪章 `REVIEW.md`

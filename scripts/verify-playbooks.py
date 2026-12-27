@@ -276,7 +276,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [m.group(1) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n\s*PY", txt, re.S)]
-    check(len(py_blocks) == 14, f"{name}: expected 14 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 15, f"{name}: expected 15 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -3265,7 +3265,8 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             f"Unmounted fallback .app was falsely marked distributable: {unmnt_meta}",
         )
 
-        # #12: Mounted Developer ID under local-explicit -> writes SHA256SUMS.txt & unlocks publish-plan; re-verifying under external-deploy unlinks SHA256SUMS.txt
+        # #12 + R2-#1: Mounted Developer ID under local-explicit -> mounts WITHOUT -noverify, writes SHA256SUMS.txt & unlocks publish-plan; re-verifying under external-deploy unlinks SHA256SUMS.txt
+        hdiutil_log.write_text("", encoding="utf-8")
         r_did_ok = subprocess.run(
             ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
             cwd=str(loc_repo),
@@ -3273,11 +3274,24 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             capture_output=True,
             env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
         )
+        did_hdi_calls = hdiutil_log.read_text("utf-8")
+        r_did_plan = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        did_plan_kv = _parse_kv_output(r_did_plan.stdout)
         check(
             r_did_ok.returncode == 0
+            and "-noverify" not in did_hdi_calls
             and (loc_qa_dir / "SHA256SUMS.txt").is_file()
-            and loc_dmg.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8"),
-            f"Mounted Developer ID verify-dmg under local-explicit failed to emit SHA256SUMS.txt: {r_did_ok.stderr}",
+            and loc_dmg.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8")
+            and r_did_plan.returncode == 0
+            and did_plan_kv.get("ALLOW_ASSET_WRITE") == "true"
+            and did_plan_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+            f"Mounted Developer ID verify-dmg under local-explicit failed invariants: rc={r_did_ok.returncode} err={r_did_ok.stderr} hdi={did_hdi_calls} plan={did_plan_kv}",
         )
         r_ext_unlink = subprocess.run(
             ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
@@ -3571,62 +3585,153 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         f"source-only failed to block promotion of asset-bearing draft: {src_blk_kv}",
     )
 
-    # #13: Hot-upgrade must preserve export DEFAULT_RELEASE_ASSET_PUBLISHER and reject duplicate/superseded assignments
-    rpf_loc.write_text(
-        re.sub(
-            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-            'export DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-            rpf_loc.read_text("utf-8"),
-            count=1,
-            flags=re.M,
-        ),
-        encoding="utf-8",
-    )
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
-    check(
-        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
-        "Hot-upgrade dropped export DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy!",
-    )
-    rpf_loc.write_text(
-        re.sub(
-            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-            'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-            rpf_loc.read_text("utf-8"),
-            count=1,
-            flags=re.M,
-        ),
-        encoding="utf-8",
-    )
-    r_dup_upg = subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
+    # R2-#2: verify-artifacts non-DMG local-explicit flow, .dmg/.pkg/basename rejection, remote-only dmg-verified coexistence, and record-build cleanup
+    tar_art = loc_repo / ".wt-meta" / "dist-local" / "demo-linux-x86_64.tar.gz"
+    tar_art.write_bytes(b"NON_DMG_TARBALL_RELEASE_ARTIFACT_V1")
+    pkg_art = loc_repo / ".wt-meta" / "dist-local" / "Demo.pkg"
+    pkg_art.write_bytes(b"APPLE_PKG_ARTIFACT")
+    r_va_dmg = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(loc_dmg)],
+        cwd=str(loc_repo),
         text=True,
         capture_output=True,
+        env=rel_env,
+    )
+    r_va_pkg = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(pkg_art)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
     )
     check(
-        r_dup_upg.returncode != 0 and "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments" in r_dup_upg.stderr,
-        f"Hot-upgrade failed to reject duplicate DEFAULT_RELEASE_ASSET_PUBLISHER (risking restoring superseded local-explicit): {r_dup_upg.stderr}",
+        r_va_dmg.returncode != 0 and r_va_pkg.returncode != 0,
+        f"verify-artifacts failed to reject .dmg/.pkg inputs: dmg={r_va_dmg.returncode} pkg={r_va_pkg.returncode}",
     )
+    # Coexistence: even if dmg-verified.json exists with ONLY remote_official_artifacts, non-DMG verify-artifacts must still work
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "mounted_ok": True,
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_va_ok = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    r_va_plan = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    va_plan_kv = _parse_kv_output(r_va_plan.stdout)
+    check(
+        r_va_ok.returncode == 0
+        and (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").is_file()
+        and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+        and r_va_plan.returncode == 0
+        and va_plan_kv.get("ALLOW_ASSET_WRITE") == "true"
+        and va_plan_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+        f"verify-artifacts non-DMG local-explicit flow failed: rc={r_va_ok.returncode} err={r_va_ok.stderr} plan={va_plan_kv}",
+    )
+    # Forging a .dmg entry or mismatched basename in LOCAL_DIST_ARTIFACTS.json must be rejected by publish-plan
+    for forged_path, forged_fn in ((loc_dmg, loc_dmg.name), (tar_art, "renamed.tar.gz"), (tar_art, "../demo-linux-x86_64.tar.gz")):
+        f_sha = hashlib.sha256(forged_path.read_bytes()).hexdigest()
+        (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").write_text(
+            json.dumps({"verified_sha": loc_head, "artifacts": [{"path": str(forged_path), "filename": forged_fn, "sha256": f_sha}]}),
+            encoding="utf-8",
+        )
+        (loc_qa_dir / "SHA256SUMS.txt").write_text(f"{f_sha}  {forged_fn}\n", encoding="utf-8")
+        r_forge = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        forge_kv = _parse_kv_output(r_forge.stdout)
+        check(
+            r_forge.returncode == 0
+            and forge_kv.get("ALLOW_ASSET_WRITE") == "false"
+            and forge_kv.get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
+            f"Forged LOCAL_DIST_ARTIFACTS.json ({forged_fn}) bypassed publish-plan: {forge_kv}",
+        )
+    # record-build must clean up LOCAL_DIST_ARTIFACTS.json and SHA256SUMS.txt
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(
+        not (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").exists() and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        "record-build failed to remove stale LOCAL_DIST_ARTIFACTS.json / SHA256SUMS.txt!",
+    )
+    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
 
-    # Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER in release-preflight.sh must fail-closed on hot-upgrade apply
-    rpf_loc.write_text(
-        re.sub(
-            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*\nDEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-            'DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"',
-            rpf_loc.read_text("utf-8"),
-            count=1,
-            flags=re.M,
-        ),
-        encoding="utf-8",
-    )
-    r_bad_upg = subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
-        text=True,
-        capture_output=True,
-    )
-    check(
-        r_bad_upg.returncode != 0 and "Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER" in r_bad_upg.stderr,
-        f"Hot-upgrade failed to reject invalid pre-existing DEFAULT_RELEASE_ASSET_PUBLISHER: {r_bad_upg.stderr}",
-    )
+    # #13 + R2-#4: Hot-upgrade must preserve column-0 export/readonly/declare static literals and reject duplicates, indented conditionals, unset, chained, and := overrides
+    for valid_stmt in (
+        'export DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+        'readonly DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+        'declare -rx DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+    ):
+        rpf_loc.write_text(
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                valid_stmt,
+                rpf_loc.read_text("utf-8"),
+                count=1,
+                flags=re.M,
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+        check(
+            'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+            f"Hot-upgrade dropped {valid_stmt}!",
+        )
+
+    baseline_rpf_txt = rpf_loc.read_text("utf-8")
+    for bad_stmt, err_label in (
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "duplicate"),
+        ('if true; then\n  DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "indented conditional"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', "unset override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue && DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "chained override"),
+        (': "${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', "parameter expansion :="),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', "invalid value"),
+    ):
+        rpf_loc.write_text(
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                bad_stmt,
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ),
+            encoding="utf-8",
+        )
+        r_bad_upg = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
+            text=True,
+            capture_output=True,
+        )
+        check(
+            r_bad_upg.returncode != 0,
+            f"Hot-upgrade failed to fail-closed on {err_label} DEFAULT_RELEASE_ASSET_PUBLISHER: {r_bad_upg.stdout} {r_bad_upg.stderr}",
+        )
 
     print("[OK] Decoupled release distribution policy 2x3 matrix, verify-dmg isolation & hot-upgrade preservation E2E passed")
 
