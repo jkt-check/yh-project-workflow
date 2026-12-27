@@ -3779,14 +3779,15 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         )
 
     baseline_rpf_txt = rpf_loc.read_text("utf-8")
-    # R3-#2: Quoted << (e.g. inside DEFAULT_RELEASE_BUILD_CMD), arithmetic bit-shifts, and multi-heredoc lines must NOT swallow publisher config or overrides
+    # R3-#2 + R4-#1/#2/#3: Zero-skip parser must preserve DEFAULT_RELEASE_ASSET_PUBLISHER alongside quoted <<, arithmetic <<,
+    # multi-line quotes, nested $( (echo ok) ), ${BAR:-"1 << BITS"}, and $'\'' without phantom-heredoc desync or false failures
     rpf_loc.write_text(
         re.sub(
             r"^DEFAULT_RELEASE_BUILD_CMD=.*$",
             "DEFAULT_RELEASE_BUILD_CMD=\"python3 -c 'assert (1 << BITS) >= 0' && echo ok\"",
             re.sub(
                 r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'MASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"\ncat <<A; cat <<B\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nA\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nB',
+                'MASK=$((1 << SHIFT))\nX="${BAR:-"1 << BITS"}"\nY="$( (echo ok) && echo "1 << PY " )"\nSEP=$\'\\\'\' ; echo \'1 << PY \'\nML="line1\n1 << PY\nline3"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
                 baseline_rpf_txt,
                 count=1,
                 flags=re.M,
@@ -3799,17 +3800,20 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
     check(
         'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
-        "Hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER when preceded by quoted/arithmetic << or followed by multi-heredoc!",
+        "Hot-upgrade lost or falsely rejected DEFAULT_RELEASE_ASSET_PUBLISHER alongside complex Bash constructs!",
     )
 
     for bad_stmt, err_label in (
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "duplicate"),
         ('if true; then\n  DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "indented conditional"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', "unset override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset "DEFAULT_RELEASE_ASSET_PUBLISHER"', "quoted unset override"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue && DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "chained override"),
         (': "${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', "parameter expansion :="),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "arithmetic bitshift before override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<UNCLOSED_EOF\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "unterminated heredoc fail-closed"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nML="\n1 << PY\n"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "multiline quote <<PY before override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nX="$( (echo ok) && echo "1 << PY " )"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "nested cmdsub before override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<\'EOF\' >/dev/null && \\\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"\nbody\nEOF', "backslash-continued heredoc override"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', "invalid value"),
     ):
         rpf_loc.write_text(
