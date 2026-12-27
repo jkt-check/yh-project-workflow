@@ -5733,25 +5733,58 @@ payload["local_qa_artifacts"] = local_qa
 payload["remote_official_artifacts"] = remote_off
 payload["distributable_artifacts"] = dist_list
 payload["artifacts"] = local_qa
+
+non_dmg_qa = []
+non_dmg_dist = []
+non_dmg_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
+if os.path.isfile(non_dmg_p):
+    try:
+        ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
+        if isinstance(ndm, dict) and ndm.get("verified_sha") == v_sha and isinstance(ndm.get("artifacts"), list):
+            for it in ndm["artifacts"]:
+                if isinstance(it, dict) and it.get("sha256") and it.get("filename"):
+                    non_dmg_qa.append(it)
+                    if eff_pub == "local-explicit" and (role == "local_qa" or it.get("distributable") is True):
+                        non_dmg_dist.append(it)
+    except Exception:
+        non_dmg_qa = []
+        non_dmg_dist = []
+
+if role == "local_qa":
+    dmg_names = set(item["dmg_filename"] for item in local_qa if item.get("dmg_filename"))
+    non_dmg_names = set(item["filename"] for item in non_dmg_qa if item.get("filename"))
+    overlap = sorted(dmg_names & non_dmg_names)
+    if overlap:
+        sys.stderr.write("ERROR: verify-dmg 与 LOCAL_DIST_ARTIFACTS.json 存在重名产物: %s\n" % ", ".join(overlap))
+        sys.exit(1)
+
 with open(out_p, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
 
-if local_qa:
+local_qa_pairs = [(item["sha256"], item["dmg_filename"]) for item in local_qa] + [(item["sha256"], item["filename"]) for item in non_dmg_qa]
+if local_qa_pairs:
     with open(local_sums_p, "w", encoding="utf-8") as sf:
-        for item in local_qa:
-            sf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+        for h_hex, name_str in local_qa_pairs:
+            sf.write("%s  %s\n" % (h_hex, name_str))
 if remote_off:
     with open(remote_sums_p, "w", encoding="utf-8") as rf:
         for item in remote_off:
             rf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+
+has_unsigned_local_dmg = any(not (x.get("mounted_ok") is True and x.get("codesign") == "verified_strict") for x in local_qa)
+combined_dist_pairs = (
+    [(item["sha256"], item["dmg_filename"]) for item in dist_list]
+    + [(item["sha256"], item["filename"]) for item in non_dmg_dist]
+) if (eff_pub == "local-explicit" and not has_unsigned_local_dmg) else []
+
 if role == "local_qa":
-    if eff_pub == "local-explicit" and dist_list:
+    if combined_dist_pairs:
         with open(dist_sums_p, "w", encoding="utf-8") as df:
-            for item in dist_list:
-                df.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+            for h_hex, name_str in combined_dist_pairs:
+                df.write("%s  %s\n" % (h_hex, name_str))
     elif os.path.isfile(dist_sums_p):
         os.unlink(dist_sums_p)
-elif (eff_pub != "local-explicit" or not dist_list) and os.path.isfile(dist_sums_p):
+elif (eff_pub != "local-explicit" or has_unsigned_local_dmg or not combined_dist_pairs) and os.path.isfile(dist_sums_p):
     os.unlink(dist_sums_p)
 PY
     # 若当前 HEAD 已获 judge 签发 QA_APPROVED，同步刷新内部 QA 报告 RELEASE_VERIFICATION.md（严格区分本地验收包与远端只读复验包，禁止混写且严禁贴入外部部署模式公开正文）
@@ -5866,18 +5899,44 @@ for raw_p in file_args:
         "distributable": bool(eff_pub == "local-explicit"),
     })
 
+dmg_local_qa = []
+dmg_p = os.path.join(qa_dir, "dmg-verified.json")
+if os.path.isfile(dmg_p):
+    try:
+        dmeta = json.load(open(dmg_p, "r", encoding="utf-8"))
+        if isinstance(dmeta, dict) and dmeta.get("verified_sha") == head_sha:
+            if isinstance(dmeta.get("local_qa_artifacts"), list):
+                dmg_local_qa = [x for x in dmeta["local_qa_artifacts"] if isinstance(x, dict) and x.get("sha256") and x.get("dmg_filename")]
+            elif isinstance(dmeta.get("artifacts"), list):
+                dmg_local_qa = [x for x in dmeta["artifacts"] if isinstance(x, dict) and x.get("sha256") and x.get("dmg_filename")]
+    except Exception:
+        dmg_local_qa = []
+
+dmg_names = set(x["dmg_filename"] for x in dmg_local_qa)
+overlap = sorted(seen_names & dmg_names)
+if overlap:
+    sys.stderr.write("ERROR: verify-artifacts 与 dmg-verified.json 存在重名产物: %s\n" % ", ".join(overlap))
+    sys.exit(1)
+
+dmg_has_unsigned = any(not (x.get("mounted_ok") is True and x.get("codesign") == "verified_strict") for x in dmg_local_qa)
+dmg_dist = [x for x in dmg_local_qa if eff_pub == "local-explicit" and x.get("mounted_ok") is True and x.get("codesign") == "verified_strict"]
+
 out_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
 with open(out_p, "w", encoding="utf-8") as out:
     json.dump({"verified_sha": head_sha, "asset_publisher": eff_pub, "artifacts": entries}, out, indent=2)
 
 local_sums_p = os.path.join(qa_dir, "LOCAL_QA_SHA256SUMS.txt")
 with open(local_sums_p, "w", encoding="utf-8") as sf:
+    for item in dmg_local_qa:
+        sf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
     for item in entries:
         sf.write("%s  %s\n" % (item["sha256"], item["filename"]))
 
 dist_sums_p = os.path.join(qa_dir, "SHA256SUMS.txt")
-if eff_pub == "local-explicit":
+if eff_pub == "local-explicit" and not dmg_has_unsigned:
     with open(dist_sums_p, "w", encoding="utf-8") as df:
+        for item in dmg_dist:
+            df.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
         for item in entries:
             df.write("%s  %s\n" % (item["sha256"], item["filename"]))
 elif os.path.isfile(dist_sums_p):
@@ -6978,7 +7037,7 @@ if has_dmg_meta:
 non_dmg_artifacts = []
 non_dmg_stale = False
 non_dmg_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
-if not local_qa and not local_dmg_stale and os.path.isfile(non_dmg_p):
+if not local_dmg_stale and os.path.isfile(non_dmg_p):
     try:
         ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
         if isinstance(ndm, dict) and ndm.get("verified_sha") == head_sha and isinstance(ndm.get("artifacts"), list):
@@ -6991,40 +7050,33 @@ if not local_qa and not local_dmg_stale and os.path.isfile(non_dmg_p):
 local_dmg_unsigned = any((x.get("codesign") != "verified_strict" or x.get("mounted_ok") is not True) for x in local_qa)
 local_integrity_ok = False
 local_distributable = []
-if local_upload_allowed and not local_dmg_stale and not non_dmg_stale:
+if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local_qa or non_dmg_artifacts) and not local_dmg_unsigned:
     sums_pairs = _parse_checksum_manifest(os.path.join(qa_dir, "SHA256SUMS.txt"))
-    if local_qa and not local_dmg_unsigned:
-        expected_pairs = []
-        seen_fn = set()
-        all_match = True
-        for x in local_qa:
-            ap = str(x.get("dmg_path", ""))
-            rec_sha = str(x.get("sha256", "")).lower()
-            fn = str(x.get("dmg_filename", ""))
-            if (
-                not ap
-                or not os.path.isfile(ap)
-                or len(rec_sha) != 64
-                or any(c not in "0123456789abcdef" for c in rec_sha)
-                or not fn
-                or "/" in fn
-                or "\\" in fn
-                or ".." in fn
-                or os.path.basename(ap) != fn
-                or fn in seen_fn
-                or _sha256_file(ap).lower() != rec_sha
-            ):
-                all_match = False
-                break
-            seen_fn.add(fn)
-            expected_pairs.append((rec_sha, fn))
-        if all_match and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
-            local_integrity_ok = True
-            local_distributable = list(local_qa)
-    elif non_dmg_artifacts:
-        expected_pairs = []
-        seen_fn = set()
-        all_match = True
+    expected_pairs = []
+    seen_fn = set()
+    all_match = True
+    for x in local_qa:
+        ap = str(x.get("dmg_path", ""))
+        rec_sha = str(x.get("sha256", "")).lower()
+        fn = str(x.get("dmg_filename", ""))
+        if (
+            not ap
+            or not os.path.isfile(ap)
+            or len(rec_sha) != 64
+            or any(c not in "0123456789abcdef" for c in rec_sha)
+            or not fn
+            or "/" in fn
+            or "\\" in fn
+            or ".." in fn
+            or os.path.basename(ap) != fn
+            or fn in seen_fn
+            or _sha256_file(ap).lower() != rec_sha
+        ):
+            all_match = False
+            break
+        seen_fn.add(fn)
+        expected_pairs.append((rec_sha, fn))
+    if all_match:
         for x in non_dmg_artifacts:
             ap = str(x.get("path", ""))
             rec_sha = str(x.get("sha256", "")).lower()
@@ -7049,9 +7101,9 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale:
                 break
             seen_fn.add(fn)
             expected_pairs.append((rec_sha, fn))
-        if all_match and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
-            local_integrity_ok = True
-            local_distributable = list(non_dmg_artifacts)
+    if all_match and expected_pairs and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
+        local_integrity_ok = True
+        local_distributable = list(local_qa) + list(non_dmg_artifacts)
 
 allow_asset_write = False
 allow_supp_checksum = False

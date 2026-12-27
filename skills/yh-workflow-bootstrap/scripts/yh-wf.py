@@ -7,6 +7,7 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
+from collections import deque
 import json
 import os
 import pathlib
@@ -16,7 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 CLI_PLAYBOOK_NAME = "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
 ORCA_PLAYBOOK_NAME = "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
@@ -311,15 +312,12 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
 
 
 def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly, skipping heredocs and failing closed on overrides/conditionals."""
+    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly, skipping real heredocs and failing closed on overrides/conditionals."""
     col0_assign_re = re.compile(
         r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
     )
     strict_val_re = re.compile(
         r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
-    )
-    heredoc_open_re = re.compile(
-        r"(?<!<)<<(?!<)(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=[ \t]*(?:$|[;#|&><)]))"
     )
     any_mutation_re = re.compile(
         r"(?:\bDEFAULT_RELEASE_ASSET_PUBLISHER(?:\+?=)|\bunset(?:[ \t]+-[fv]+)*[ \t]+(?:[^\n#]*\s)?DEFAULT_RELEASE_ASSET_PUBLISHER\b|\$\{DEFAULT_RELEASE_ASSET_PUBLISHER:?=)"
@@ -344,21 +342,146 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
                 return line[:i]
         return line
 
+    def _extract_heredocs_from_line(line: str) -> List[Tuple[bool, str]]:
+        """Scan unquoted, non-arithmetic shell tokens (including inside $(...)) for << / <<- heredoc delimiters."""
+        found: List[Tuple[bool, str]] = []
+        stack: List[Tuple[str, int]] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            mode = stack[-1][0] if stack else "normal"
+            ch = line[i]
+            if mode == "sq":
+                if ch == "'":
+                    stack.pop()
+                i += 1
+                continue
+            if mode == "dq":
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    stack.pop()
+                    i += 1
+                    continue
+                if line[i : i + 3] == "$((":
+                    stack.append(("arith", 0))
+                    i += 3
+                    continue
+                if line[i : i + 2] == "$(":
+                    stack.append(("cmdsub", 0))
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if mode == "arith":
+                depth = stack[-1][1]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "(":
+                    stack[-1] = ("arith", depth + 1)
+                    i += 1
+                    continue
+                if ch == ")":
+                    if depth > 0:
+                        stack[-1] = ("arith", depth - 1)
+                        i += 1
+                        continue
+                    if i + 1 < n and line[i + 1] == ")":
+                        stack.pop()
+                        i += 2
+                        continue
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                stack.append(("sq", 0))
+                i += 1
+                continue
+            if ch == '"':
+                stack.append(("dq", 0))
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+                break
+            if line[i : i + 3] == "$((":
+                stack.append(("arith", 0))
+                i += 3
+                continue
+            if line[i : i + 2] == "$(":
+                stack.append(("cmdsub", 0))
+                i += 2
+                continue
+            if line[i : i + 2] == "((":
+                stack.append(("arith", 0))
+                i += 2
+                continue
+            if mode == "cmdsub" and ch == ")":
+                stack.pop()
+                i += 1
+                continue
+            if line[i : i + 2] == "<<":
+                if i + 2 < n and line[i + 2] == "<":
+                    i += 3
+                    continue
+                j = i + 2
+                strip_tabs = False
+                if j < n and line[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and line[j] in " \t":
+                    j += 1
+                delim_chars: List[str] = []
+                while j < n and line[j] not in " \t;|&><()#":
+                    c = line[j]
+                    if c == "'" and j + 1 < n:
+                        k = line.find("'", j + 1)
+                        if k == -1:
+                            delim_chars.append(line[j + 1 :])
+                            j = n
+                            break
+                        delim_chars.append(line[j + 1 : k])
+                        j = k + 1
+                    elif c == '"' and j + 1 < n:
+                        j += 1
+                        while j < n and line[j] != '"':
+                            if line[j] == "\\" and j + 1 < n and line[j + 1] in ('"', "\\", "$", "`"):
+                                delim_chars.append(line[j + 1])
+                                j += 2
+                            else:
+                                delim_chars.append(line[j])
+                                j += 1
+                        if j < n and line[j] == '"':
+                            j += 1
+                    elif c == "\\" and j + 1 < n:
+                        delim_chars.append(line[j + 1])
+                        j += 2
+                    else:
+                        delim_chars.append(c)
+                        j += 1
+                delim = "".join(delim_chars)
+                if delim:
+                    found.append((strip_tabs, delim))
+                i = j
+                continue
+            i += 1
+        return found
+
     matches: List[Tuple[str, Optional[str], Optional[str]]] = []
-    heredoc_end: Optional[str] = None
-    heredoc_strip_tabs = False
+    heredoc_queue: Deque[Tuple[bool, str]] = deque()
     for raw_ln in script_text.splitlines():
-        if heredoc_end is not None:
-            chk = raw_ln.lstrip("\t") if heredoc_strip_tabs else raw_ln
-            if chk == heredoc_end:
-                heredoc_end = None
-                heredoc_strip_tabs = False
+        if heredoc_queue:
+            strip_tabs, end_delim = heredoc_queue[0]
+            chk = raw_ln.lstrip("\t") if strip_tabs else raw_ln
+            if chk == end_delim:
+                heredoc_queue.popleft()
             continue
         code_ln = _strip_unquoted_comment(raw_ln)
-        m_hd = heredoc_open_re.search(code_ln)
-        if m_hd:
-            heredoc_strip_tabs = m_hd.group(1) == "-"
-            heredoc_end = m_hd.group(3)
+        for hd in _extract_heredocs_from_line(raw_ln):
+            heredoc_queue.append(hd)
         if not code_ln.strip():
             continue
         m_col0 = col0_assign_re.match(raw_ln)
@@ -390,6 +513,13 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
                 )
             )
 
+    if heredoc_queue:
+        unclosed = ", ".join(repr(d) for _, d in heredoc_queue)
+        return (
+            None,
+            None,
+            f"Unterminated heredoc ({unclosed}) while parsing DEFAULT_RELEASE_ASSET_PUBLISHER; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to override",
+        )
     if not matches:
         return None, None, None
     if len(matches) > 1:

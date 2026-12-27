@@ -3674,6 +3674,80 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             and forge_kv.get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
             f"Forged LOCAL_DIST_ARTIFACTS.json ({forged_fn}) bypassed publish-plan: {forge_kv}",
         )
+    # R3-#1: Real verify-dmg --remote-official after verify-artifacts preserves SHA256SUMS.txt, and mixed verify-dmg + verify-artifacts works in both orders
+    if sys.platform == "darwin":
+        # (a) verify-artifacts followed by real verify-dmg --remote-official must preserve SHA256SUMS.txt & publish-plan readiness
+        (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+        r_va_then_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        r_rem_after_va = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        r_plan_after_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        plan_after_rem_kv = _parse_kv_output(r_plan_after_rem.stdout)
+        check(
+            r_va_then_rem.returncode == 0
+            and r_rem_after_va.returncode == 0
+            and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+            and tar_art.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8")
+            and plan_after_rem_kv.get("ALLOW_ASSET_WRITE") == "true"
+            and plan_after_rem_kv.get("LOCAL_DISTRIBUTABLE_COUNT") == "1"
+            and plan_after_rem_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+            f"verify-dmg --remote-official after verify-artifacts broke SHA256SUMS.txt or publish-plan: {plan_after_rem_kv}",
+        )
+        # (b) Cross-platform mixed release: verify-dmg then verify-artifacts AND verify-artifacts then verify-dmg -> both artifacts in SHA256SUMS.txt & LOCAL_DISTRIBUTABLE_COUNT=2
+        for order_label, first_cmd, second_cmd in (
+            (
+                "dmg-then-artifacts",
+                (["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)], {**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"}),
+                (["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)], rel_env),
+            ),
+            (
+                "artifacts-then-dmg",
+                (["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)], rel_env),
+                (["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)], {**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"}),
+            ),
+        ):
+            (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+            (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").unlink(missing_ok=True)
+            (loc_qa_dir / "SHA256SUMS.txt").unlink(missing_ok=True)
+            r1 = subprocess.run(first_cmd[0], cwd=str(loc_repo), text=True, capture_output=True, env=first_cmd[1])
+            r2 = subprocess.run(second_cmd[0], cwd=str(loc_repo), text=True, capture_output=True, env=second_cmd[1])
+            r_mp = subprocess.run(
+                ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+                cwd=str(loc_repo),
+                text=True,
+                capture_output=True,
+                env=rel_env,
+            )
+            mp_kv = _parse_kv_output(r_mp.stdout)
+            sums_txt = (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8") if (loc_qa_dir / "SHA256SUMS.txt").is_file() else ""
+            check(
+                r1.returncode == 0
+                and r2.returncode == 0
+                and loc_dmg.name in sums_txt
+                and tar_art.name in sums_txt
+                and mp_kv.get("ALLOW_ASSET_WRITE") == "true"
+                and mp_kv.get("LOCAL_DISTRIBUTABLE_COUNT") == "2"
+                and mp_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+                f"Mixed verify-dmg + verify-artifacts ({order_label}) failed: r1={r1.returncode}/{r1.stderr} r2={r2.returncode}/{r2.stderr} kv={mp_kv} sums={sums_txt}",
+            )
+
     # record-build must clean up LOCAL_DIST_ARTIFACTS.json and SHA256SUMS.txt
     subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
     check(
@@ -3705,12 +3779,37 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         )
 
     baseline_rpf_txt = rpf_loc.read_text("utf-8")
+    # R3-#2: Quoted << (e.g. inside DEFAULT_RELEASE_BUILD_CMD), arithmetic bit-shifts, and multi-heredoc lines must NOT swallow publisher config or overrides
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_BUILD_CMD=.*$",
+            "DEFAULT_RELEASE_BUILD_CMD=\"python3 -c 'assert (1 << BITS) >= 0' && echo ok\"",
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'MASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"\ncat <<A; cat <<B\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nA\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nB',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ),
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER when preceded by quoted/arithmetic << or followed by multi-heredoc!",
+    )
+
     for bad_stmt, err_label in (
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "duplicate"),
         ('if true; then\n  DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "indented conditional"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', "unset override"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue && DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "chained override"),
         (': "${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', "parameter expansion :="),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "arithmetic bitshift before override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<UNCLOSED_EOF\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "unterminated heredoc fail-closed"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', "invalid value"),
     ):
         rpf_loc.write_text(
