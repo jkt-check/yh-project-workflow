@@ -310,6 +310,60 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
     return raw_assign, val
 
 
+def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly, detecting duplicates, exports, and invalid/dynamic forms."""
+    any_assign_re = re.compile(r"^[ \t]*(?:export[ \t]+)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$")
+    strict_val_re = re.compile(
+        r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s"'#]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
+    )
+    matches: List[Tuple[str, Optional[str], Optional[str]]] = []
+    for raw_ln in script_text.splitlines():
+        if raw_ln.lstrip().startswith("#"):
+            continue
+        m_any = any_assign_re.match(raw_ln)
+        if not m_any:
+            continue
+        rhs = m_any.group(1)
+        m_strict = strict_val_re.match(rhs)
+        if not m_strict:
+            matches.append((raw_ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {raw_ln.strip()!r}"))
+            continue
+        if m_strict.group(1) is not None:
+            val = unescape_bash_double_quoted(m_strict.group(1))
+        elif m_strict.group(2) is not None:
+            val = m_strict.group(2)
+        else:
+            val = m_strict.group(3) or ""
+        if "<Initializer Agent" in val:
+            continue
+        if any(ch in val for ch in ("$", "`")):
+            matches.append((raw_ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {raw_ln.strip()!r}"))
+            continue
+        matches.append((raw_ln.strip(), val.strip(), None))
+
+    if not matches:
+        return None, None, None
+    if len(matches) > 1:
+        return (
+            None,
+            None,
+            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments found ({len(matches)}); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to resolve ambiguity",
+        )
+    _, val, parse_err = matches[0]
+    if parse_err is not None:
+        return None, None, parse_err
+    assert val is not None
+    if val == "":
+        return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
+    if val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        return (
+            None,
+            val,
+            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={val!r}: pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to replace it",
+        )
+    return f'DEFAULT_RELEASE_ASSET_PUBLISHER="{val}"', val, None
+
+
 def replace_bash_assignment(script_text: str, var_name: str, replacement_line: str) -> str:
     pat = re.compile(
         r"^"
@@ -810,11 +864,12 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
 
     existing_release_build_cmd: Optional[str] = None
     existing_release_asset_publisher: Optional[str] = None
+    existing_release_asset_publisher_err: Optional[str] = None
     if rpf_path.is_file():
         rpf_txt = rpf_path.read_text(encoding="utf-8", errors="replace")
         _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
-        _, existing_release_asset_publisher = extract_bash_assignment(
-            rpf_txt, "DEFAULT_RELEASE_ASSET_PUBLISHER"
+        _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
+            extract_release_asset_publisher_config(rpf_txt)
         )
 
     existing_gate5_block: Optional[str] = None
@@ -860,7 +915,10 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
 
     ci_creates_rel = len(ci_release_files) > 0
     existing_pub = (existing_release_asset_publisher or "").strip()
-    if existing_pub in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+    if existing_release_asset_publisher_err:
+        eff_pub = "<invalid-repo-config>"
+        pub_source = "invalid"
+    elif existing_pub in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
         eff_pub = existing_pub
         pub_source = "repo_config"
     elif existing_pub:
@@ -1243,12 +1301,13 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     raw_rb_line: Optional[str] = None
     raw_ap_line: Optional[str] = None
     raw_ap_val: Optional[str] = None
+    raw_ap_err: Optional[str] = None
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
     if rpf_path.is_file():
         old_rpf = rpf_path.read_text(encoding="utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
-        raw_ap_line, raw_ap_val = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_ASSET_PUBLISHER")
+        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf)
         raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
 
     if args.release_build_cmd or not raw_rb_line:
@@ -1265,14 +1324,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             "DEFAULT_RELEASE_ASSET_PUBLISHER",
             f'DEFAULT_RELEASE_ASSET_PUBLISHER="{effective_written_asset_pub}"',
         )
+    elif raw_ap_err:
+        raise ValueError(f"{raw_ap_err} (in {rpf_path})")
     elif raw_ap_line and raw_ap_val in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
         effective_written_asset_pub = str(raw_ap_val)
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
-    elif raw_ap_val:
-        raise ValueError(
-            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={raw_ap_val!r} in {rpf_path}: "
-            f"pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to replace it"
-        )
 
     if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)

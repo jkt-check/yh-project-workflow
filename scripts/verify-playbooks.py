@@ -3039,23 +3039,119 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         f"rel-ci-auto remote-present must forbid supplemental upload: {ci_pkv}",
     )
 
-    # 5. local-explicit dual-state (unsigned local DMG blocked; verified_strict allowed when remote empty; existing remote assets protected) + source-only
+    # 5. local-explicit dual-state + P1 security/integrity hardening (#1-#13)
     loc_repo = setup_release_repo("rel-local-explicit", ci_creates_release=False, publisher_flag="local-explicit")
     rpf_loc = loc_repo / "scripts" / "release-preflight.sh"
     subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True)
     subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
     subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
-    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
-    subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    loc_qa_dir = loc_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
 
     rem_none = tmp / "rem-none-loc.json"
     rem_none.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
-    r_loc_uns = subprocess.run(
+
+    # #9: Missing dmg-verified.json right after record-build must NOT authorize local binary upload
+    r_loc_missing = subprocess.run(
         ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
         cwd=str(loc_repo),
         text=True,
         capture_output=True,
         env=rel_env,
+    )
+    loc_miss_kv = _parse_kv_output(r_loc_missing.stdout)
+    check(
+        r_loc_missing.returncode == 0
+        and loc_miss_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_miss_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_miss_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_local_artifact_verification",
+        f"local-explicit failed to block missing verification records: {loc_miss_kv}",
+    )
+
+    # #4: Offline publish-plan (without --remote-release-json) and non-404 gh errors must fail closed
+    r_off_plan = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--offline"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    off_kv = _parse_kv_output(r_off_plan.stdout)
+    check(
+        r_off_plan.returncode == 0
+        and off_kv.get("REMOTE_PROBE_STATUS") == "unverified_offline"
+        and off_kv.get("REMOTE_ASSET_STATE") == "unverified"
+        and off_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and off_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and off_kv.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == "false"
+        and off_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+        f"publish-plan --offline failed to fail closed: {off_kv}",
+    )
+
+    mock_gh_bin = tmp / "mock-gh-bin"
+    mock_gh_bin.mkdir(exist_ok=True)
+    mock_gh = mock_gh_bin / "gh"
+    mock_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "mode = os.environ.get('MOCK_GH_MODE', 'err')\n"
+        "if mode == 'not_found':\n"
+        "    sys.stderr.write('release not found\\n')\n"
+        "    sys.exit(1)\n"
+        "if mode == 'ok':\n"
+        "    print('{\"tagName\": \"v1.0.0\", \"isDraft\": false, \"isPrerelease\": false, \"assets\": []}')\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write('HTTP 502 Bad Gateway / SSO auth required\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+    gh_probe_env = dict(os.environ)
+    gh_probe_env.pop("RELEASE_OFFLINE", None)
+    gh_probe_env["PATH"] = str(mock_gh_bin) + os.pathsep + gh_probe_env.get("PATH", "")
+
+    r_gh_err = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**gh_probe_env, "MOCK_GH_MODE": "err"},
+    )
+    gh_err_kv = _parse_kv_output(r_gh_err.stdout)
+    check(
+        r_gh_err.returncode == 0
+        and gh_err_kv.get("REMOTE_PROBE_STATUS") == "probe_error"
+        and gh_err_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and gh_err_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and gh_err_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+        f"publish-plan masked gh non-404 error as missing release: {gh_err_kv}",
+    )
+    r_gh_404 = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**gh_probe_env, "MOCK_GH_MODE": "not_found"},
+    )
+    check(
+        r_gh_404.returncode == 0 and _parse_kv_output(r_gh_404.stdout).get("REMOTE_PROBE_STATUS") == "not_found",
+        f"publish-plan failed to recognize release-not-found probe: {r_gh_404.stdout}",
+    )
+
+    # #3: Unsigned local DMG blocked even if ALLOW_UNSIGNED_LOCAL_RELEASE=1 is set in env
+    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+    uns_override_env = {**rel_env, "ALLOW_UNSIGNED_LOCAL_RELEASE": "1"}
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)], cwd=str(loc_repo), check=True, capture_output=True, env=uns_override_env)
+    check(
+        not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        "ALLOW_UNSIGNED_LOCAL_RELEASE=1 bypassed signing and wrote SHA256SUMS.txt!",
+    )
+    r_loc_uns = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=uns_override_env,
     )
     loc_uns_kv = _parse_kv_output(r_loc_uns.stdout)
     check(
@@ -3063,18 +3159,177 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         and loc_uns_kv.get("ALLOW_ASSET_WRITE") == "false"
         and loc_uns_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
         and loc_uns_kv.get("DISTRIBUTION_STATUS") == "blocked_unsigned_local_artifact",
-        f"local-explicit failed to block unsigned local DMG: {loc_uns_kv}",
+        f"local-explicit failed to block unsigned local DMG (even with ALLOW_UNSIGNED_LOCAL_RELEASE=1): {loc_uns_kv}",
     )
 
-    # Simulate verified_strict local DMG -> allowed when remote empty, blocked when remote assets exist
-    loc_qa_dir = loc_repo / ".wt-meta" / "release-qa" / "v1.0.0"
-    loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
+    # #1 + #2 + #12 (Darwin live mock hdiutil & codesign E2E): real mounted Developer ID vs dev-signed vs unmounted fallback & --remote-official
+    if sys.platform == "darwin":
+        mock_mac_bin = tmp / "mock-mac-bin"
+        mock_mac_bin.mkdir(exist_ok=True)
+        hdiutil_log = tmp / "mock-hdiutil.log"
+        mock_hdi = mock_mac_bin / "hdiutil"
+        mock_hdi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            f"open({str(hdiutil_log)!r}, 'a', encoding='utf-8').write(' '.join(args) + '\\n')\n"
+            "if args and args[0] == 'detach':\n"
+            "    mp = args[1]\n"
+            "    if os.path.isdir(mp):\n"
+            "        for name in os.listdir(mp):\n"
+            "            p = os.path.join(mp, name)\n"
+            "            if os.path.isdir(p) and not os.path.islink(p):\n"
+            "                shutil.rmtree(p)\n"
+            "            else:\n"
+            "                os.unlink(p)\n"
+            "    sys.exit(0)\n"
+            "if args and args[0] == 'attach':\n"
+            "    if os.environ.get('MOCK_HDIUTIL_FAIL') == '1':\n"
+            "        sys.exit(1)\n"
+            "    mp = args[args.index('-mountpoint') + 1]\n"
+            "    src_app = os.environ['MOCK_MOUNTED_APP']\n"
+            "    shutil.copytree(src_app, os.path.join(mp, os.path.basename(src_app)))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        mock_hdi.chmod(0o755)
+        mock_cs = mock_mac_bin / "codesign"
+        mock_cs.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "cert_kind = os.environ.get('MOCK_CERT_KIND', 'dev')\n"
+            "req_arg = next((a for a in args if a.startswith('-R=')), '')\n"
+            "if '--verify' in args:\n"
+            "    if req_arg:\n"
+            "        if '1.2.840.113635.100.6.2.6' in req_arg and '1.2.840.113635.100.6.1.13' in req_arg and cert_kind == 'developer_id':\n"
+            "            sys.exit(0)\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0 if cert_kind in ('dev', 'developer_id') else 1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        mock_cs.chmod(0o755)
+        mac_env = {
+            **rel_env,
+            "PATH": str(mock_mac_bin) + os.pathsep + rel_env.get("PATH", ""),
+            "MOCK_MOUNTED_APP": str(loc_app),
+        }
+
+        # #2: Dev/self-signed cert mounted in DMG MUST be rejected by --remote-official and classified unsigned_or_adhoc_warning in local QA
+        r_dev_qa = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_CERT_KIND": "dev"},
+        )
+        check(
+            r_dev_qa.returncode == 0
+            and json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8")).get("codesign") == "unsigned_or_adhoc_warning"
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            f"Dev/self-signed cert was falsely accepted as verified_strict: {r_dev_qa.stderr}",
+        )
+        r_dev_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_CERT_KIND": "dev"},
+        )
+        check(r_dev_rem.returncode != 0, "verify-dmg --remote-official failed to reject dev-signed certificate!")
+
+        # #1: Unmounted fallback .app (even with Developer ID cert!) MUST fail --remote-official and never mark local QA distributable
+        r_unmnt_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "1", "MOCK_CERT_KIND": "developer_id"},
+        )
+        check(r_unmnt_rem.returncode != 0, "verify-dmg --remote-official fell back to unmounted .app!")
+        r_unmnt_qa = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "1", "MOCK_CERT_KIND": "developer_id"},
+        )
+        unmnt_meta = json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8"))
+        check(
+            r_unmnt_qa.returncode == 0
+            and unmnt_meta.get("mounted_ok") is False
+            and unmnt_meta.get("distributable") is False
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            f"Unmounted fallback .app was falsely marked distributable: {unmnt_meta}",
+        )
+
+        # #12: Mounted Developer ID under local-explicit -> writes SHA256SUMS.txt & unlocks publish-plan; re-verifying under external-deploy unlinks SHA256SUMS.txt
+        r_did_ok = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        check(
+            r_did_ok.returncode == 0
+            and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+            and loc_dmg.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8"),
+            f"Mounted Developer ID verify-dmg under local-explicit failed to emit SHA256SUMS.txt: {r_did_ok.stderr}",
+        )
+        r_ext_unlink = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id", "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+        )
+        check(
+            r_ext_unlink.returncode == 0 and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            "Re-running verify-dmg under external-deploy failed to unlink stale SHA256SUMS.txt!",
+        )
+
+        # #12: Passing verify-dmg --remote-official WITHOUT build.json writes REMOTE_VERIFIED_SHA256SUMS.txt, omits staged-app & SHA256SUMS.txt, and drops -noverify
+        (loc_qa_dir / "build.json").unlink(missing_ok=True)
+        shutil.rmtree(loc_qa_dir / "staged-app", ignore_errors=True)
+        hdiutil_log.write_text("", encoding="utf-8")
+        rem_dmg = loc_repo / ".wt-meta" / "dist-local" / "Demo_1.0.0_universal.dmg"
+        rem_dmg.write_bytes(b"REMOTE_OFFICIAL_UNIVERSAL_DMG_1.0.0")
+        r_rem_ok = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        hdi_calls = hdiutil_log.read_text("utf-8")
+        check(
+            r_rem_ok.returncode == 0
+            and (loc_qa_dir / "REMOTE_VERIFIED_SHA256SUMS.txt").is_file()
+            and "Demo_1.0.0_universal.dmg" in (loc_qa_dir / "REMOTE_VERIFIED_SHA256SUMS.txt").read_text("utf-8")
+            and not (loc_qa_dir / "staged-app").exists()
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists()
+            and "-noverify" not in hdi_calls,
+            f"Passing verify-dmg --remote-official failed invariants: rc={r_rem_ok.returncode} err={r_rem_ok.stderr} hdi={hdi_calls}",
+        )
+        # Restore build.json for subsequent tests
+        subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+        loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+
+    # #7 + #6 + #9: Matching on-disk verified_strict DMG + SHA256SUMS.txt -> ready_for_local_distribution;
+    # tampering with DMG bytes at same HEAD -> blocked_artifact_integrity_mismatch;
+    # remote assets + --remote-run-status failed -> blocked_existing_remote_assets;
+    # remote-only dmg-verified.json -> blocked_missing_local_artifact_verification
+    real_dmg_sha = hashlib.sha256(loc_dmg.read_bytes()).hexdigest()
     strict_entry = {
         "dmg_path": str(loc_dmg),
         "dmg_filename": loc_dmg.name,
-        "sha256": "a" * 64,
+        "sha256": real_dmg_sha,
         "app_bundle": "Demo.app",
         "codesign": "verified_strict",
+        "mounted_ok": True,
         "artifact_role": "local_qa",
         "distributable": True,
     }
@@ -3091,6 +3346,8 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         ),
         encoding="utf-8",
     )
+    (loc_qa_dir / "SHA256SUMS.txt").write_text(f"{real_dmg_sha}  {loc_dmg.name}\n", encoding="utf-8")
+
     r_loc_ok = subprocess.run(
         ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
         cwd=str(loc_repo),
@@ -3105,22 +3362,83 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         and loc_ok_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "true"
         and loc_ok_kv.get("ALLOW_ASSET_CLOBBER") == "false"
         and loc_ok_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
-        f"local-explicit with verified_strict DMG should allow controlled local upload: {loc_ok_kv}",
+        f"local-explicit with matching verified_strict DMG + SHA256SUMS.txt should allow controlled local upload: {loc_ok_kv}",
     )
-    r_loc_exists = subprocess.run(
-        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)],
+
+    # #6: Existing remote assets MUST stay blocked even when --remote-run-status failed
+    for extra_args, expected_status in (
+        ([], "blocked_existing_remote_assets"),
+        (["--remote-run-status", "failed"], "blocked_existing_remote_assets"),
+    ):
+        r_loc_exists = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)] + extra_args,
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        loc_ex_kv = _parse_kv_output(r_loc_exists.stdout)
+        check(
+            r_loc_exists.returncode == 0
+            and loc_ex_kv.get("ALLOW_ASSET_WRITE") == "false"
+            and loc_ex_kv.get("ALLOW_ASSET_CLOBBER") == "false"
+            and loc_ex_kv.get("DISTRIBUTION_STATUS") == expected_status,
+            f"local-explicit collision guard bypassed ({extra_args}): {loc_ex_kv}",
+        )
+
+    # #7: Replacing DMG bytes on disk at the same HEAD must block upload (integrity mismatch)
+    orig_dmg_bytes = loc_dmg.read_bytes()
+    loc_dmg.write_bytes(b"TAMPERED_UNSIGNED_REBUILD_AT_SAME_HEAD")
+    r_loc_tamper = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
         cwd=str(loc_repo),
         text=True,
         capture_output=True,
         env=rel_env,
     )
-    loc_ex_kv = _parse_kv_output(r_loc_exists.stdout)
+    loc_dmg.write_bytes(orig_dmg_bytes)
+    loc_tmp_kv = _parse_kv_output(r_loc_tamper.stdout)
     check(
-        r_loc_exists.returncode == 0
-        and loc_ex_kv.get("ALLOW_ASSET_WRITE") == "false"
-        and loc_ex_kv.get("ALLOW_ASSET_CLOBBER") == "false"
-        and loc_ex_kv.get("DISTRIBUTION_STATUS") == "blocked_existing_remote_assets",
-        f"local-explicit must not overwrite existing remote assets by default: {loc_ex_kv}",
+        r_loc_tamper.returncode == 0
+        and loc_tmp_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_tmp_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_tmp_kv.get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
+        f"Replacing verified DMG at same HEAD did not invalidate publish-plan: {loc_tmp_kv}",
+    )
+
+    # #9: Remote-only dmg-verified.json (empty local_qa_artifacts) must block local-explicit
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "mounted_ok": True,
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_loc_rem_only = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(
+        r_loc_rem_only.returncode == 0
+        and _parse_kv_output(r_loc_rem_only.stdout).get("ALLOW_ASSET_WRITE") == "false"
+        and _parse_kv_output(r_loc_rem_only.stdout).get("DISTRIBUTION_STATUS") == "blocked_missing_local_artifact_verification",
+        f"Remote-only dmg-verified.json failed to block local-explicit: {r_loc_rem_only.stdout}",
     )
 
     # Stale dmg-verified.json SHA must block local-explicit upload
@@ -3143,6 +3461,35 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         f"local-explicit failed to block stale dmg-verified.json: {loc_st_kv}",
     )
 
+    # #5: Clearing publisher policy must NOT resurrect cached local-explicit from scope.json
+    unspec_qa_dir = unspec_repo / ".wt-meta" / "release-qa" / "v1.0.0-rc.1"
+    subprocess.run(
+        ["/bin/bash", str(rpf_u), "init-matrix", "v1.0.0-rc.1"],
+        cwd=str(unspec_repo),
+        check=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "local-explicit"},
+    )
+    check(
+        json.loads((unspec_qa_dir / "scope.json").read_text("utf-8")).get("asset_publisher") == "local-explicit",
+        "Setup for #5 did not cache local-explicit in scope.json",
+    )
+    r_no_resurrect = subprocess.run(
+        ["/bin/bash", str(rpf_u), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(rem_none)],
+        cwd=str(unspec_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    no_res_kv = _parse_kv_output(r_no_resurrect.stdout)
+    check(
+        r_no_resurrect.returncode == 0
+        and no_res_kv.get("ASSET_PUBLISHER") == "unspecified"
+        and no_res_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and no_res_kv.get("DISTRIBUTION_STATUS") == "pending_distribution_policy_unspecified",
+        f"publish-plan resurrected cached local-explicit from scope.json after env unset: {no_res_kv}",
+    )
+
     # Refresh RELEASE_VERIFICATION.md separation check when QA_APPROVED exists
     (loc_qa_dir / "QA_APPROVED").write_text(loc_head + "\n", encoding="utf-8")
     (loc_qa_dir / "matrix.json").write_text(
@@ -3160,6 +3507,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
                         "dmg_filename": "Demo_1.0.0_universal.dmg",
                         "sha256": "b" * 64,
                         "codesign": "verified_strict",
+                        "mounted_ok": True,
                         "artifact_role": "remote_official",
                         "distributable": False,
                     }
@@ -3184,7 +3532,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         f"RELEASE_VERIFICATION.md failed to separate local QA vs remote official artifacts or leaked SHA256SUMS.txt:\n{rv_txt}",
     )
 
-    # source-only allows text-only release with zero asset writes
+    # #8: source-only allows asset-free release, blocks asset-bearing draft Release
     src_env = dict(rel_env)
     src_env["RELEASE_ASSET_PUBLISHER"] = "source-only"
     r_src = subprocess.run(
@@ -3203,11 +3551,66 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         and src_kv.get("DISTRIBUTION_STATUS") == "ready_for_source_only_release",
         f"source-only publish-plan mismatch: {src_kv}",
     )
+    rem_draft_with_asset = tmp / "rem-draft-asset.json"
+    rem_draft_with_asset.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": [{"name": "old.dmg"}]}),
+        encoding="utf-8",
+    )
+    r_src_blk = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_draft_with_asset)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=src_env,
+    )
+    src_blk_kv = _parse_kv_output(r_src_blk.stdout)
+    check(
+        r_src_blk.returncode == 0
+        and src_blk_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and src_blk_kv.get("DISTRIBUTION_STATUS") == "blocked_source_only_has_remote_assets",
+        f"source-only failed to block promotion of asset-bearing draft: {src_blk_kv}",
+    )
+
+    # #13: Hot-upgrade must preserve export DEFAULT_RELEASE_ASSET_PUBLISHER and reject duplicate/superseded assignments
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+            'export DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+            rpf_loc.read_text("utf-8"),
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Hot-upgrade dropped export DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy!",
+    )
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+            'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+            rpf_loc.read_text("utf-8"),
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    r_dup_upg = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_dup_upg.returncode != 0 and "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments" in r_dup_upg.stderr,
+        f"Hot-upgrade failed to reject duplicate DEFAULT_RELEASE_ASSET_PUBLISHER (risking restoring superseded local-explicit): {r_dup_upg.stderr}",
+    )
 
     # Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER in release-preflight.sh must fail-closed on hot-upgrade apply
     rpf_loc.write_text(
         re.sub(
-            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*\nDEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
             'DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"',
             rpf_loc.read_text("utf-8"),
             count=1,
