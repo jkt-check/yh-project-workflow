@@ -3756,545 +3756,128 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     )
     loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
 
-    # #13 + R2-#4: Hot-upgrade must preserve column-0 export/readonly/declare static literals and reject duplicates, indented conditionals, unset, chained, and := overrides
-    for valid_stmt in (
-        'export DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-        'readonly DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-        'declare -rx DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
+    # Canonical template-hash preservation: lossless hot-upgrade across canonical quotes, inline comments,
+    # tricky yh-wf.py-escaped DEFAULT_RELEASE_BUILD_CMD values (including single-quoted $-anchored regexes and <<),
+    # cross-flavor CLI <-> Orca upgrades, and legacy pre-3.4 scripts without DEFAULT_RELEASE_ASSET_PUBLISHER.
+    tricky_rb = "grep -E '^v[0-9]+\\.[0-9]+\\.[0-9]+$' && python3 -c 'assert (1 << 2) == 4'"
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(loc_repo),
+            "--release-build-cmd",
+            tricky_rb,
+            "--release-asset-publisher",
+            "external-deploy",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    rpf_after_tricky = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_after_tricky
+        and "grep -E '^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+\\$'" in rpf_after_tricky,
+        f"Hot-upgrade failed to preserve external-deploy alongside escaped $-regex DEFAULT_RELEASE_BUILD_CMD!",
+    )
+
+    baseline_rpf_txt = rpf_loc.read_text("utf-8")
+    for valid_stmt, expected_val in (
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "external-deploy"),
+        ("DEFAULT_RELEASE_ASSET_PUBLISHER='ci-workflow' # managed by Tag CI", "ci-workflow"),
+        ("DEFAULT_RELEASE_ASSET_PUBLISHER=source-only", "source-only"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"', "local-explicit"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER=""', ""),
     ):
         rpf_loc.write_text(
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                valid_stmt,
-                rpf_loc.read_text("utf-8"),
-                count=1,
-                flags=re.M,
-            ),
+            re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", lambda _: valid_stmt, baseline_rpf_txt, count=1, flags=re.M),
             encoding="utf-8",
         )
         subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
         check(
-            'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
-            f"Hot-upgrade dropped {valid_stmt}!",
+            f'DEFAULT_RELEASE_ASSET_PUBLISHER="{expected_val}"' in rpf_loc.read_text("utf-8"),
+            f"Canonical hot-upgrade dropped {valid_stmt}!",
         )
 
-    baseline_rpf_txt = rpf_loc.read_text("utf-8")
-    # R3-#2 + R4-#1/#2/#3: Zero-skip parser must preserve DEFAULT_RELEASE_ASSET_PUBLISHER alongside quoted <<, arithmetic <<,
-    # multi-line quotes, nested $( (echo ok) ), ${BAR:-"1 << BITS"}, and $'\'' without phantom-heredoc desync or false failures
+    # Cross-flavor hot-upgrade (CLI -> Orca -> CLI) must preserve canonical policy via bundled template hashes
     rpf_loc.write_text(
-        re.sub(
-            r"^DEFAULT_RELEASE_BUILD_CMD=.*$",
-            "DEFAULT_RELEASE_BUILD_CMD=\"python3 -c 'assert (1 << BITS) >= 0' && echo ok\"",
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'MASK=$((1 << SHIFT))\nX="${BAR:-"1 << BITS"}"\nY="$( (echo ok) && echo "1 << PY " )"\nSEP=$\'\\\'\' ; echo \'1 << PY \'\nML="line1\n1 << PY\nline3"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ),
-            count=1,
-            flags=re.M,
-        ),
+        re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", 'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', baseline_rpf_txt, count=1, flags=re.M),
         encoding="utf-8",
     )
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "orca"], check=True, capture_output=True)
     check(
         'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
-        "Hot-upgrade lost or falsely rejected DEFAULT_RELEASE_ASSET_PUBLISHER alongside complex Bash constructs!",
+        "Cross-flavor CLI->Orca hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER!",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "cli"], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Cross-flavor Orca->CLI hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER!",
     )
 
-    for bad_stmt, err_label in (
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "duplicate"),
-        ('if true; then\n  DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "indented conditional"),
-        ('if false; then\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "unindented if block"),
-        ('dead_fn() {\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n}', "unindented function block"),
-        ('print_help() {\ncat <<\'EOF\'\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nEOF\n}', "sole pre-dispatch heredoc"),
-        ('false && \\\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"', "sole backslash continuation"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', "unset override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset "DEFAULT_RELEASE_ASSET_PUBLISHER"', "quoted unset override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER>/dev/null', "redirected unset override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset \\\n  DEFAULT_RELEASE_ASSET_PUBLISHER', "multiline unset override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nprintf -v DEFAULT_RELEASE_ASSET_PUBLISHER "%s" "external-deploy"', "printf -v override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nread -r DEFAULT_RELEASE_ASSET_PUBLISHER <<< "external-deploy"', "read -r override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER[0]="external-deploy"', "indexed assignment override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport "DEFAULT_RELEASE_ASSET_PUBLISHER"="external-deploy"', "quoted LHS export override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER+="local-explicit"', "append += mutation"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue && DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "chained override"),
-        (': "${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', "parameter expansion :="),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "arithmetic bitshift before override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nML="\n1 << PY\n"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "multiline quote <<PY before override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nX="$( (echo ok) && echo "1 << PY " )"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "nested cmdsub before override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<\'EOF\' >/dev/null && \\\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"\nbody\nEOF', "backslash-continued heredoc override"),
-        ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', "invalid value"),
-    ):
-        rpf_loc.write_text(
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                bad_stmt,
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ),
-            encoding="utf-8",
-        )
-        r_bad_upg = subprocess.run(
-            [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
-            text=True,
-            capture_output=True,
-        )
-        check(
-            r_bad_upg.returncode != 0,
-            f"Hot-upgrade failed to fail-closed on {err_label} DEFAULT_RELEASE_ASSET_PUBLISHER: {r_bad_upg.stdout} {r_bad_upg.stderr}",
-        )
-
-    # R5-#2/#3/#4: Same-line dispatch override, standalone post-dispatch assignments (SUBCMD / ${SUBCMD} / CMD), and bare \r comment non-promotion
+    # Legacy pre-v3.4 release-preflight.sh without DEFAULT_RELEASE_ASSET_PUBLISHER must upgrade cleanly to fail-closed ""
     rpf_loc.write_text(
-        re.sub(
-            r'^case "\$SUBCMD" in$',
-            'case "$SUBCMD" in *) DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy" ;; esac\ncase "$SUBCMD" in',
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ),
-            count=1,
-            flags=re.M,
-        ),
+        '#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm legacy-build"\nDEFAULT_PEER_CMD=""\n',
         encoding="utf-8",
     )
-    r_same_case = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
-    check(r_same_case.returncode != 0, f"Same-line case dispatch override was silently ignored: {r_same_case.stdout} {r_same_case.stderr}")
-
-    no_pre_rpf = re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*\n", "", baseline_rpf_txt, count=1, flags=re.M)
-    for post_hdr, post_label in (
-        ('case "$SUBCMD" in', "post-dispatch $SUBCMD"),
-        ('case "${SUBCMD}" in', "post-dispatch ${SUBCMD}"),
-        ('case "$CMD" in', "post-dispatch $CMD"),
-    ):
-        rpf_loc.write_text(
-            re.sub(
-                r'^case "\$SUBCMD" in$',
-                post_hdr + '\n  dummy)\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n    ;;',
-                no_pre_rpf,
-                count=1,
-                flags=re.M,
-            ),
-            encoding="utf-8",
-        )
-        r_post = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
-        check(r_post.returncode != 0, f"Standalone {post_label} assignment failed to fail-closed: {r_post.stdout} {r_post.stderr}")
-
-    # Bare \r inside a # comment must NOT split into a promoted column-0 assignment
-    rpf_loc.write_bytes(('# note\rDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n' + no_pre_rpf).encode("utf-8"))
     subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    legacy_upgraded = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in legacy_upgraded and 'DEFAULT_RELEASE_BUILD_CMD="pnpm legacy-build"' in legacy_upgraded,
+        "Legacy pre-v3.4 hot-upgrade failed to default to fail-closed '' while preserving DEFAULT_RELEASE_BUILD_CMD!",
+    )
+
+    # Fail-closed rejection on invalid canonical values and ALL non-canonical/customized/obfuscated variants
+    for bad_repl, field_pat, err_label, expect_substr in (
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "invalid value", "Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER=" local-explicit "', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "whitespace-padded value", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="$(echo local-explicit)"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "dynamic cmdsub value", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\r', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "CRLF-terminated assignment", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_\x00PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "embedded NUL byte", "NUL byte"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "duplicate assignment", "custom or non-canonical"),
+        ('export DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport() { :; }', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "builtin shadowing export()", "custom or non-canonical"),
+        ('if false; then\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "guarded if block", "custom or non-canonical"),
+        ('cat <<\')))\' >/dev/null\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n)))', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "top-level heredoc", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "unset override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "quote-closing # override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "word-backslash split override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_"PUBLISHER"="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "quote-split export override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "ANSI-C escape override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_${DEFAULT_RELEASE_ASSET_PUBLISHER:+}PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "self-expansion split override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nshopt -s expand_aliases\nalias x="DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy"\nx', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "expand_aliases override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "unescaped $ in DEFAULT_RELEASE_BUILD_CMD", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="\\\\${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "double-backslash-$ in DEFAULT_RELEASE_BUILD_CMD", "custom or non-canonical"),
+    ):
+        bad_txt = re.sub(field_pat, lambda _: bad_repl, baseline_rpf_txt, count=1, flags=re.M)
+        rpf_loc.write_bytes(bad_txt.encode("utf-8"))
+        r_bad = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+        combined = r_bad.stdout + "\n" + r_bad.stderr
+        check(
+            r_bad.returncode != 0 and expect_substr in combined,
+            f"Canonical fail-closed check failed for {err_label} (rc={r_bad.returncode}, expected {expect_substr!r}): {combined}",
+        )
+
+    # Explicit --release-asset-publisher must cleanly recover a non-canonical/customized release-preflight.sh
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy"],
+        check=True,
+        capture_output=True,
+    )
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Explicit --release-asset-publisher failed to recover non-canonical release-preflight.sh!",
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "clear"],
+        check=True,
+        capture_output=True,
+    )
     check(
         'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in rpf_loc.read_text("utf-8"),
-        "Bare \\r inside a # comment was falsely promoted to DEFAULT_RELEASE_ASSET_PUBLISHER=local-explicit!",
+        "Explicit --release-asset-publisher clear failed to reset to fail-closed ''!",
     )
-
-    # Genuine # comment mentioning DEFAULT_RELEASE_ASSET_PUBLISHER must remain allowed alongside a valid assignment
-    rpf_loc.write_text(
-        re.sub(
-            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-            '# Example: DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
-            baseline_rpf_txt,
-            count=1,
-            flags=re.M,
-        ),
-        encoding="utf-8",
-    )
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
-    check(
-        'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"' in rpf_loc.read_text("utf-8"),
-        "Valid assignment alongside genuine # comment mentioning DEFAULT_RELEASE_ASSET_PUBLISHER was rejected!",
-    )
-
-    # R6-#1/#2/#3/#4/#5: Exact template_py_lines + inert heredoc check, NUL rejection, CRLF non-promotion,
-    # active #-prefixed overrides, and dual-sentinel top-level heredoc inert-data probes
-    # On Bash 3.2 (macOS), bash -n produces empty stderr on unclosed top-level heredocs so r_probe ("inert data") must catch them;
-    # on Bash 5.x (Ubuntu CI), r_pre catches the unclosed-heredoc stderr warning ("heredoc") first.
-    bash_for_probe = shutil.which("bash") or "/bin/bash"
-    r_hd_probe = subprocess.run([bash_for_probe, "-n"], input=b"cat <<'EOF'\n", capture_output=True)
-    heredoc_expect = (
-        "inert data"
-        if r_hd_probe.returncode == 0 and not r_hd_probe.stderr.decode("utf-8", errors="replace").strip()
-        else "heredoc"
-    )
-    for bad_bytes, err_label, expect_substr in (
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_\x00PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "NUL byte split override",
-            "NUL byte",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'echo \\\x00\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "NUL byte backslash continuation",
-            "NUL byte",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\r',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "CRLF-terminated assignment",
-            "Unsupported or ambiguous assignment syntax",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit" \r',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "space-CR prefix assignment",
-            "Unsupported or ambiguous assignment syntax",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "quote-closing # override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n# note\r"; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "bare-CR quote-closing # override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n# ${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}\nbye"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "quote-interior # := mutation",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<EOF >/dev/null\n# ${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}\nEOF',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "unquoted heredoc # := mutation",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nx=\\\n#; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-spliced # override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-newline split assignment override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# $\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "comment trailing dollar-backslash before split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nx=\\\n#; DEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-spliced # token-split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_\\\nPUBLISHER',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-newline split unset",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_"PUBLISHER"="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "quote-split export override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_\\PUBLISHER',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-escaped unset override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "word-ending comment backslash before split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue # x\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER=""',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "inline comment word-backslash before split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<\'x\\\' >/dev/null\nhello\nx\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "heredoc delimiter word-backslash before split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nexport DEFAULT_RELEASE_ASSET_\\\n"PUBLISHER"="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "combined word-backslash continuation plus quote-split override",
-            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_$\'PUBLISHER\'',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "ansi-c quote-split unset override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "ansi-c hex escape split export override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset $\'DEFAULT_RELEASE_ASSET_\\120UBLISHER\'',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "ansi-c octal escape unset override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x00ignored\'PUBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "ansi-c NUL truncation split override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; export DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "quote-closing # plus ansi-c hex escape override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\\\n\'\\x50\'UBLISHER="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "backslash-split ansi-c hex escape override",
-            "ANSI-C",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\necho "$DEFAULT_RELEASE_ASSET_PUBLISHER"; export DEFAULT_RELEASE_ASSET_"PUBLISHER"="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "same-line readonly expansion plus quote-split override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; export DEFAULT_RELEASE_ASSET_"PUBLISHER"="external-deploy"',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "quote-closing # plus quote-split export override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r'^case "\$SUBCMD" in$',
-                'case "$SUBCMD" in\n  dummy)\nX="\n    guidance = "; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"; Y="\n"\n    ;;',
-                re.sub(
-                    r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                    'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
-                    baseline_rpf_txt,
-                    count=1,
-                    flags=re.M,
-                ),
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "post-dispatch guidance quote-flip wildcard override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r'^case "\$SUBCMD" in$',
-                'case "$SUBCMD" in\n  dummy)\nX="\n    guidance = "项目未显式声明资产发布方（安全默认禁用本地上传）；请通过 DEFAULT_RELEASE_ASSET_PUBLISHER 指定 external-deploy / ci-workflow / source-only / local-explicit。"\n"\n    ;;',
-                re.sub(
-                    r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                    'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
-                    baseline_rpf_txt,
-                    count=1,
-                    flags=re.M,
-                ),
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "post-dispatch exact guidance line inside double-quoted string",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'cat <<\'EOF\' >/dev/null\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nEOF',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "top-level pre-dispatch <<'EOF' heredoc",
-            heredoc_expect,
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'cat <<\')))\' >/dev/null\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n)))',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "top-level pre-dispatch <<')))' heredoc",
-            heredoc_expect,
-        ),
-        (
-            re.sub(
-                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
-                'cat <<\';;;\' >/dev/null\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n;;;',
-                baseline_rpf_txt,
-                count=1,
-                flags=re.M,
-            ).encode("utf-8"),
-            "top-level pre-dispatch <<';;;' heredoc",
-            heredoc_expect,
-        ),
-    ):
-        rpf_loc.write_bytes(bad_bytes)
-        r_r6 = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
-        combined = r_r6.stdout + "\n" + r_r6.stderr
-        check(
-            r_r6.returncode != 0 and expect_substr in combined,
-            f"R6 fail-closed check failed for {err_label} (rc={r_r6.returncode}, expected {expect_substr!r}): {combined}",
-        )
 
     print("[OK] Decoupled release distribution policy 2x3 matrix, verify-dmg isolation & hot-upgrade preservation E2E passed")
 

@@ -7,6 +7,7 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -310,12 +311,76 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
     return raw_assign, val
 
 
-def _bash_syntax_check(bash_bin: str, text: str) -> subprocess.CompletedProcess:
-    return subprocess.run([bash_bin, "-n"], input=text.encode("utf-8"), capture_output=True)
+# Normalized SHA-256 hashes of historical official release-preflight.sh templates.
+# Append prior normalized template hashes here whenever a future release changes release-preflight.sh
+# so lossless hot-upgrades continue without parsing arbitrary customized Bash.
+KNOWN_HISTORICAL_RPF_TEMPLATE_SHA256S: Tuple[str, ...] = ()
+_RPF_TEMPLATE_HASH_CACHE: Dict[str, Tuple[str, ...]] = {}
+
+_RPF_CANONICAL_STR_RE = r"""(?:"(?:\\[^\n\r]|[^"\\$`\n\r])*"|'[^'\n\r]*'|[A-Za-z0-9._/-]*)"""
+_RPF_BUILD_LINE_RE = re.compile(r"^DEFAULT_RELEASE_BUILD_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_RPF_PEER_LINE_RE = re.compile(r"^DEFAULT_PEER_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_RPF_PUB_LINE_RE = re.compile(
+    r"""^DEFAULT_RELEASE_ASSET_PUBLISHER=(?:"([A-Za-z0-9._-]*)"|'([A-Za-z0-9._-]*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n\r]*)?[ \t]*$""",
+    re.M,
+)
 
 
-def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER with deny-by-default token allowlisting and bash -n top-level verification."""
+def _normalize_canonical_rpf(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Normalize the 3 canonical DEFAULT_* header lines of an official release-preflight.sh template."""
+    if "\x00" in script_text or "\r" in script_text:
+        return None, None, "NUL or CR byte not allowed in canonical release-preflight.sh"
+    build_matches = list(_RPF_BUILD_LINE_RE.finditer(script_text))
+    if len(build_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_RELEASE_BUILD_CMD assignment, found {len(build_matches)}"
+    out = (
+        script_text[: build_matches[0].start()]
+        + 'DEFAULT_RELEASE_BUILD_CMD="<CANONICAL>"'
+        + script_text[build_matches[0].end() :]
+    )
+    peer_matches = list(_RPF_PEER_LINE_RE.finditer(out))
+    if len(peer_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_PEER_CMD assignment, found {len(peer_matches)}"
+    out = out[: peer_matches[0].start()] + 'DEFAULT_PEER_CMD="<CANONICAL>"' + out[peer_matches[0].end() :]
+    pub_matches = list(_RPF_PUB_LINE_RE.finditer(out))
+    if len(pub_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_RELEASE_ASSET_PUBLISHER assignment, found {len(pub_matches)}"
+    m_pub = pub_matches[0]
+    pub_val = (
+        m_pub.group(1)
+        if m_pub.group(1) is not None
+        else (m_pub.group(2) if m_pub.group(2) is not None else (m_pub.group(3) or ""))
+    )
+    out = out[: m_pub.start()] + 'DEFAULT_RELEASE_ASSET_PUBLISHER="<CANONICAL>"' + out[m_pub.end() :]
+    return hashlib.sha256(out.encode("utf-8")).hexdigest(), pub_val, None
+
+
+def _get_known_rpf_template_hashes(bundle_root: Optional[pathlib.Path] = None) -> Tuple[str, ...]:
+    root = bundle_root or resolve_bundle_root()
+    cache_key = str(root.resolve())
+    cached = _RPF_TEMPLATE_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    hashes: List[str] = list(KNOWN_HISTORICAL_RPF_TEMPLATE_SHA256S)
+    for pb_name in (CLI_PLAYBOOK_NAME, ORCA_PLAYBOOK_NAME):
+        pb_path = root / pb_name
+        if pb_path.is_file():
+            rpf_tpl = extract_fenced_blocks_in_section(pb_path.read_text(encoding="utf-8"), r"^#### 2\.5 ")[0]
+            digest, _, err = _normalize_canonical_rpf(rpf_tpl)
+            if err or not digest:
+                raise ValueError(f"Official {pb_name} release-preflight.sh template failed canonical normalization: {err}")
+            if digest not in hashes:
+                hashes.append(digest)
+    result = tuple(hashes)
+    _RPF_TEMPLATE_HASH_CACHE[cache_key] = result
+    return result
+
+
+def extract_release_asset_publisher_config(
+    script_text: str,
+    bundle_root: Optional[pathlib.Path] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Preserve DEFAULT_RELEASE_ASSET_PUBLISHER only from canonical official release-preflight.sh templates."""
     supported_hint = "|".join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)
     if "\x00" in script_text:
         return (
@@ -323,210 +388,31 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
             None,
             f"Embedded NUL byte not allowed in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
         )
-    # Fail closed on non-trivial ANSI-C $'...' literals (hex/octal/unicode/NUL escapes or split identifiers);
-    # only the 5 harmless single-escape literals ($'\n', $'\r', $'\t', $'\'', $'\\') used by templates are allowed.
-    ansi_c_re = re.compile(r"\$'(?!\\(?:[nrt'\\])')")
-    if ansi_c_re.search(script_text):
-        return (
-            None,
-            None,
-            f"Unsupported ANSI-C $'...' literal in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
-        )
-
-    col0_assign_re = re.compile(
-        r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
-    )
-    strict_val_re = re.compile(
-        r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
-    )
-    # Exact harmless post-dispatch Python lines emitted inside <<'PY' by release-preflight.sh templates (no $ or `).
-    template_py_lines = frozenset(
-        {
-            'sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER=\'%s\'\\n" % cp_clean)',
-            'sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER=\'%s\'\\n" % cp)',
-            'guidance = "项目未显式声明资产发布方（安全默认禁用本地上传）；请通过 DEFAULT_RELEASE_ASSET_PUBLISHER 指定 external-deploy / ci-workflow / source-only / local-explicit。"',
-        }
-    )
-    # Read-only Bash parameter expansions of DEFAULT_RELEASE_ASSET_PUBLISHER (never := or =).
-    readonly_exp_re = re.compile(
-        r"""(?<!\\)\$(?:DEFAULT_RELEASE_ASSET_PUBLISHER\b|\{(?:#)?DEFAULT_RELEASE_ASSET_PUBLISHER(?=\}|:?[-+?]|[#%/]))"""
-    )
-    bare_token_re = re.compile(r"\bDEFAULT_RELEASE_ASSET_PUBLISHER\b")
-    dequote_re = re.compile(r"""\$['"]|['"\\]""")
-    dispatch_start_re = re.compile(r'^case[ \t]+"?\$\{?(?:SUBCMD|CMD)\}?"?[ \t]+in\b')
-
-    def _has_bare_or_dequoted_token(text: str) -> bool:
-        cleaned_txt = readonly_exp_re.sub("", text)
-        return bool(bare_token_re.search(cleaned_txt) or bare_token_re.search(dequote_re.sub("", cleaned_txt)))
-
-    def _bs_group_error(group: List[str]) -> Optional[str]:
-        parts = [g[:-1] for g in group[:-1]] + [group[-1]]
-        joined = "".join(parts)
-        if ansi_c_re.search(joined):
+    known_hashes = _get_known_rpf_template_hashes(bundle_root)
+    digest, pub_val, norm_err = _normalize_canonical_rpf(script_text)
+    if norm_err is None and digest in known_hashes:
+        assert pub_val is not None
+        if pub_val != "" and pub_val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
             return (
-                f"Unsupported ANSI-C $'...' literal in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>"
+                None,
+                pub_val,
+                f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={pub_val!r}: pass --release-asset-publisher <{supported_hint}|clear> to replace it",
             )
-        if "DEFAULT_RELEASE_ASSET_PUBLISHER" not in joined and "DEFAULT_RELEASE_ASSET_PUBLISHER" not in dequote_re.sub("", joined):
-            return None
-        pos = 0
-        for part in parts:
-            suffix = joined[pos:]
-            if bare_token_re.search(suffix) or bare_token_re.search(dequote_re.sub("", suffix)):
-                return f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>"
-            pos += len(part)
-        return None
+        if pub_val == "":
+            return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
+        return f'DEFAULT_RELEASE_ASSET_PUBLISHER="{pub_val}"', pub_val, None
 
-    lines = script_text.split("\n")
-    # Fold odd-trailing-backslash continuations into logical lines before single-line scanning so
-    # backslash-newline token splitting (e.g. DEFAULT_RELEASE_ASSET_\<LF>PUBLISHER=..., or # note\<LF>...) cannot hide mutations.
-    grp: List[str] = []
-    for raw_ln in lines:
-        grp.append(raw_ln)
-        if (len(raw_ln) - len(raw_ln.rstrip("\\"))) % 2 == 1:
-            continue
-        if len(grp) > 1:
-            grp_err = _bs_group_error(grp)
-            if grp_err:
-                return None, None, grp_err
-        grp = []
-    if len(grp) > 1:
-        grp_err = _bs_group_error(grp)
-        if grp_err:
-            return None, None, grp_err
-
-    bash_bin: Optional[str] = None
-    bash_checked = False
-    full_syntax_ok: Optional[bool] = None
-
-    def ensure_full_bash_ok() -> bool:
-        nonlocal bash_bin, bash_checked, full_syntax_ok
-        if not bash_checked:
-            bash_checked = True
-            bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
-            if bash_bin:
-                full_syntax_ok = _bash_syntax_check(bash_bin, script_text).returncode == 0
-            else:
-                full_syntax_ok = False
-        return bool(bash_bin and full_syntax_ok)
-
-    def line_probe_rc(line_idx: int, replacement: str) -> int:
-        assert bash_bin is not None
-        probe_text = "\n".join(lines[:line_idx] + [replacement] + lines[line_idx + 1 :])
-        return _bash_syntax_check(bash_bin, probe_text).returncode
-
-    matches: List[Tuple[int, str, Optional[str], Optional[str]]] = []
-    in_dispatch = False
-    for idx, ln in enumerate(lines):
-        stripped = ln.lstrip(" \t")
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            if not bare_token_re.search(ln) and not bare_token_re.search(dequote_re.sub("", ln)):
-                continue
-            prev_has_odd_bs = idx > 0 and (len(lines[idx - 1]) - len(lines[idx - 1].rstrip("\\"))) % 2 == 1
-            if (
-                not prev_has_odd_bs
-                and ensure_full_bash_ok()
-                and all(line_probe_rc(idx, p) == 0 for p in ("#", '#"', "#'", "#`"))
-                and all(line_probe_rc(idx, p) != 0 for p in (")))", ";;;"))
-            ):
-                continue
-        if not in_dispatch and dispatch_start_re.match(ln):
-            in_dispatch = True
-        if in_dispatch and ln.strip(" \t") in template_py_lines:
-            if ensure_full_bash_ok() and all(
-                line_probe_rc(idx, p) == 0 for p in (")))", ";;;", '" ;;;', "' ;;;", "` ;;;", '` " ;;;')
-            ):
-                continue
-        if not in_dispatch:
-            m_col0 = col0_assign_re.match(ln)
-            if m_col0:
-                rhs = m_col0.group(1)
-                m_strict = strict_val_re.match(rhs)
-                if not m_strict:
-                    matches.append((idx, ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {ln.strip()!r}"))
-                    continue
-                if m_strict.group(1) is not None:
-                    val = unescape_bash_double_quoted(m_strict.group(1))
-                elif m_strict.group(2) is not None:
-                    val = m_strict.group(2)
-                else:
-                    val = m_strict.group(3) or ""
-                if any(ch in val for ch in ("$", "`")):
-                    matches.append((idx, ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {ln.strip()!r}"))
-                    continue
-                matches.append((idx, ln.strip(), val, None))
-                continue
-        if _has_bare_or_dequoted_token(ln):
-            matches.append(
-                (
-                    idx,
-                    ln.strip(),
-                    None,
-                    f"Unsupported, indented, chained, post-dispatch, or overriding DEFAULT_RELEASE_ASSET_PUBLISHER statement: {ln.strip()!r}",
-                )
-            )
-
-    if not matches:
+    # Legacy pre-v3.4 / pre-v2.4 release-preflight.sh had no DEFAULT_RELEASE_ASSET_PUBLISHER variable at all.
+    # Allow silent upgrade to the fail-closed default ("") only when neither the variable nor its prefix appears;
+    # otherwise fail closed so customized scripts never silently revert policy or promote local-explicit.
+    if "DEFAULT_RELEASE_ASSET_PUBLISHER" not in script_text and "DEFAULT_RELEASE_ASSET_" not in script_text:
         return None, None, None
-    if len(matches) > 1:
-        return (
-            None,
-            None,
-            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments or mutations found ({len(matches)}); pass --release-asset-publisher <{supported_hint}|clear> to resolve ambiguity",
-        )
-    cand_idx, cand_raw, val, parse_err = matches[0]
-    if parse_err is not None:
-        return None, None, parse_err
-    assert val is not None
-    if val != "" and val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
-        return (
-            None,
-            val,
-            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={val!r}: pass --release-asset-publisher <{supported_hint}|clear> to replace it",
-        )
 
-    # Verify the single pre-dispatch candidate is an active top-level Bash assignment (not continued, guarded, or data).
-    if cand_idx > 0:
-        prev_ln = lines[cand_idx - 1]
-        if (len(prev_ln) - len(prev_ln.rstrip("\\"))) % 2 == 1:
-            return (
-                None,
-                None,
-                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed: {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
-            )
-    if not ensure_full_bash_ok():
-        if not bash_bin:
-            return (
-                None,
-                None,
-                f"Cannot verify top-level Bash context for DEFAULT_RELEASE_ASSET_PUBLISHER (bash not found); pass --release-asset-publisher <{supported_hint}|clear>",
-            )
-        return (
-            None,
-            None,
-            f"Existing release-preflight.sh failed bash -n syntax check; pass --release-asset-publisher <{supported_hint}|clear>",
-        )
-    assert bash_bin is not None
-    prefix_text = "\n".join(lines[:cand_idx]) + "\n"
-    r_pre = _bash_syntax_check(bash_bin, prefix_text)
-    if r_pre.returncode != 0 or r_pre.stderr.decode("utf-8", errors="replace").strip():
-        return (
-            None,
-            None,
-            f"DEFAULT_RELEASE_ASSET_PUBLISHER assignment is not at top-level statement boundary (inside block/quote/heredoc/pipeline): {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
-        )
-    for probe_line in (")))", ";;;"):
-        if line_probe_rc(cand_idx, probe_line) == 0:
-            return (
-                None,
-                None,
-                f"DEFAULT_RELEASE_ASSET_PUBLISHER line is inert data (heredoc/string body), not an active Bash assignment: {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
-            )
-
-    if val == "":
-        return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
-    return f'DEFAULT_RELEASE_ASSET_PUBLISHER="{val}"', val, None
+    return (
+        None,
+        None,
+        f"Existing release-preflight.sh has custom or non-canonical changes affecting DEFAULT_RELEASE_ASSET_PUBLISHER; pass --release-asset-publisher <{supported_hint}|clear> to confirm the intended distribution policy",
+    )
 
 
 def replace_bash_assignment(script_text: str, var_name: str, replacement_line: str) -> str:
@@ -1034,7 +920,7 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
         rpf_txt = rpf_path.read_bytes().decode("utf-8", errors="replace")
         _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
         _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
-            extract_release_asset_publisher_config(rpf_txt)
+            extract_release_asset_publisher_config(rpf_txt, bundle_root=bundle_root)
         )
 
     existing_gate5_block: Optional[str] = None
@@ -1472,7 +1358,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if rpf_path.is_file():
         old_rpf = rpf_path.read_bytes().decode("utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
-        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf)
+        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf, bundle_root=bundle_root)
         raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
 
     if args.release_build_cmd or not raw_rb_line:
