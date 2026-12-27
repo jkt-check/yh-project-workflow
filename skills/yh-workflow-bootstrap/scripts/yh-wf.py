@@ -310,17 +310,33 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
     return raw_assign, val
 
 
+def _bash_syntax_check(bash_bin: str, text: str) -> subprocess.CompletedProcess:
+    return subprocess.run([bash_bin, "-n"], input=text.encode("utf-8"), capture_output=True)
+
+
 def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Parse DEFAULT_RELEASE_ASSET_PUBLISHER with deny-by-default token allowlisting and bash -n top-level verification."""
+    supported_hint = "|".join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)
+    if "\x00" in script_text:
+        return (
+            None,
+            None,
+            f"Embedded NUL byte not allowed in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
+        )
+
     col0_assign_re = re.compile(
         r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
     )
     strict_val_re = re.compile(
         r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
     )
-    # Exact harmless post-dispatch Python lines emitted by release-preflight.sh templates (no $, `, or Bash mutations).
-    template_py_re = re.compile(
-        r"""^(?:[ \t]*sys\.stderr\.write\("ERROR: [^"$`]*DEFAULT_RELEASE_ASSET_PUBLISHER='%s'\\n" % [a-z_]+\)|[ \t]*guidance = "[^"$`]*DEFAULT_RELEASE_ASSET_PUBLISHER[^"$`]*")[ \t]*$"""
+    # Exact harmless post-dispatch Python lines emitted inside <<'PY' by release-preflight.sh templates (no $ or `).
+    template_py_lines = frozenset(
+        {
+            'sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER=\'%s\'\\n" % cp_clean)',
+            'sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER=\'%s\'\\n" % cp)',
+            'guidance = "项目未显式声明资产发布方（安全默认禁用本地上传）；请通过 DEFAULT_RELEASE_ASSET_PUBLISHER 指定 external-deploy / ci-workflow / source-only / local-explicit。"',
+        }
     )
     # Read-only Bash parameter expansions of DEFAULT_RELEASE_ASSET_PUBLISHER (never := or =).
     readonly_exp_re = re.compile(
@@ -330,17 +346,50 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
     dispatch_start_re = re.compile(r'^case[ \t]+"?\$\{?(?:SUBCMD|CMD)\}?"?[ \t]+in\b')
 
     lines = script_text.split("\n")
+    bash_bin: Optional[str] = None
+    bash_checked = False
+    full_syntax_ok: Optional[bool] = None
+
+    def ensure_full_bash_ok() -> bool:
+        nonlocal bash_bin, bash_checked, full_syntax_ok
+        if not bash_checked:
+            bash_checked = True
+            bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
+            if bash_bin:
+                full_syntax_ok = _bash_syntax_check(bash_bin, script_text).returncode == 0
+            else:
+                full_syntax_ok = False
+        return bool(bash_bin and full_syntax_ok)
+
+    def line_probe_rc(line_idx: int, replacement: str) -> int:
+        assert bash_bin is not None
+        probe_text = "\n".join(lines[:line_idx] + [replacement] + lines[line_idx + 1 :])
+        return _bash_syntax_check(bash_bin, probe_text).returncode
+
     matches: List[Tuple[int, str, Optional[str], Optional[str]]] = []
     in_dispatch = False
-    for idx, raw_ln in enumerate(lines):
-        ln = raw_ln[:-1] if raw_ln.endswith("\r") else raw_ln
+    for idx, ln in enumerate(lines):
         stripped = ln.lstrip(" \t")
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
+        if stripped.startswith("#"):
+            if not bare_token_re.search(ln):
+                continue
+            prev_has_odd_bs = idx > 0 and (len(lines[idx - 1]) - len(lines[idx - 1].rstrip("\\"))) % 2 == 1
+            if (
+                not prev_has_odd_bs
+                and ensure_full_bash_ok()
+                and all(line_probe_rc(idx, p) == 0 for p in ("#", '#"', "#'", "#`"))
+                and all(line_probe_rc(idx, p) != 0 for p in (")))", ";;;"))
+            ):
+                continue
         if not in_dispatch and dispatch_start_re.match(ln):
             in_dispatch = True
-        if in_dispatch and template_py_re.match(ln):
-            continue
+        if in_dispatch and ln.strip(" \t") in template_py_lines:
+            if ensure_full_bash_ok() and all(
+                line_probe_rc(idx, p) == 0 for p in (")))", ";;;", '" ;;;', "' ;;;", "` ;;;", '` " ;;;')
+            ):
+                continue
         if not in_dispatch:
             m_col0 = col0_assign_re.match(ln)
             if m_col0:
@@ -377,7 +426,7 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         return (
             None,
             None,
-            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments or mutations found ({len(matches)}); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to resolve ambiguity",
+            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments or mutations found ({len(matches)}); pass --release-asset-publisher <{supported_hint}|clear> to resolve ambiguity",
         )
     cand_idx, cand_raw, val, parse_err = matches[0]
     if parse_err is not None:
@@ -387,50 +436,46 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         return (
             None,
             val,
-            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={val!r}: pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to replace it",
+            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={val!r}: pass --release-asset-publisher <{supported_hint}|clear> to replace it",
         )
 
     # Verify the single pre-dispatch candidate is an active top-level Bash assignment (not continued, guarded, or data).
     if cand_idx > 0:
         prev_ln = lines[cand_idx - 1]
-        if prev_ln.endswith("\r"):
-            prev_ln = prev_ln[:-1]
         if (len(prev_ln) - len(prev_ln.rstrip("\\"))) % 2 == 1:
             return (
                 None,
                 None,
-                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed: {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed: {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
             )
-    bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
-    if not bash_bin:
+    if not ensure_full_bash_ok():
+        if not bash_bin:
+            return (
+                None,
+                None,
+                f"Cannot verify top-level Bash context for DEFAULT_RELEASE_ASSET_PUBLISHER (bash not found); pass --release-asset-publisher <{supported_hint}|clear>",
+            )
         return (
             None,
             None,
-            f"Cannot verify top-level Bash context for DEFAULT_RELEASE_ASSET_PUBLISHER (bash not found); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+            f"Existing release-preflight.sh failed bash -n syntax check; pass --release-asset-publisher <{supported_hint}|clear>",
         )
-    r_full = subprocess.run([bash_bin, "-n"], input=script_text.encode("utf-8"), capture_output=True)
-    if r_full.returncode != 0:
-        return (
-            None,
-            None,
-            f"Existing release-preflight.sh failed bash -n syntax check; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
-        )
+    assert bash_bin is not None
     prefix_text = "\n".join(lines[:cand_idx]) + "\n"
-    r_pre = subprocess.run([bash_bin, "-n"], input=prefix_text.encode("utf-8"), capture_output=True)
+    r_pre = _bash_syntax_check(bash_bin, prefix_text)
     if r_pre.returncode != 0 or r_pre.stderr.decode("utf-8", errors="replace").strip():
         return (
             None,
             None,
-            f"DEFAULT_RELEASE_ASSET_PUBLISHER assignment is not at top-level statement boundary (inside block/quote/heredoc/pipeline): {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+            f"DEFAULT_RELEASE_ASSET_PUBLISHER assignment is not at top-level statement boundary (inside block/quote/heredoc/pipeline): {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
         )
-    probe_text = "\n".join(lines[:cand_idx] + [")))"] + lines[cand_idx + 1 :])
-    r_probe = subprocess.run([bash_bin, "-n"], input=probe_text.encode("utf-8"), capture_output=True)
-    if r_probe.returncode == 0:
-        return (
-            None,
-            None,
-            f"DEFAULT_RELEASE_ASSET_PUBLISHER line is inert data (heredoc/string body), not an active Bash assignment: {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
-        )
+    for probe_line in (")))", ";;;"):
+        if line_probe_rc(cand_idx, probe_line) == 0:
+            return (
+                None,
+                None,
+                f"DEFAULT_RELEASE_ASSET_PUBLISHER line is inert data (heredoc/string body), not an active Bash assignment: {cand_raw!r}; pass --release-asset-publisher <{supported_hint}|clear>",
+            )
 
     if val == "":
         return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
