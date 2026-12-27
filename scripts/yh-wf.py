@@ -429,8 +429,8 @@ def replace_bash_assignment(script_text: str, var_name: str, replacement_line: s
 
 
 def escape_bash_double_quoted(val: str) -> str:
-    if "\n" in val or "\r" in val:
-        raise ValueError("Single-line shell command variable cannot contain newline characters")
+    if "\n" in val or "\r" in val or "\x00" in val:
+        raise ValueError("Single-line shell command variable cannot contain NUL or newline characters")
     return (
         val.replace("\\", "\\\\")
         .replace('"', '\\"')
@@ -1364,6 +1364,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if args.release_build_cmd or not raw_rb_line:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
     else:
+        if "\x00" in raw_rb_line or "\r" in raw_rb_line or "\n" in raw_rb_line or not _RPF_BUILD_LINE_RE.fullmatch(raw_rb_line):
+            raise ValueError(
+                f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                "pass --release-build-cmd <cmd> to replace it safely"
+            )
         new_rb_line = raw_rb_line
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
 
@@ -1382,7 +1387,18 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
 
     if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
+        if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
+            raise ValueError(
+                f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+            )
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
+
+    rendered_digest, _, rendered_norm_err = _normalize_canonical_rpf(rpf_rendered)
+    if rendered_norm_err or rendered_digest not in _get_known_rpf_template_hashes(bundle_root):
+        raise ValueError(
+            f"Rendered {rpf_path} failed canonical template verification ({rendered_norm_err or 'digest mismatch'})"
+        )
     record(rpf_path, rpf_rendered, executable=True)
 
     # 3.2 /ship-stack & 3.3 /ship-release & 3.4 REVIEW.md

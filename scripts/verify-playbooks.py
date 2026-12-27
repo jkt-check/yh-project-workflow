@@ -3847,8 +3847,9 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "ANSI-C escape override", "custom or non-canonical"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_${DEFAULT_RELEASE_ASSET_PUBLISHER:+}PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "self-expansion split override", "custom or non-canonical"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nshopt -s expand_aliases\nalias x="DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy"\nx', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "expand_aliases override", "custom or non-canonical"),
-        ('DEFAULT_RELEASE_BUILD_CMD="${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "unescaped $ in DEFAULT_RELEASE_BUILD_CMD", "custom or non-canonical"),
-        ('DEFAULT_RELEASE_BUILD_CMD="\\\\${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "double-backslash-$ in DEFAULT_RELEASE_BUILD_CMD", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "unescaped $ in DEFAULT_RELEASE_BUILD_CMD", "is non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="\\\\${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "double-backslash-$ in DEFAULT_RELEASE_BUILD_CMD", "is non-canonical"),
+        ('DEFAULT_PEER_CMD="my-peer ${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', r"^DEFAULT_PEER_CMD=.*$", "unescaped $ in DEFAULT_PEER_CMD", "custom or non-canonical"),
     ):
         bad_txt = re.sub(field_pat, lambda _: bad_repl, baseline_rpf_txt, count=1, flags=re.M)
         rpf_loc.write_bytes(bad_txt.encode("utf-8"))
@@ -3859,21 +3860,115 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             f"Canonical fail-closed check failed for {err_label} (rc={r_bad.returncode}, expected {expect_substr!r}): {combined}",
         )
 
-    # Explicit --release-asset-publisher must cleanly recover a non-canonical/customized release-preflight.sh
-    subprocess.run(
+    # Recovery must refuse to carry over poisoned DEFAULT_PEER_CMD, poisoned DEFAULT_RELEASE_BUILD_CMD, or poisoned legacy build lines
+    r_bad_peer_rec = subprocess.run(
         [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy"],
-        check=True,
+        text=True,
         capture_output=True,
     )
     check(
-        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
-        "Explicit --release-asset-publisher failed to recover non-canonical release-preflight.sh!",
+        r_bad_peer_rec.returncode != 0 and "DEFAULT_PEER_CMD" in (r_bad_peer_rec.stdout + r_bad_peer_rec.stderr),
+        f"Recovery apply carried over poisoned DEFAULT_PEER_CMD: {r_bad_peer_rec.stdout} {r_bad_peer_rec.stderr}",
     )
+
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_BUILD_CMD=.*$",
+            lambda _: 'DEFAULT_RELEASE_BUILD_CMD="\\\\${RELEASE_ASSET_PUBLISHER:=local-explicit}"',
+            baseline_rpf_txt,
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    r_bad_rb_rec = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy"],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_bad_rb_rec.returncode != 0 and "--release-build-cmd" in (r_bad_rb_rec.stdout + r_bad_rb_rec.stderr),
+        f"Recovery apply carried over poisoned DEFAULT_RELEASE_BUILD_CMD: {r_bad_rb_rec.stdout} {r_bad_rb_rec.stderr}",
+    )
+
+    rpf_loc.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="${RELEASE_ASSET_PUBLISHER:=local-explicit}"\nDEFAULT_PEER_CMD=""\n',
+        encoding="utf-8",
+    )
+    r_bad_leg_rb = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(
+        r_bad_leg_rb.returncode != 0 and "--release-build-cmd" in (r_bad_leg_rb.stdout + r_bad_leg_rb.stderr),
+        f"Legacy upgrade carried over poisoned DEFAULT_RELEASE_BUILD_CMD: {r_bad_leg_rb.stdout} {r_bad_leg_rb.stderr}",
+    )
+
+    # Explicit --release-asset-publisher + --release-build-cmd cleanly recovers to a verified canonical script
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(loc_repo),
+            "--release-asset-publisher",
+            "external-deploy",
+            "--release-build-cmd",
+            "echo recovered-build",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    recovered_txt = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in recovered_txt
+        and 'DEFAULT_RELEASE_BUILD_CMD="echo recovered-build"' in recovered_txt
+        and "RELEASE_ASSET_PUBLISHER:=" not in recovered_txt,
+        "Explicit recovery failed to write clean canonical release-preflight.sh!",
+    )
+    r_ins_rec = subprocess.run(
+        [sys.executable, str(YH_WF), "inspect", "--target", str(loc_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    ins_rec_json = json.loads(r_ins_rec.stdout)
+    check(
+        ins_rec_json["release_distribution"]["effective_asset_publisher"] == "external-deploy"
+        and ins_rec_json["release_distribution"]["asset_publisher_source"] == "repo_config",
+        f"Inspect after recovery reported unexpected publisher state: {ins_rec_json['release_distribution']}",
+    )
+    # Immediate follow-up flagless apply must succeed and preserve recovered policy
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Follow-up flagless apply after recovery dropped DEFAULT_RELEASE_ASSET_PUBLISHER!",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: recover canonical release-preflight.sh"],
+        cwd=str(loc_repo),
+        check=True,
+        capture_output=True,
+    )
+    r_rec_init = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_rec_init.returncode == 0, f"Recovered release-preflight.sh init-matrix failed: {r_rec_init.stderr}")
+    rec_kv = _parse_kv_output(r_rec_init.stdout)
+    check(
+        rec_kv.get("ASSET_PUBLISHER") == "external-deploy" and rec_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"Recovered release-preflight.sh runtime policy mismatch: {rec_kv}",
+    )
+
     subprocess.run(
         [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "clear"],
         check=True,
         capture_output=True,
     )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
     check(
         'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in rpf_loc.read_text("utf-8"),
         "Explicit --release-asset-publisher clear failed to reset to fail-closed ''!",
