@@ -343,9 +343,39 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         r"""(?<!\\)\$(?:DEFAULT_RELEASE_ASSET_PUBLISHER\b|\{(?:#)?DEFAULT_RELEASE_ASSET_PUBLISHER(?=\}|:?[-+?]|[#%/]))"""
     )
     bare_token_re = re.compile(r"\bDEFAULT_RELEASE_ASSET_PUBLISHER\b")
+    dequote_re = re.compile(r"""\$['"]|['"\\]""")
     dispatch_start_re = re.compile(r'^case[ \t]+"?\$\{?(?:SUBCMD|CMD)\}?"?[ \t]+in\b')
 
+    def _has_bare_or_dequoted_token(text: str) -> bool:
+        cleaned_txt = readonly_exp_re.sub("", text)
+        return bool(bare_token_re.search(cleaned_txt) or bare_token_re.search(dequote_re.sub("", cleaned_txt)))
+
     lines = script_text.split("\n")
+    # Fold odd-trailing-backslash continuations into logical lines before single-line scanning so
+    # backslash-newline token splitting (e.g. DEFAULT_RELEASE_ASSET_\<LF>PUBLISHER=..., or # $\<LF>...) cannot hide mutations.
+    grp: List[str] = []
+    for raw_ln in lines:
+        grp.append(raw_ln)
+        if (len(raw_ln) - len(raw_ln.rstrip("\\"))) % 2 == 1:
+            continue
+        if len(grp) > 1:
+            joined = "".join(g[:-1] for g in grp[:-1]) + grp[-1]
+            if bare_token_re.search(joined) or bare_token_re.search(dequote_re.sub("", joined)):
+                return (
+                    None,
+                    None,
+                    f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>",
+                )
+        grp = []
+    if len(grp) > 1:
+        joined = "".join(g[:-1] for g in grp[:-1]) + grp[-1]
+        if bare_token_re.search(joined) or bare_token_re.search(dequote_re.sub("", joined)):
+            return (
+                None,
+                None,
+                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>",
+            )
+
     bash_bin: Optional[str] = None
     bash_checked = False
     full_syntax_ok: Optional[bool] = None
@@ -373,7 +403,7 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         if not stripped:
             continue
         if stripped.startswith("#"):
-            if not bare_token_re.search(ln):
+            if not bare_token_re.search(ln) and not bare_token_re.search(dequote_re.sub("", ln)):
                 continue
             prev_has_odd_bs = idx > 0 and (len(lines[idx - 1]) - len(lines[idx - 1].rstrip("\\"))) % 2 == 1
             if (
@@ -409,8 +439,7 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
                     continue
                 matches.append((idx, ln.strip(), val, None))
                 continue
-        cleaned = readonly_exp_re.sub("", ln)
-        if bare_token_re.search(cleaned):
+        if _has_bare_or_dequoted_token(ln):
             matches.append(
                 (
                     idx,
