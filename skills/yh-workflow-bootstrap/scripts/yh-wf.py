@@ -323,6 +323,15 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
             None,
             f"Embedded NUL byte not allowed in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
         )
+    # Fail closed on non-trivial ANSI-C $'...' literals (hex/octal/unicode/NUL escapes or split identifiers);
+    # only the 5 harmless single-escape literals ($'\n', $'\r', $'\t', $'\'', $'\\') used by templates are allowed.
+    ansi_c_re = re.compile(r"\$'(?!\\(?:[nrt'\\])')")
+    if ansi_c_re.search(script_text):
+        return (
+            None,
+            None,
+            f"Unsupported ANSI-C $'...' literal in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
+        )
 
     col0_assign_re = re.compile(
         r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
@@ -350,31 +359,40 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         cleaned_txt = readonly_exp_re.sub("", text)
         return bool(bare_token_re.search(cleaned_txt) or bare_token_re.search(dequote_re.sub("", cleaned_txt)))
 
+    def _bs_group_error(group: List[str]) -> Optional[str]:
+        parts = [g[:-1] for g in group[:-1]] + [group[-1]]
+        joined = "".join(parts)
+        if ansi_c_re.search(joined):
+            return (
+                f"Unsupported ANSI-C $'...' literal in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>"
+            )
+        if "DEFAULT_RELEASE_ASSET_PUBLISHER" not in joined and "DEFAULT_RELEASE_ASSET_PUBLISHER" not in dequote_re.sub("", joined):
+            return None
+        pos = 0
+        for part in parts:
+            suffix = joined[pos:]
+            if bare_token_re.search(suffix) or bare_token_re.search(dequote_re.sub("", suffix)):
+                return f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>"
+            pos += len(part)
+        return None
+
     lines = script_text.split("\n")
     # Fold odd-trailing-backslash continuations into logical lines before single-line scanning so
-    # backslash-newline token splitting (e.g. DEFAULT_RELEASE_ASSET_\<LF>PUBLISHER=..., or # $\<LF>...) cannot hide mutations.
+    # backslash-newline token splitting (e.g. DEFAULT_RELEASE_ASSET_\<LF>PUBLISHER=..., or # note\<LF>...) cannot hide mutations.
     grp: List[str] = []
     for raw_ln in lines:
         grp.append(raw_ln)
         if (len(raw_ln) - len(raw_ln.rstrip("\\"))) % 2 == 1:
             continue
         if len(grp) > 1:
-            joined = "".join(g[:-1] for g in grp[:-1]) + grp[-1]
-            if bare_token_re.search(joined) or bare_token_re.search(dequote_re.sub("", joined)):
-                return (
-                    None,
-                    None,
-                    f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>",
-                )
+            grp_err = _bs_group_error(grp)
+            if grp_err:
+                return None, None, grp_err
         grp = []
     if len(grp) > 1:
-        joined = "".join(g[:-1] for g in grp[:-1]) + grp[-1]
-        if bare_token_re.search(joined) or bare_token_re.search(dequote_re.sub("", joined)):
-            return (
-                None,
-                None,
-                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed; pass --release-asset-publisher <{supported_hint}|clear>",
-            )
+        grp_err = _bs_group_error(grp)
+        if grp_err:
+            return None, None, grp_err
 
     bash_bin: Optional[str] = None
     bash_checked = False

@@ -4091,13 +4091,112 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         (
             re.sub(
                 r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "word-ending comment backslash before split override",
+            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue # x\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER=""',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "inline comment word-backslash before split override",
+            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ncat <<\'x\\\' >/dev/null\nhello\nx\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "heredoc delimiter word-backslash before split override",
+            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nexport DEFAULT_RELEASE_ASSET_\\\n"PUBLISHER"="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "combined word-backslash continuation plus quote-split override",
+            "Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
                 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_$\'PUBLISHER\'',
                 baseline_rpf_txt,
                 count=1,
                 flags=re.M,
             ).encode("utf-8"),
             "ansi-c quote-split unset override",
-            "Multiple DEFAULT_RELEASE_ASSET_PUBLISHER",
+            "ANSI-C",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "ansi-c hex escape split export override",
+            "ANSI-C",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset $\'DEFAULT_RELEASE_ASSET_\\120UBLISHER\'',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "ansi-c octal escape unset override",
+            "ANSI-C",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x00ignored\'PUBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "ansi-c NUL truncation split override",
+            "ANSI-C",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; export DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "quote-closing # plus ansi-c hex escape override",
+            "ANSI-C",
+        ),
+        (
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                lambda _: 'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\\\n\'\\x50\'UBLISHER="external-deploy"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ).encode("utf-8"),
+            "backslash-split ansi-c hex escape override",
+            "ANSI-C",
         ),
         (
             re.sub(
