@@ -276,7 +276,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [m.group(1) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n\s*PY", txt, re.S)]
-    check(len(py_blocks) == 13, f"{name}: expected 13 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 14, f"{name}: expected 14 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -327,6 +327,37 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
     step2, step5 = ss.split("3. **非交互提交正式 Open PR")[0], ss.split("5. **收尾")[1]
     check("/ce-compound mode:headless" in step2 and 'git -C "$_root" checkout -f HEAD' in step2, f"{name}: /ship-stack Step 2 missing headless compound + root-anchored guard")
     check("/ce-compound" not in step5, f"{name}: /ship-stack Step 5 must not invoke post-merge /ce-compound")
+
+    sr = extract_fenced_after(txt, r"#### 3\.3 [^\n]+`/ship-release`", "~~~~")
+    check(
+        all(k in sr for k in ("publish-plan", "ASSET_PUBLISHER", "LOCAL_ASSET_UPLOAD_ALLOWED", "external-deploy", "local-explicit")),
+        f"{name}: /ship-release missing decoupled asset publisher & publish-plan governance",
+    )
+    check(
+        'cat .wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md' not in sr,
+        f"{name}: /ship-release must not instruct pasting internal RELEASE_VERIFICATION.md into public Release body",
+    )
+    check(
+        "SHA256SUMS.txt` 补传" not in sr,
+        f"{name}: /ship-release must not instruct supplemental upload of local SHA256SUMS.txt to remote CI/external releases",
+    )
+    check(
+        ".dmg`/二进制草稿挂包转正" not in agents_md,
+        f"{name}: AGENTS.md still assumes unconditional local .dmg draft upload/publish",
+    )
+
+    rel_doc = extract_fenced_after(txt, r"5\. \*\*`docs/agent-playbooks/05-release-and-versioning\.md`\*\*", "~~~~")
+    check(
+        all(k in rel_doc for k in ("ASSET_PUBLISHER", "external-deploy", "local-explicit", "publish-plan")),
+        f"{name}: 05-release-and-versioning.md missing decoupled release asset publisher rules",
+    )
+    ext_sig_idx = rel_doc.find("5. **远端独立商业签名")
+    check(ext_sig_idx != -1, f"{name}: 05-release-and-versioning.md missing external signing section")
+    ext_sig_sec = rel_doc[ext_sig_idx:]
+    check(
+        "通过后再执行 `gh release edit vX.Y.Z --draft=false` 正式公开" not in ext_sig_sec,
+        f"{name}: 05-release-and-versioning.md external signing section must not instruct business repo to publish draft",
+    )
 
     print(
         f"[OK] {name} ({expected_ver}, {len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()[:12]}...)"
@@ -1382,9 +1413,13 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         and "--reopen-round" not in sr_md
         and "record-build" in sr_md
         and "verify-dmg" in sr_md
+        and "publish-plan" in sr_md
+        and "asset_publisher" in sr_md
+        and "external-deploy" in sr_md
+        and "local-explicit" in sr_md
         and "scope.json" in sr_md
         and "console_errors" in sr_md,
-        "skills/ship-release/SKILL.md out of sync with release-preflight.sh subcommands/schema",
+        "skills/ship-release/SKILL.md out of sync with release-preflight.sh subcommands/schema or decoupled asset publisher policy",
     )
 
     r_judge_agy = subprocess.run(
@@ -2618,7 +2653,579 @@ def verify_compiler_e2e() -> None:
         # Scenario D: Live Mock-CLI Reviewer & 3-Tier Effort / Security E2E Verification
         verify_reviewer_runtime_e2e(tmp)
 
+        # Scenario E: Decoupled Release Creation vs Asset Publishing Policy & Hot-Upgrade Preservation E2E
+        verify_release_distribution_policy_e2e(tmp)
+
     print("[OK] yh-wf.py AST, E2E bootstrap/hot-upgrade & Mock-CLI self/cross/3-tier effort tests passed (CLI & Orca)")
+
+
+def _parse_kv_output(stdout_text: str) -> dict:
+    res = {}
+    for ln in stdout_text.splitlines():
+        if "=" in ln and not ln.startswith(("[", "ERROR", "WARNING")):
+            k, v = ln.split("=", 1)
+            k = k.strip()
+            if re.match(r"^[A-Z0-9_]+$", k):
+                res[k] = v.strip()
+    return res
+
+
+def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
+    """Verify decoupled CI_CREATES_RELEASE vs ASSET_PUBLISHER across 2x3 scenarios, verify-dmg isolation, and hot-upgrade preservation."""
+
+    def setup_release_repo(name: str, ci_creates_release: bool, publisher_flag: Optional[str], flavor: str = "cli") -> pathlib.Path:
+        repo = tmp / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        if flavor == "orca":
+            (repo / "orca.yaml").write_text("scripts:\n  setup: true\n", encoding="utf-8")
+        (repo / "package.json").write_text(json.dumps({"name": name, "version": "1.0.0"}) + "\n", encoding="utf-8")
+        (repo / "src").mkdir()
+        (repo / "src" / "main.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: Cold Launch\nVerify launch.\n", encoding="utf-8")
+        if ci_creates_release:
+            wf_d = repo / ".github" / "workflows"
+            wf_d.mkdir(parents=True, exist_ok=True)
+            (wf_d / "tag-release.yml").write_text(
+                "name: Tag Release\non:\n  push:\n    tags:\n      - 'v*'\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+                encoding="utf-8",
+            )
+        subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "initial"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+        apply_cmd = [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(repo),
+            "--flavor",
+            flavor,
+            "--owner",
+            "acme",
+            "--verify-cmd",
+            "true",
+            "--release-build-cmd",
+            "true",
+        ]
+        if publisher_flag is not None:
+            apply_cmd.extend(["--release-asset-publisher", publisher_flag])
+        r_app = subprocess.run(apply_cmd, text=True, capture_output=True)
+        check(r_app.returncode == 0, f"yh-wf.py apply failed for {name}: {r_app.stderr}")
+        subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bootstrap governance"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+        return repo
+
+    def make_mock_dmg_and_app(repo: pathlib.Path, version: str, adhoc_sign: bool = False) -> Tuple[pathlib.Path, pathlib.Path]:
+        dist_dir = repo / ".wt-meta" / "dist-local"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        app_dir = dist_dir / "Demo.app"
+        if app_dir.exists():
+            shutil.rmtree(app_dir)
+        (app_dir / "Contents" / "MacOS").mkdir(parents=True)
+        (app_dir / "Contents" / "Info.plist").write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            f'<plist version="1.0"><dict>\n'
+            f'<key>CFBundleIdentifier</key><string>com.acme.demo</string>\n'
+            f'<key>CFBundleExecutable</key><string>Demo</string>\n'
+            f'<key>CFBundleShortVersionString</key><string>{version}</string>\n'
+            f'</dict></plist>\n',
+            encoding="utf-8",
+        )
+        bin_p = app_dir / "Contents" / "MacOS" / "Demo"
+        bin_p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        bin_p.chmod(0o755)
+        if adhoc_sign and sys.platform == "darwin" and shutil.which("codesign"):
+            subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], check=True, capture_output=True)
+        dmg_p = dist_dir / f"Demo_{version}_aarch64.dmg"
+        dmg_p.write_bytes(b"MOCK_DMG_UNSIGNED_AARCH64_" + version.encode("utf-8"))
+        return dmg_p, app_dir
+
+    # 1. Invalid --release-asset-publisher must be rejected upfront
+    bad_repo = tmp / "rel-invalid-pub"
+    bad_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(bad_repo), check=True, capture_output=True)
+    r_bad_pub = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(bad_repo), "--release-asset-publisher", "bogus-mode"],
+        text=True,
+        capture_output=True,
+    )
+    check(r_bad_pub.returncode != 0, "yh-wf.py apply failed to reject invalid --release-asset-publisher")
+
+    # 2. Test 2 x 3 Matrix under external-deploy (CI_CREATES_RELEASE=false & true) + Hot-upgrade policy preservation
+    for ci_flag, repo_slug, flavor in (
+        (False, "rel-ext-ci-false", "cli"),
+        (True, "rel-ext-ci-true", "cli"),
+        (False, "rel-ext-orca-ci-false", "orca"),
+    ):
+        repo = setup_release_repo(repo_slug, ci_creates_release=ci_flag, publisher_flag="external-deploy", flavor=flavor)
+
+        # Inspect reports explicit external-deploy & local_asset_upload_allowed=False regardless of ci_creates_release
+        r_ins = subprocess.run(
+            [sys.executable, str(YH_WF), "inspect", "--target", str(repo), "--flavor", flavor],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        ins_d = json.loads(r_ins.stdout)
+        rd = ins_d.get("release_distribution", {})
+        check(
+            rd.get("existing_asset_publisher") == "external-deploy"
+            and rd.get("effective_asset_publisher") == "external-deploy"
+            and rd.get("ci_creates_release") is ci_flag
+            and rd.get("local_asset_upload_allowed") is False,
+            f"{repo_slug}: inspect release_distribution mismatch: {rd}",
+        )
+
+        # Hot-upgrade apply WITHOUT --release-asset-publisher MUST preserve external-deploy (zero regression!)
+        r_upg = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(repo), "--flavor", flavor],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        rpf = repo / "scripts" / "release-preflight.sh"
+        check(
+            'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf.read_text("utf-8"),
+            f"{repo_slug}: hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy! apply_out={r_upg.stdout}",
+        )
+
+        # Checkout release/v1.0.0 and run init-matrix + record-build + verify-dmg (unsigned/ad-hoc local QA package)
+        subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(repo), check=True, capture_output=True)
+        rel_env = dict(os.environ)
+        rel_env["RELEASE_OFFLINE"] = "1"
+        r_init = subprocess.run(
+            ["/bin/bash", str(rpf), "init-matrix", "v1.0.0"],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_init.returncode == 0, f"{repo_slug}: init-matrix failed: {r_init.stderr}")
+        init_kv = _parse_kv_output(r_init.stdout)
+        check(
+            init_kv.get("CI_CREATES_RELEASE") == ("true" if ci_flag else "false")
+            and init_kv.get("ASSET_PUBLISHER") == "external-deploy"
+            and init_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+            f"{repo_slug}: init-matrix output mismatch: {init_kv}",
+        )
+        qa_dir = repo / ".wt-meta" / "release-qa" / "v1.0.0"
+        scope_d = json.loads((qa_dir / "scope.json").read_text("utf-8"))
+        check(
+            scope_d.get("asset_publisher") == "external-deploy"
+            and scope_d.get("local_asset_upload_allowed") is False
+            and scope_d.get("ci_creates_release") is ci_flag,
+            f"{repo_slug}: scope.json mismatch: {scope_d}",
+        )
+
+        r_bld = subprocess.run(
+            ["/bin/bash", str(rpf), "record-build", "v1.0.0"],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_bld.returncode == 0, f"{repo_slug}: record-build failed: {r_bld.stderr}")
+
+        dmg_p, app_dir = make_mock_dmg_and_app(repo, "1.0.0", adhoc_sign=True)
+        r_vdmg = subprocess.run(
+            ["/bin/bash", str(rpf), "verify-dmg", "v1.0.0", str(dmg_p), str(app_dir)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_vdmg.returncode == 0, f"{repo_slug}: local QA verify-dmg failed: {r_vdmg.stderr}")
+        dmg_meta = json.loads((qa_dir / "dmg-verified.json").read_text("utf-8"))
+        if sys.platform == "darwin":
+            check(
+                dmg_meta.get("codesign") == "unsigned_or_adhoc_warning",
+                f"{repo_slug}: ad-hoc signed macOS app was falsely treated as verified_strict: {dmg_meta}",
+            )
+            # --remote-official MUST reject ad-hoc/unsigned DMG with non-zero exit
+            r_rem_rej = subprocess.run(
+                ["/bin/bash", str(rpf), "verify-dmg", "v1.0.0", str(dmg_p), str(app_dir), "--remote-official"],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env=rel_env,
+            )
+            check(
+                r_rem_rej.returncode != 0,
+                f"{repo_slug}: verify-dmg --remote-official failed to reject ad-hoc signed DMG!",
+            )
+        check(
+            dmg_meta.get("artifact_role") == "local_qa"
+            and dmg_meta.get("distributable") is False
+            and (qa_dir / "LOCAL_QA_SHA256SUMS.txt").is_file()
+            and not (qa_dir / "SHA256SUMS.txt").exists(),
+            f"{repo_slug}: local QA verify-dmg polluted SHA256SUMS.txt or marked unsigned DMG distributable: {dmg_meta}",
+        )
+
+        # Now verify all 3 remote scenarios via publish-plan:
+        # Scenario 1: Only unsigned local package (no remote release yet)
+        rem_missing = tmp / f"{repo_slug}-rem-missing.json"
+        rem_missing.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+        r_p1 = subprocess.run(
+            ["/bin/bash", str(rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_missing)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p1.returncode == 0, f"{repo_slug} scenario 1 publish-plan failed: {r_p1.stderr}")
+        kv1 = _parse_kv_output(r_p1.stdout)
+        check(
+            kv1.get("ALLOW_ASSET_WRITE") == "false"
+            and kv1.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv1.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv1.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv1.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv1.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == ("false" if ci_flag else "true")
+            and kv1.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"{repo_slug} scenario 1 (only unsigned local) violated zero-write contract: {kv1}",
+        )
+
+        # Scenario 2: Remote package not arrived or remote build failed
+        rem_draft_empty = tmp / f"{repo_slug}-rem-empty.json"
+        rem_draft_empty.write_text(
+            json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": []}),
+            encoding="utf-8",
+        )
+        r_p2 = subprocess.run(
+            [
+                "/bin/bash",
+                str(rpf),
+                "publish-plan",
+                "v1.0.0",
+                "--remote-release-json",
+                str(rem_draft_empty),
+                "--remote-run-status",
+                "failed",
+            ],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p2.returncode == 0, f"{repo_slug} scenario 2 publish-plan failed: {r_p2.stderr}")
+        kv2 = _parse_kv_output(r_p2.stdout)
+        check(
+            kv2.get("ALLOW_ASSET_WRITE") == "false"
+            and kv2.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv2.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv2.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv2.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv2.get("REMOTE_ASSET_STATE") == "ci_failed"
+            and kv2.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"{repo_slug} scenario 2 (remote missing/failed) violated contract: {kv2}",
+        )
+
+        # Scenario 3: Remote official assets already attached
+        rem_present = tmp / f"{repo_slug}-rem-present.json"
+        rem_present.write_text(
+            json.dumps(
+                {
+                    "exists": True,
+                    "tagName": "v1.0.0",
+                    "isDraft": False,
+                    "isPrerelease": False,
+                    "assets": [
+                        {"name": "Demo_1.0.0_universal.dmg"},
+                        {"name": "SHA256SUMS.txt"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_p3 = subprocess.run(
+            ["/bin/bash", str(rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_present)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p3.returncode == 0, f"{repo_slug} scenario 3 publish-plan failed: {r_p3.stderr}")
+        kv3 = _parse_kv_output(r_p3.stdout)
+        check(
+            kv3.get("ALLOW_ASSET_WRITE") == "false"
+            and kv3.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv3.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv3.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv3.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv3.get("REMOTE_ASSET_STATE") == "present"
+            and kv3.get("DISTRIBUTION_STATUS") == "distributed_by_external",
+            f"{repo_slug} scenario 3 (remote official present) violated zero-write contract: {kv3}",
+        )
+
+    # 3. Fail-closed default (unspecified publisher with CI_CREATES_RELEASE=false) MUST forbid local uploads
+    unspec_repo = setup_release_repo("rel-unspecified", ci_creates_release=False, publisher_flag=None)
+    rpf_u = unspec_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0-rc.1"], cwd=str(unspec_repo), check=True, capture_output=True)
+    rel_env = dict(os.environ)
+    rel_env["RELEASE_OFFLINE"] = "1"
+    r_u_init = subprocess.run(["/bin/bash", str(rpf_u), "init-matrix", "v1.0.0-rc.1"], cwd=str(unspec_repo), text=True, capture_output=True, env=rel_env)
+    check(r_u_init.returncode == 0, f"rel-unspecified init-matrix failed: {r_u_init.stderr}")
+    u_kv = _parse_kv_output(r_u_init.stdout)
+    check(
+        u_kv.get("ASSET_PUBLISHER") == "unspecified" and u_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"Unspecified default failed to fail-closed: {u_kv}",
+    )
+    # Prerelease flag guard on existing remote release with isPrerelease=False
+    rem_pre_bug = tmp / "rem-pre-bug.json"
+    rem_pre_bug.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0-rc.1", "isDraft": False, "isPrerelease": False, "assets": []}),
+        encoding="utf-8",
+    )
+    r_u_plan = subprocess.run(
+        ["/bin/bash", str(rpf_u), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(rem_pre_bug)],
+        cwd=str(unspec_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_u_plan.returncode == 0, f"rel-unspecified publish-plan failed: {r_u_plan.stderr}")
+    u_pkv = _parse_kv_output(r_u_plan.stdout)
+    check(
+        u_pkv.get("ALLOW_ASSET_WRITE") == "false"
+        and u_pkv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and u_pkv.get("PRERELEASE_FIX_REQUIRED") == "true"
+        and u_pkv.get("DISTRIBUTION_STATUS") == "pending_distribution_policy_unspecified",
+        f"Unspecified fail-closed / prerelease guard mismatch: {u_pkv}",
+    )
+
+    # 4. ci-workflow auto-inferred when CI_CREATES_RELEASE=true and publisher unset (zero local writes across all 3 states)
+    ci_auto_repo = setup_release_repo("rel-ci-auto", ci_creates_release=True, publisher_flag=None)
+    rpf_ci = ci_auto_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(ci_auto_repo), check=True, capture_output=True)
+    r_ci_init = subprocess.run(["/bin/bash", str(rpf_ci), "init-matrix", "v1.0.0"], cwd=str(ci_auto_repo), text=True, capture_output=True, env=rel_env)
+    check(r_ci_init.returncode == 0, f"rel-ci-auto init-matrix failed: {r_ci_init.stderr}")
+    ci_ikv = _parse_kv_output(r_ci_init.stdout)
+    check(
+        ci_ikv.get("CI_CREATES_RELEASE") == "true"
+        and ci_ikv.get("ASSET_PUBLISHER") == "ci-workflow"
+        and ci_ikv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"rel-ci-auto init-matrix mismatch: {ci_ikv}",
+    )
+    rem_ci_present = tmp / "rem-ci-present.json"
+    rem_ci_present.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "app.dmg"}]}),
+        encoding="utf-8",
+    )
+    r_ci_p = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    ci_pkv = _parse_kv_output(r_ci_p.stdout)
+    check(
+        r_ci_p.returncode == 0
+        and ci_pkv.get("ALLOW_ASSET_WRITE") == "false"
+        and ci_pkv.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+        and ci_pkv.get("DISTRIBUTION_STATUS") == "distributed_by_ci",
+        f"rel-ci-auto remote-present must forbid supplemental upload: {ci_pkv}",
+    )
+
+    # 5. local-explicit dual-state (unsigned local DMG blocked; verified_strict allowed when remote empty; existing remote assets protected) + source-only
+    loc_repo = setup_release_repo("rel-local-explicit", ci_creates_release=False, publisher_flag="local-explicit")
+    rpf_loc = loc_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+
+    rem_none = tmp / "rem-none-loc.json"
+    rem_none.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+    r_loc_uns = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_uns_kv = _parse_kv_output(r_loc_uns.stdout)
+    check(
+        r_loc_uns.returncode == 0
+        and loc_uns_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_uns_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_uns_kv.get("DISTRIBUTION_STATUS") == "blocked_unsigned_local_artifact",
+        f"local-explicit failed to block unsigned local DMG: {loc_uns_kv}",
+    )
+
+    # Simulate verified_strict local DMG -> allowed when remote empty, blocked when remote assets exist
+    loc_qa_dir = loc_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
+    strict_entry = {
+        "dmg_path": str(loc_dmg),
+        "dmg_filename": loc_dmg.name,
+        "sha256": "a" * 64,
+        "app_bundle": "Demo.app",
+        "codesign": "verified_strict",
+        "artifact_role": "local_qa",
+        "distributable": True,
+    }
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [strict_entry],
+                "distributable_artifacts": [strict_entry],
+                "remote_official_artifacts": [],
+                "artifacts": [strict_entry],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_loc_ok = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_ok_kv = _parse_kv_output(r_loc_ok.stdout)
+    check(
+        r_loc_ok.returncode == 0
+        and loc_ok_kv.get("ALLOW_ASSET_WRITE") == "true"
+        and loc_ok_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "true"
+        and loc_ok_kv.get("ALLOW_ASSET_CLOBBER") == "false"
+        and loc_ok_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+        f"local-explicit with verified_strict DMG should allow controlled local upload: {loc_ok_kv}",
+    )
+    r_loc_exists = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_ex_kv = _parse_kv_output(r_loc_exists.stdout)
+    check(
+        r_loc_exists.returncode == 0
+        and loc_ex_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_ex_kv.get("ALLOW_ASSET_CLOBBER") == "false"
+        and loc_ex_kv.get("DISTRIBUTION_STATUS") == "blocked_existing_remote_assets",
+        f"local-explicit must not overwrite existing remote assets by default: {loc_ex_kv}",
+    )
+
+    # Stale dmg-verified.json SHA must block local-explicit upload
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps({**strict_entry, "verified_sha": "0" * 40, "local_qa_artifacts": [strict_entry]}),
+        encoding="utf-8",
+    )
+    r_loc_stale = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_st_kv = _parse_kv_output(r_loc_stale.stdout)
+    check(
+        r_loc_stale.returncode == 0
+        and loc_st_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_st_kv.get("DISTRIBUTION_STATUS") == "blocked_stale_dmg_verification",
+        f"local-explicit failed to block stale dmg-verified.json: {loc_st_kv}",
+    )
+
+    # Refresh RELEASE_VERIFICATION.md separation check when QA_APPROVED exists
+    (loc_qa_dir / "QA_APPROVED").write_text(loc_head + "\n", encoding="utf-8")
+    (loc_qa_dir / "matrix.json").write_text(
+        json.dumps({"tested_sha": loc_head, "items": [{"id": "S01", "status": "PASS"}]}),
+        encoding="utf-8",
+    )
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)],
+        cwd=str(loc_repo),
+        check=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    rv_txt = (loc_qa_dir / "RELEASE_VERIFICATION.md").read_text("utf-8")
+    check(
+        "Do Not Paste Into Public Release Body" in rv_txt
+        and "Local QA Build (non-distributable=true)" in rv_txt
+        and "Remote Official Audited Artifact (read-only): `Demo_1.0.0_universal.dmg`" in rv_txt
+        and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        f"RELEASE_VERIFICATION.md failed to separate local QA vs remote official artifacts or leaked SHA256SUMS.txt:\n{rv_txt}",
+    )
+
+    # source-only allows text-only release with zero asset writes
+    src_env = dict(rel_env)
+    src_env["RELEASE_ASSET_PUBLISHER"] = "source-only"
+    r_src = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=src_env,
+    )
+    src_kv = _parse_kv_output(r_src.stdout)
+    check(
+        r_src.returncode == 0
+        and src_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and src_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "true"
+        and src_kv.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+        and src_kv.get("DISTRIBUTION_STATUS") == "ready_for_source_only_release",
+        f"source-only publish-plan mismatch: {src_kv}",
+    )
+
+    # Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER in release-preflight.sh must fail-closed on hot-upgrade apply
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+            'DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"',
+            rpf_loc.read_text("utf-8"),
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    r_bad_upg = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_bad_upg.returncode != 0 and "Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER" in r_bad_upg.stderr,
+        f"Hot-upgrade failed to reject invalid pre-existing DEFAULT_RELEASE_ASSET_PUBLISHER: {r_bad_upg.stderr}",
+    )
+
+    print("[OK] Decoupled release distribution policy 2x3 matrix, verify-dmg isolation & hot-upgrade preservation E2E passed")
 
 
 def main() -> None:

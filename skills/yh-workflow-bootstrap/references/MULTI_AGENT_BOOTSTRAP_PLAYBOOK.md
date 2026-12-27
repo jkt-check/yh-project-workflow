@@ -7,7 +7,7 @@
 
 ## 一、 v3.4 架构总览：一次自举固化，分层契约六维深审、经验同车沉淀 `/ship-stack` 与封版实机验收 `/ship-release` 全自动闭环
 
-v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊柱契约 `contract-spec` / `contract-r1` 六维深审 + CI `Gate 4b` 防夹带） + 本地无状态封账单调收敛（R1 → R2 → 收敛态 R3 零请示收口） + 单层/多层智能分流自动级联合入（`/ship-stack`）」** 的基础上，全新补齐生产交付最后一公里——**「瞬态 `release/vX.Y.Z` 快照隔离 + 四维完备性实机『一图一测』+ 3 轮带独立封账代码评审的自动修 Bug 自愈 + 自适应双路径打标回流 + `.dmg`/二进制草稿挂包转正（`/ship-release`）」**。建制完成后即可将本母版束之高阁：
+v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊柱契约 `contract-spec` / `contract-r1` 六维深审 + CI `Gate 4b` 防夹带） + 本地无状态封账单调收敛（R1 → R2 → 收敛态 R3 零请示收口） + 单层/多层智能分流自动级联合入（`/ship-stack`）」** 的基础上，全新补齐生产交付最后一公里——**「瞬态 `release/vX.Y.Z` 快照隔离 + 四维完备性实机『一图一测』+ 3 轮带独立封账代码评审的自动修 Bug 自愈 + 自适应双路径打标回流 + 按分发策略协同发布（`/ship-release`）」**。建制完成后即可将本母版束之高阁：
 
 | 架构层级 | 采用组件 | 核心职责与协作边界 | 安装与就绪校验命令 |
 | :--- | :--- | :--- | :--- |
@@ -16,7 +16,7 @@ v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊�
 | **编码与双内置入口层** | **Superpowers + `/ship-stack` + `/ship-release`** | Superpowers 驱动红绿重构 TDD / `systematic-debugging`；仓库内置 `/ship-stack`（日常需求全自动滚入主干）与 `/ship-release`（封版实机一图一测、自动修 Bug 与发 Release） | 阶段 1 自动巡检，缺失则阶段 2.0 自动全局补装 `obra/superpowers`；双技能自动写入仓库 |
 | **左移分层对抗评审层** | **`scripts/local-peer-review.sh` + 独立无状态 CLI（默认 `self` / 可选 `cross`）** | 默认 `self` 无状态子进程独立盲审开箱闭环（可选 `cross` 跨家族异构评审，严禁 `off`），按 `FAST/STANDARD/DEEP` 三档路由模型与 `effort`，限流异常免扣轮次；**双轨严宽分流**：单域日常需求走 `plan` 30 秒微审 + `r1`（封顶 5 条），**跨模块架构蓝图走 `contract-spec` 有状态深审拿 `SPEC_APPROVED` 印章、共享契约/Schema/IPC 代码走 `contract-r1`（或由 `r1` 自动升档）六维契约深审（封顶 8 条 + 强制序列化/Schema 黄金单测）**；`r2` 收敛时静默续行 `r3` 免重置收口，发散或契约冲突触发退出码 `42` 熔断 | 默认 `PEER_REVIEW_MODE=self` 单客户端无状态子进程即刻闭环（严禁 `off`）；可选 `cross` 跨端异构评审（支持 `agy` / `claude` / `codex` / `opencode` 及三档模型与 `effort` 配置） |
 | **发版预检与四维一图一测完备性层** | **`scripts/release-preflight.sh` + `/ce-dogfood` / 实机驱动** | 锚定 `FREEZE_SHA` 物理隔绝并发窜版；自适应同步多语言清单（或纯 Go/脚本零清单直发）；强制执行**双向 Diff 零孤儿文件追溯 + 常驻黄金主干 + 重载持久化验证 + 纯标准库 PNG 像素熵防白屏/防重图 + 遥测零报错 + 独立多模态裁判验图**，未过项最多 3 轮自愈 | Python 3.9+ 标准库零依赖；macOS 支持 `hdiutil` 验 `.dmg` 与 Tauri `isolated-test` 进程内免 TCC 截图 |
-| **滚动排水与不可变发布层** | **Compound Engineering (`EveryInc` v3.x) + `gh release`** | `/ce-babysit-pr` 自动盯绿滚动合入；`/ce-dogfood` / `/ce-test-browser` 驱动 Web 实机走查；发版按 `main` 是否漂移自适应双路径打 Annotated Tag，`--draft` 挂齐 `.dmg` 等产物后转正公开，配合分支 + `v*` Tag 双 Ruleset 物理防篡改 | 阶段 2.0 自动全局补装 `EveryInc/compound-engineering-plugin`；阶段 4.3 自动装配双 Ruleset |
+| **滚动排水与策略解耦发布层** | **Compound Engineering (`EveryInc` v3.x) + `gh release`** | `/ce-babysit-pr` 自动盯绿滚动合入；`/ce-dogfood` / `/ce-test-browser` 驱动 Web 实机走查；发版按 `main` 是否漂移自适应双路径打 Annotated Tag，通过 `publish-plan` 将「建单 (`CI_CREATES_RELEASE`)」与「资产发布方 (`ASSET_PUBLISHER`)」分开判断（未显式授权 `local-explicit` 时禁止从本机上传或转正），配合分支 + `v*` Tag 双 Ruleset 物理防篡改 | 阶段 2.0 自动全局补装 `EveryInc/compound-engineering-plugin`；阶段 4.3 自动装配双 Ruleset |
 
 ### Compound Engineering、`gh-stack` 与 `gh release` 真实官方参数速查表（严禁拼写伪参数）
 
@@ -24,7 +24,7 @@ v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊�
 > 1. `EveryInc/compound-engineering-plugin` 源码中**不存在** `auto-pipeline: true` 或 `continuous-rebase: enabled`。
 > 2. `gh stack submit` 在非交互式终端**必须带 `--auto --open`**（缺 `--auto` 会在 PTY 下阻塞等输入标题；缺 `--open` 会默认建成 Draft PR 导致 `ce-babysit-pr` 跳过巡航）。
 > 3. GitHub 仅在栈内包含 **`>= 2` 个 PR** 时才创建远端受管 `Stack` 对象；**`<= 250` 行的单层独立 PR** 直接 `gh pr create` + `/ce-babysit-pr` + `gh pr merge --squash`。
-> 4. GitHub Actions 内使用默认 `GITHUB_TOKEN` 推送的 Tag **不会**触发下游 `on: push: tags:` 打包流水线；因此必须由本地已认证 CLI 单枚推送 Annotated Tag `git push origin refs/tags/vX.Y.Z`，再用 `gh release create vX.Y.Z --verify-tag --draft --generate-notes --notes "<摘要>"`（切勿将 `--notes-file` 与 `--generate-notes` 混用），待 `.dmg`/二进制资产挂齐后再 `gh release edit vX.Y.Z --draft=false` 转正（天然兼容 GitHub Immutable Releases）。
+> 4. GitHub Actions 内使用默认 `GITHUB_TOKEN` 推送的 Tag **不会**触发下游 `on: push: tags:` 打包流水线；因此必须由本地已认证 CLI 单枚推送 Annotated Tag `git push origin refs/tags/vX.Y.Z`，随后**将「谁创建 Release (`CI_CREATES_RELEASE`)」与「谁发布正式二进制资产 (`ASSET_PUBLISHER`)」严格分开判断**：先执行 `scripts/release-preflight.sh publish-plan vX.Y.Z`，优先尊重项目指定的发布方；未显式配置 `local-explicit` 时严禁从业务仓本机上传、补传、覆盖资产或从本机 `--draft=false` 转正，亦严禁把内部 QA 报告写入公开 Release 正文（仅在项目显式授权 `local-explicit` 且资产已通过严格签名校验时，才由本机 `--draft` 挂齐资产后 `--draft=false` 原子公开，天然兼容 GitHub Immutable Releases）。
 
 | 目标动作 | 真实官方精确命令 | 底层机制与硬约束 |
 | :--- | :--- | :--- |
@@ -34,8 +34,8 @@ v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊�
 | **多层栈（`>= 2` 层）：绿灯自动级联滚入主干** | `gh stack bottom` 后执行 **`/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`** | 先切回栈底满足检出校验，每层绿灯后自动 `gh stack merge --yes --squash` + `gh stack sync` 级联变基重推上层 |
 | **单层独立 PR（`1` 层）：绿灯自动合入** | `/ce-babysit-pr #<PR号> mode:pipeline` 稳态后执行 `gh pr merge #<PR号> --squash` | 单 PR 不构成受管栈，盯绿稳态后直接 Squash 合入主干 |
 | **高危变更：自动修 CI 但停在绿灯等人工拍板** | `/ce-babysit-pr #<栈底PR号> posture:stack-ready mode:pipeline` | 用于 `contract-spine` 公共契约、破坏性 DB 迁移或核心鉴权计费修改 |
-| **封版预检、四维一图一测完备性门禁与独立多模态验图** | `scripts/release-preflight.sh {init-matrix \| sync-version \| record-build \| verify-dmg \| verify-evidence \| judge} vX.Y.Z` | 强制校验零孤儿生产改动文件、常驻黄金主干、重载持久化证据、PNG 像素熵与防重、零报错遥测及独立无状态多模态裁判 `APPROVED` |
-| **防篡改草稿建单、挂 `.dmg` 资产与正式公开** | `gh release create vX.Y.Z --verify-tag --draft --generate-notes` → `gh release upload vX.Y.Z <资产> --clobber` → `gh release edit vX.Y.Z --draft=false` | `--verify-tag` 防拼写错误乱造 Tag；草稿态挂齐 `.dmg` 与 `SHA256SUMS.txt`（及等待远端 Tag 构建流完成）后再原子公开 |
+| **封版预检、四维一图一测完备性门禁与独立多模态验图** | `scripts/release-preflight.sh {init-matrix \| sync-version \| record-build \| verify-dmg \| verify-evidence \| judge \| publish-plan} vX.Y.Z` | 强制校验零孤儿生产改动文件、常驻黄金主干、重载持久化证据、PNG 像素熵与防重、零报错遥测、独立无状态多模态裁判 `APPROVED` 及发布方策略判定 |
+| **按分发策略协同发布（区分建单与资产发布方）** | `git push origin refs/tags/vX.Y.Z` → `scripts/release-preflight.sh publish-plan vX.Y.Z`（按 `ASSET_PUBLISHER` 分流） | `external-deploy`/`ci-workflow`/未显式授权时业务仓对附件写操作恒为 0（禁上传、补传、覆盖、本机转正与正文贴 QA 报告）；仅显式 `local-explicit` 且产物通过严格验签时才由本机 `--draft` 挂包后 `--draft=false` 公开 |
 
 ## 二、 四阶段自举执行协议（兼容「全新项目」、「存量老项目无损改造」与「旧版 v2.x / v3.0 / v3.1 / v3.2 / v3.3 无损热升级」）
 
@@ -49,10 +49,10 @@ v3.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊�
    - 探测已安装的编码 CLI（`agy`、`claude`、`codex`、`opencode`）与当前生效的四层评审配置（进程环境变量、当前工作树 `.wt-meta/reviewer.env`、主工作树 `.wt-meta/reviewer.env` 实时继承与 `${XDG_CONFIG_HOME:-~/.config}/yh-workflow/reviewer.env`，默认 `PEER_REVIEW_MODE=self` 同端独立无状态自审开箱闭环，可选 `cross` 跨家族异构交叉评审，严禁 `off`；保持 `DEFAULT_PEER_CMD=""` 由运行时按 `FAST/STANDARD/DEEP` 三档自动注入模型与 `effort`）。
 2. **存量 `AGENTS.md` / `CLAUDE.md`、测试构建命令与版本载体实测**：
    - **扫描存量 AI 规则文件**：检查根目录及子目录是否已存在 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.windsurfrules` 或 `.github/copilot-instructions.md`，盘点其中已有的业务架构说明与领域约束（准备在阶段 3.1 无损剥离保留至 `docs/PROJECT_CONTEXT.md`，**严禁覆盖丢失**）。
-   - **实测三类核心命令与项目发版形态**：① 本地快速增量校验命令（用于 `local-peer-review.sh`）；② 合入前全量测试命令；③ **发版全量生产构建/打包命令 `RELEASE_BUILD_CMD`**（如 `pnpm test && pnpm build`、`cargo test && cargo build --release`、`pnpm tauri build --bundles dmg`、`go test ./... && go build ./...`）；同时盘点仓库现存的版本清单文件（`package.json` 含 `package-lock.json`、`Cargo.toml`、`src-tauri/tauri.conf.json` 及多区域 `src-tauri/tauri.*.conf.json`、`pyproject.toml`，或纯 Go / 纯脚本无清单模式；**严禁将受 `Gate 1` 保护的根 `AGENTS.md` 列为随发版改动的版本号载体**）与存量发版工作流约束（① 是否存在 `scripts/verify-release-ci.*` 等**受控主干分支打标校验**要求 `TAG_POLICY=trunk-first`；② 是否有 `on: push: tags:` 工作流自行创建 GitHub Release；③ 是否有 `scripts/release-doc-coverage.*` 等发版文档覆盖门禁且 `ci.yml` 分支条件仅匹配 `v*` 而漏掉 `release/v*`；④ 若为 Tauri 2 项目，同步探测 `isolated-test` + `tauri-plugin-wdio-webdriver` 进程内免 TCC 验图底座及远端独立商业签名流）。
+   - **实测三类核心命令与项目发版形态**：① 本地快速增量校验命令（用于 `local-peer-review.sh`）；② 合入前全量测试命令；③ **发版全量生产构建/打包命令 `RELEASE_BUILD_CMD`**（如 `pnpm test && pnpm build`、`cargo test && cargo build --release`、`pnpm tauri build --bundles dmg`、`go test ./... && go build ./...`）；同时盘点仓库现存的版本清单文件（`package.json` 含 `package-lock.json`、`Cargo.toml`、`src-tauri/tauri.conf.json` 及多区域 `src-tauri/tauri.*.conf.json`、`pyproject.toml`，或纯 Go / 纯脚本无清单模式；**严禁将受 `Gate 1` 保护的根 `AGENTS.md` 列为随发版改动的版本号载体**）与存量发版工作流约束（① 是否存在 `scripts/verify-release-ci.*` 等**受控主干分支打标校验**要求 `TAG_POLICY=trunk-first`；② 是否有 `on: push: tags:` 工作流自行创建 GitHub Release；③ **正式二进制资产发布方策略 `DEFAULT_RELEASE_ASSET_PUBLISHER`**——区分独立部署仓 `external-deploy`、本仓 Tag CI `ci-workflow`、纯源码 `source-only` 或显式授权本机分发 `local-explicit`，未明确授权时保持默认留空禁传；④ 是否有 `scripts/release-doc-coverage.*` 等发版文档覆盖门禁且 `ci.yml` 分支条件仅匹配 `v*` 而漏掉 `release/v*`；⑤ 若为 Tauri 2 项目，同步探测 `isolated-test` + `tauri-plugin-wdio-webdriver` 进程内免 TCC 验图底座及远端独立商业签名流）。
 3. **判定项目模式与 Ruleset 拓扑（含已建制旧版 v2.x / v3.0 / v3.1 / v3.2 / v3.3 → v3.4 及同版本最新补丁零中断热升级分流）**：
    - **已建制项目增量热升级模式（检测到已存在 `scripts/local-peer-review.sh` 与 `.github/workflows/agent-pr-gate.yml` 时自动触发，即便当前有并行开发 Worktree 在途亦可零中断升级）**：
-     - **零重测保留原配置**：直接提取并 100% 保留现存 5 项专属配置：① `scripts/local-peer-review.sh` 中的 `DEFAULT_VERIFY_CMD`（及 `scripts/release-preflight.sh` 已有的 `DEFAULT_RELEASE_BUILD_CMD`，若旧版 `DEFAULT_PEER_CMD` 写死了内置评审客户端（`agy` / `claude` / `codex` / `opencode`）或旧版已退役 CLI 则清空为 `""`）；② `.config/wt.toml` 中的 `[pre-merge].verify`；③ `AGENTS.md` 第 2 节实测命令集与第 3 节 `Landmines`（仅增补 `RELEASE_BUILD_CMD` 与发版路由）；④ `agent-pr-gate.yml` 中 `Gate 5` 的 `run:` 脚本块；⑤ 现存 `docs/PROJECT_CONTEXT.md`、`.worktreeinclude`、`.contract-paths`（若有）与 `.github/CODEOWNERS`。
+     - **零重测保留原配置**：直接提取并 100% 保留现存 6 项专属配置：① `scripts/local-peer-review.sh` 中的 `DEFAULT_VERIFY_CMD`（及 `scripts/release-preflight.sh` 已有的 `DEFAULT_RELEASE_BUILD_CMD` 与 `DEFAULT_RELEASE_ASSET_PUBLISHER` 分发策略，绝不回退；若旧版 `DEFAULT_PEER_CMD` 写死了内置评审客户端（`agy` / `claude` / `codex` / `opencode`）或旧版已退役 CLI 则清空为 `""`）；② `.config/wt.toml` 中的 `[pre-merge].verify`；③ `AGENTS.md` 第 2 节实测命令集与第 3 节 `Landmines`（仅增补 `RELEASE_BUILD_CMD` 与发版路由）；④ `agent-pr-gate.yml` 中 `Gate 5` 的 `run:` 脚本块；⑤ 现存 `docs/PROJECT_CONTEXT.md`、`.worktreeinclude`、`.contract-paths`（若有）与 `.github/CODEOWNERS`；⑥ 仓库既有的发版分发策略与双语发布说明约定。
      - 输出 **8 行以内的《v3.4 热升级差异确认单》**，收到人类“确认”后：先 `git fetch origin` 确保基于最新 `origin/<主干>` 切出 `git checkout -B chore/upgrade-agent-harness-v34 "origin/<主干>"`（若主目录有开发改动则建外部 Worktree；兼容 `v2.x` / `v3.0` / `v3.1` / `v3.2` / `v3.3` 跨版升级及 `v3.4` 同版补丁热刷新），写入/更新 `scripts/local-peer-review.sh`、`scripts/release-preflight.sh`、内置 `/ship-stack`（含 `/ce-compound mode:headless` 封账前同车交付与受保护文件机械防污守卫）与 `/ship-release` 双技能、`docs/agent-playbooks/01..05` 全部 5 份战术手册、`.github/release.yml`、`AGENTS.md`（**补齐 `docs/solutions/` 三要素可发现性声明以免疫 `ce-compound` 改写根 `AGENTS.md`；若旧 `AGENTS.md` 或项目 `.claude/skills/release/SKILL.md` / `CHANGELOG.md` 曾将根 `AGENTS.md` 绑入多文件版本号同步清单，必须一并剥离根 `AGENTS.md` 中的动态版本号并核对相关单测，根除发版 PR 撞 `Gate 1` 冲突**；若存量 `ci.yml` 的发版文档覆盖步骤仅匹配 `HEAD_REF == "v<VERSION>"`，同步拓宽为同时兼容 `v<VERSION>` 与 `release/v<VERSION>`）、`REVIEW.md`、`CODEOWNERS` 及升级版 `agent-pr-gate.yml`（含 `Gate 1` 根 `CONCEPTS.md` 防污染保护、`Gate 2` 常规 UTF-8 `100644` `docs/solutions/**/*.md` 伴生放行与 `Gate 3` 文档排除）；跑 4.3 节补齐 10 个治理与契约/发版标签（含 `contract-spine`、`breaking-change`、`release-train` 与 `skip-release-notes`），挂 `--label "allow-governance-edit"` 提 PR 定向验绿自动 Squash 合入主干，并下发分支 + `v*` Tag 双 Ruleset 与 `wt config approvals add --yes`（在途开发 Worktree 无需中断，下次 `gh stack sync` 或新开 `release/v*` Worktree 即享全自动发版能力）。
    - **全新项目模式** vs **存量老项目首次无损改造模式**：
      - 老项目**严禁移动或重命名原主仓库目录**（外部 Worktree 一律建在 `../<仓库名>.<分支名>`）；
@@ -3162,7 +3162,21 @@ safe_source_state_file() {
 
 # Initializer Agent 在阶段 1 填入全量测试 + 生产级打包命令
 DEFAULT_RELEASE_BUILD_CMD="<Initializer Agent 填入阶段 1 实测通过的全量测试与生产构建命令，如 pnpm test && pnpm build>"
+# 发版二进制资产发布方策略（热升级时由 yh-wf.py 无损保留）：
+# 可选值: external-deploy（独立部署仓签发分发）| ci-workflow（本仓 Tag CI 分发）| source-only（纯源码无附件）| local-explicit（显式授权本机上传）| ""（安全默认禁用本机上传）
+DEFAULT_RELEASE_ASSET_PUBLISHER=""
 DEFAULT_PEER_CMD=""
+
+validate_release_asset_publisher() {
+  local raw="$1"
+  case "$raw" in
+    ""|external-deploy|ci-workflow|local-explicit|source-only) return 0 ;;
+    *)
+      echo "ERROR: 无效的发版资产发布方策略 '${raw}'（仅允许 external-deploy | ci-workflow | local-explicit | source-only，留空为安全默认禁用本地上传）！" >&2
+      return 1
+      ;;
+  esac
+}
 
 detect_trunk_ref() {
   local sym trunk
@@ -4288,8 +4302,9 @@ case "$SUBCMD" in
     fi
     FREEZE_SHA="$(git merge-base HEAD "$TRUNK_REF" 2>/dev/null || git rev-parse HEAD)"
     HEAD_SHA="$(git rev-parse HEAD)"
+    validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
 
-    python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$TRUNK_REF" "$FREEZE_SHA" "$HEAD_SHA" "$OVERRIDE_BASE_TAG" "$FORCE_FULL_STABLE" "$RESET_DEFAULT_BASE" "$ALLOW_HIST_SHA" <<'PY'
+    python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$TRUNK_REF" "$FREEZE_SHA" "$HEAD_SHA" "$OVERRIDE_BASE_TAG" "$FORCE_FULL_STABLE" "$RESET_DEFAULT_BASE" "$ALLOW_HIST_SHA" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" <<'PY'
 import glob
 import json
 import os
@@ -4297,7 +4312,7 @@ import re
 import subprocess
 import sys
 
-repo_root, qa_dir, tag, trunk_ref, freeze_sha, head_sha, override_base_tag, force_full_stable, reset_default_base, allow_hist_sha = sys.argv[1:11]
+repo_root, qa_dir, tag, trunk_ref, freeze_sha, head_sha, override_base_tag, force_full_stable, reset_default_base, allow_hist_sha, env_asset_pub, cfg_asset_pub = sys.argv[1:13]
 
 scope_file = os.path.join(qa_dir, "scope.json")
 existing_freeze = None
@@ -4853,10 +4868,33 @@ for wf in wf_files:
     wclean = "\n".join(ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#"))
     if "verify-release-ci" in wclean or "verify-master-ci" in wclean:
         has_controlled_tag_gate = True
-    if re.search(r"\btags\s*:", wclean) and re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b)", wclean):
+    if re.search(r"\btags\s*:", wclean) and re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)", wclean):
         ci_creates_release = True
 if tag_policy not in ("trunk-first", "adaptive"):
     tag_policy = "trunk-first" if has_controlled_tag_gate else "adaptive"
+
+allowed_asset_pubs = ("external-deploy", "ci-workflow", "local-explicit", "source-only")
+ep_clean = env_asset_pub.strip()
+cp_clean = cfg_asset_pub.strip()
+if ep_clean:
+    if ep_clean not in allowed_asset_pubs:
+        sys.stderr.write("ERROR: 无效的 RELEASE_ASSET_PUBLISHER='%s'\n" % ep_clean)
+        sys.exit(1)
+    asset_publisher = ep_clean
+    asset_publisher_source = "env"
+elif cp_clean:
+    if cp_clean not in allowed_asset_pubs:
+        sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER='%s'\n" % cp_clean)
+        sys.exit(1)
+    asset_publisher = cp_clean
+    asset_publisher_source = "repo_config"
+elif ci_creates_release:
+    asset_publisher = "ci-workflow"
+    asset_publisher_source = "ci_workflow_detected"
+else:
+    asset_publisher = "unspecified"
+    asset_publisher_source = "default_fail_closed"
+local_asset_upload_allowed = (asset_publisher == "local-explicit")
 
 doc_coverage_script = ""
 for dc_cand in ("scripts/release-doc-coverage.mjs", "scripts/release-doc-coverage.js", "scripts/release-doc-coverage.ts", "scripts/release-doc-coverage.py"):
@@ -4877,6 +4915,9 @@ scope_data = {
     "sticky_full_since_stable": (force_full_stable == "1"),
     "tag_policy": tag_policy,
     "ci_creates_release": ci_creates_release,
+    "asset_publisher": asset_publisher,
+    "asset_publisher_source": asset_publisher_source,
+    "local_asset_upload_allowed": local_asset_upload_allowed,
     "doc_coverage_script": doc_coverage_script,
     "changed_prod_files": changed_prod,
     "full_cycle_prod_count": len(full_cycle_prod),
@@ -4906,6 +4947,9 @@ print("NOTES_START_TAG=%s" % (notes_start_tag or "NONE_FIRST_RELEASE"))
 print("BASELINE_MODE=%s" % baseline_mode)
 print("TAG_POLICY=%s" % tag_policy)
 print("CI_CREATES_RELEASE=%s" % ("true" if ci_creates_release else "false"))
+print("ASSET_PUBLISHER=%s" % asset_publisher)
+print("ASSET_PUBLISHER_SOURCE=%s" % asset_publisher_source)
+print("LOCAL_ASSET_UPLOAD_ALLOWED=%s" % ("true" if local_asset_upload_allowed else "false"))
 if doc_coverage_script:
     print("DOC_COVERAGE_SCRIPT=%s" % doc_coverage_script)
 print("CHANGED_PROD_COUNT=%d" % len(changed_prod))
@@ -5357,13 +5401,51 @@ out_p, tag, sha, ep, cmd = sys.argv[1:6]
 with open(out_p, "w", encoding="utf-8") as fh:
     json.dump({"tag": tag, "built_sha": sha, "build_epoch": float(ep), "build_cmd": cmd}, fh, indent=2)
 PY
-    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt"
+    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
     echo "[Gate R4/R5 通过] 已签发生产构建基线印章 (SHA=${BUILT_SHA:0:7}, epoch=${BUILD_EPOCH})。"
     ;;
 
   verify-dmg)
-    TAG="${2:?用法: scripts/release-preflight.sh verify-dmg <vX.Y.Z> <path/to/app.dmg>}"
-    DMG_PATH="${3:?请传入构建生成的 .dmg 文件路径}"
+    VERIFY_DMG_ROLE="local_qa"
+    TAG=""
+    DMG_PATH=""
+    FALLBACK_APP=""
+    shift
+    while (( $# > 0 )); do
+      case "$1" in
+        --remote-official)
+          VERIFY_DMG_ROLE="remote_official"
+          REQUIRE_STRICT_CODESIGN=1
+          shift
+          ;;
+        --local-qa)
+          VERIFY_DMG_ROLE="local_qa"
+          shift
+          ;;
+        -*)
+          echo "ERROR: verify-dmg 未知参数 '$1'（支持: --local-qa | --remote-official）" >&2
+          exit 1
+          ;;
+        *)
+          if [[ -z "$TAG" ]]; then
+            TAG="$1"
+          elif [[ -z "$DMG_PATH" ]]; then
+            DMG_PATH="$1"
+          elif [[ -z "$FALLBACK_APP" ]]; then
+            FALLBACK_APP="$1"
+          else
+            echo "ERROR: verify-dmg 多余参数 '$1'" >&2
+            exit 1
+          fi
+          shift
+          ;;
+      esac
+    done
+    if [[ -z "$TAG" ]] || [[ -z "$DMG_PATH" ]]; then
+      echo "用法: scripts/release-preflight.sh verify-dmg <vX.Y.Z> <path/to/app.dmg> [fallback.app] [--remote-official]" >&2
+      exit 1
+    fi
+    validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
     validate_tag_and_qa_dir "$TAG"
     require_release_branch "$TAG"
     RAW_VER="${TAG#v}"
@@ -5373,11 +5455,12 @@ PY
       exit 1
     fi
     HEAD_SHA="$(git rev-parse HEAD)"
-    if [[ ! -f "${QA_DIR}/build.json" ]]; then
-      echo "ERROR: 请先执行 record-build 生成当前提交的生产构建基线印章，再校验 .dmg 产物！" >&2
-      exit 1
-    fi
-    python3 - "${QA_DIR}/build.json" "$HEAD_SHA" "$DMG_PATH" <<'PY'
+    if [[ "$VERIFY_DMG_ROLE" == "local_qa" ]]; then
+      if [[ ! -f "${QA_DIR}/build.json" ]]; then
+        echo "ERROR: 请先执行 record-build 生成当前提交的生产构建基线印章，再校验本地 .dmg 产物！" >&2
+        exit 1
+      fi
+      python3 - "${QA_DIR}/build.json" "$HEAD_SHA" "$DMG_PATH" <<'PY'
 import json, os, sys
 bp, head_sha, dmg_p = sys.argv[1:4]
 b = json.load(open(bp, "r", encoding="utf-8"))
@@ -5388,6 +5471,7 @@ if os.path.getmtime(dmg_p) + 1.0 < float(b.get("build_epoch", 0.0)):
     sys.stderr.write("ERROR: .dmg 文件修改时间早于本次 record-build 构建时间（严禁挂载旧构建残留的陈旧 .dmg）: %s\n" % dmg_p)
     sys.exit(1)
 PY
+    fi
 
     DMG_SHA256="$(python3 - "$DMG_PATH" <<'PY'
 import hashlib, sys
@@ -5398,7 +5482,6 @@ with open(sys.argv[1], "rb") as f:
 print(h.hexdigest())
 PY
 )"
-    FALLBACK_APP="${4:-}"
     APP_BUNDLE_NAME=""
     CODESIGN_STATE="skipped_non_darwin"
     FOUND_APP=""
@@ -5480,16 +5563,27 @@ if os.path.isdir(fw_dir):
 PY
       fi
       if codesign --verify --deep --strict "$FOUND_APP" >/dev/null 2>&1; then
-        CODESIGN_STATE="verified_strict"
+        CODESIGN_DETAIL="$(codesign -dvv "$FOUND_APP" 2>&1 || true)"
+        if grep -Fq "Signature=adhoc" <<< "$CODESIGN_DETAIL" || ! grep -Fq "Authority=" <<< "$CODESIGN_DETAIL"; then
+          if [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]]; then
+            echo "ERROR: 应用仅含 ad-hoc 签名或缺少证书 Authority（非正式商业签名，拒绝通过严格验签）！" >&2
+            exit 1
+          fi
+          CODESIGN_STATE="unsigned_or_adhoc_warning"
+        else
+          CODESIGN_STATE="verified_strict"
+        fi
       elif [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]]; then
         echo "ERROR: 应用签名校验失败 (codesign --verify --deep --strict 未通过)！" >&2
         exit 1
       else
         CODESIGN_STATE="unsigned_or_adhoc_warning"
       fi
-      STAGED_DIR="${QA_DIR}/staged-app"
-      rm -rf "$STAGED_DIR" && mkdir -p "$STAGED_DIR"
-      ditto "$FOUND_APP" "${STAGED_DIR}/${APP_BUNDLE_NAME}"
+      if [[ "$VERIFY_DMG_ROLE" == "local_qa" ]]; then
+        STAGED_DIR="${QA_DIR}/staged-app"
+        rm -rf "$STAGED_DIR" && mkdir -p "$STAGED_DIR"
+        ditto "$FOUND_APP" "${STAGED_DIR}/${APP_BUNDLE_NAME}"
+      fi
       cleanup_dmg
       trap - EXIT
     elif [[ -n "$FALLBACK_APP" ]] && [[ -d "$FALLBACK_APP" ]]; then
@@ -5540,10 +5634,33 @@ PY
       echo "ERROR: macOS .dmg 真包挂载、Info.plist 版本核验、codesign 签名校验与 Gate R6 二进制验毒必须在 macOS (Darwin) 宿主机执行！" >&2
       exit 1
     fi
+    if [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]] && [[ "$CODESIGN_STATE" != "verified_strict" ]]; then
+      echo "ERROR: 严格签名校验未通过 (codesign=${CODESIGN_STATE})，拒绝放行 --remote-official / REQUIRE_STRICT_CODESIGN=1！" >&2
+      exit 1
+    fi
 
-    python3 - "${QA_DIR}/dmg-verified.json" "${QA_DIR}/SHA256SUMS.txt" "$DMG_PATH" "$DMG_SHA256" "$APP_BUNDLE_NAME" "$CODESIGN_STATE" "$HEAD_SHA" <<'PY'
+    python3 - "$QA_DIR" "$DMG_PATH" "$DMG_SHA256" "$APP_BUNDLE_NAME" "$CODESIGN_STATE" "$HEAD_SHA" "$VERIFY_DMG_ROLE" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "${ALLOW_UNSIGNED_LOCAL_RELEASE:-0}" <<'PY'
 import json, os, sys
-out_p, sums_p, dmg_p, sha, app_name, cs, v_sha = sys.argv[1:8]
+qa_dir, dmg_p, sha, app_name, cs, v_sha, role, env_pub, cfg_pub, allow_uns = sys.argv[1:11]
+out_p = os.path.join(qa_dir, "dmg-verified.json")
+local_sums_p = os.path.join(qa_dir, "LOCAL_QA_SHA256SUMS.txt")
+remote_sums_p = os.path.join(qa_dir, "REMOTE_VERIFIED_SHA256SUMS.txt")
+dist_sums_p = os.path.join(qa_dir, "SHA256SUMS.txt")
+scope_p = os.path.join(qa_dir, "scope.json")
+allowed_pubs = ("external-deploy", "ci-workflow", "local-explicit", "source-only")
+ci_creates = False
+scope_pub = ""
+if os.path.isfile(scope_p):
+    try:
+        sc = json.load(open(scope_p, "r", encoding="utf-8"))
+        ci_creates = bool(sc.get("ci_creates_release"))
+        if sc.get("asset_publisher") in allowed_pubs:
+            scope_pub = str(sc["asset_publisher"])
+    except Exception:
+        ci_creates = False
+eff_pub = env_pub.strip() or cfg_pub.strip() or scope_pub or ("ci-workflow" if ci_creates else "unspecified")
+is_distributable = bool(role == "local_qa" and eff_pub == "local-explicit" and (cs == "verified_strict" or allow_uns == "1"))
+
 fname = os.path.basename(dmg_p)
 entry = {
     "dmg_path": os.path.abspath(dmg_p),
@@ -5551,28 +5668,71 @@ entry = {
     "sha256": sha,
     "app_bundle": app_name,
     "codesign": cs,
+    "artifact_role": role,
+    "distributable": is_distributable,
 }
-artifacts = []
+
+local_qa = []
+remote_off = []
+prev_top = None
 if os.path.isfile(out_p):
     try:
         prev = json.load(open(out_p, "r", encoding="utf-8"))
         if isinstance(prev, dict) and prev.get("verified_sha") == v_sha:
-            for item in prev.get("artifacts", []):
-                if isinstance(item, dict) and item.get("dmg_filename") != fname:
-                    artifacts.append(item)
+            prev_top = prev
+            if isinstance(prev.get("local_qa_artifacts"), list):
+                local_qa = [x for x in prev["local_qa_artifacts"] if isinstance(x, dict)]
+            elif isinstance(prev.get("artifacts"), list):
+                local_qa = [x for x in prev["artifacts"] if isinstance(x, dict)]
+            if isinstance(prev.get("remote_official_artifacts"), list):
+                remote_off = [x for x in prev["remote_official_artifacts"] if isinstance(x, dict)]
     except Exception:
-        artifacts = []
-artifacts.append(entry)
-payload = dict(entry)
+        local_qa = []
+        remote_off = []
+
+if role == "remote_official":
+    remote_off = [x for x in remote_off if x.get("dmg_filename") != fname]
+    remote_off.append(entry)
+else:
+    local_qa = [x for x in local_qa if x.get("dmg_filename") != fname]
+    local_qa.append(entry)
+
+dist_list = [x for x in local_qa if x.get("distributable") is True]
+top_entry = entry if (role == "local_qa" or not prev_top) else {
+    "dmg_path": prev_top.get("dmg_path", entry["dmg_path"]),
+    "dmg_filename": prev_top.get("dmg_filename", entry["dmg_filename"]),
+    "sha256": prev_top.get("sha256", entry["sha256"]),
+    "app_bundle": prev_top.get("app_bundle", entry["app_bundle"]),
+    "codesign": prev_top.get("codesign", entry["codesign"]),
+    "artifact_role": prev_top.get("artifact_role", "local_qa"),
+    "distributable": bool(prev_top.get("distributable", False)),
+}
+payload = dict(top_entry)
 payload["verified_sha"] = v_sha
-payload["artifacts"] = artifacts
+payload["asset_publisher"] = eff_pub
+payload["local_qa_artifacts"] = local_qa
+payload["remote_official_artifacts"] = remote_off
+payload["distributable_artifacts"] = dist_list
+payload["artifacts"] = local_qa
 with open(out_p, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
-with open(sums_p, "w", encoding="utf-8") as sf:
-    for item in artifacts:
-        sf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+
+if local_qa:
+    with open(local_sums_p, "w", encoding="utf-8") as sf:
+        for item in local_qa:
+            sf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+if remote_off:
+    with open(remote_sums_p, "w", encoding="utf-8") as rf:
+        for item in remote_off:
+            rf.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+if eff_pub == "local-explicit" and dist_list:
+    with open(dist_sums_p, "w", encoding="utf-8") as df:
+        for item in dist_list:
+            df.write("%s  %s\n" % (item["sha256"], item["dmg_filename"]))
+elif os.path.isfile(dist_sums_p):
+    os.unlink(dist_sums_p)
 PY
-    # 若当前 HEAD 已获 judge 签发 QA_APPROVED（如第 6B 步拉回多架构/多区域远端商业签名 .dmg 二次复验），同步刷新 RELEASE_VERIFICATION.md 中的全部正式包指纹
+    # 若当前 HEAD 已获 judge 签发 QA_APPROVED，同步刷新内部 QA 报告 RELEASE_VERIFICATION.md（严格区分本地验收包与远端只读复验包，禁止混写且严禁贴入外部部署模式公开正文）
     if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]] && [[ -f "${QA_DIR}/matrix.json" ]] && [[ -f "${QA_DIR}/scope.json" ]]; then
       python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
 import json, os, sys
@@ -5590,19 +5750,28 @@ b_label = "%s (diff base: `%s`, release-notes base: `%s`)" % (
     scope.get("notes_start_tag") or scope.get("last_stable_tag") or "INITIAL",
 )
 lines = [
-    "### Release Readiness & Real-Environment Verification (%s)" % tag,
+    "### Internal QA Verification Report (%s) — Do Not Paste Into Public Release Body" % tag,
     "- Verified Commit: `%s` (Freeze Anchor: `%s`, Baseline: %s)" % (sha[:7], str(scope.get("freeze_sha", ""))[:7], b_label),
+    "- Asset Publisher Policy: `%s` (CI creates Release: `%s`)" % (scope.get("asset_publisher", "unspecified"), str(bool(scope.get("ci_creates_release", False))).lower()),
     "- Feature & Golden Journey Matrix: **%s** (100%% diff traceability, persistence reload & zero-error telemetry)" % summary_str,
 ]
-for art in (d.get("artifacts") or [d]):
-    lines.append("- Packaged Desktop Artifact: `%s` (`SHA256: %s`, codesign: `%s`)" % (art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+local_list = d.get("local_qa_artifacts") if isinstance(d.get("local_qa_artifacts"), list) else ([d] if d.get("dmg_filename") else [])
+remote_list = d.get("remote_official_artifacts") if isinstance(d.get("remote_official_artifacts"), list) else []
+for art in local_list:
+    lines.append("- Local QA Build (non-distributable=%s): `%s` (`SHA256: %s`, codesign: `%s`)" % (str(not bool(art.get("distributable", False))).lower(), art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+for rart in remote_list:
+    lines.append("- Remote Official Audited Artifact (read-only): `%s` (`SHA256: %s`, codesign: `%s`)" % (rart.get("dmg_filename"), rart.get("sha256"), rart.get("codesign")))
 if scope.get("migration_files") or scope.get("env_templates_changed"):
     lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
 with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
     out.write("\n".join(lines) + "\n")
 PY
     fi
-    echo "[DMG 真包校验通过] ${DMG_PATH} (SHA256=${DMG_SHA256:0:16}..., codesign=${CODESIGN_STATE})，已提取至 ${QA_DIR}/staged-app 供实机一图一测。"
+    if [[ "$VERIFY_DMG_ROLE" == "remote_official" ]]; then
+      echo "[远端正式 DMG 只读复验通过] ${DMG_PATH} (SHA256=${DMG_SHA256:0:16}..., codesign=${CODESIGN_STATE})，已记录至 ${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt（仅本地审计，严禁回传覆盖远端 Release 资产）。"
+    else
+      echo "[DMG 本地验收通过] ${DMG_PATH} (SHA256=${DMG_SHA256:0:16}..., codesign=${CODESIGN_STATE})，已提取至 ${QA_DIR}/staged-app 供实机一图一测（本地验收通过不代表已获 Developer ID 签名、Apple 公证、系统扩展或双架构分发资格）。"
+    fi
     ;;
 
   verify-evidence)
@@ -6460,20 +6629,25 @@ b_label = "%s (diff base: `%s`, release-notes base: `%s`)" % (
     scope.get("notes_start_tag") or scope.get("last_stable_tag") or "INITIAL",
 )
 lines = [
-    "### Release Readiness & Real-Environment Verification (%s)" % tag,
+    "### Internal QA Verification Report (%s) — Do Not Paste Into Public Release Body" % tag,
     "- Verified Commit: `%s` (Freeze Anchor: `%s`, Baseline: %s)" % (sha[:7], str(scope.get("freeze_sha", ""))[:7], b_label),
+    "- Asset Publisher Policy: `%s` (CI creates Release: `%s`)" % (scope.get("asset_publisher", "unspecified"), str(bool(scope.get("ci_creates_release", False))).lower()),
     "- Feature & Golden Journey Matrix: **%s** (100%% diff traceability, persistence reload & zero-error telemetry)" % summary_str,
 ]
 if os.path.isfile(dmg_p):
     d = json.load(open(dmg_p, "r", encoding="utf-8"))
-    for art in (d.get("artifacts") or [d]):
-        lines.append("- Packaged Desktop Artifact: `%s` (`SHA256: %s`, codesign: `%s`)" % (art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+    local_list = d.get("local_qa_artifacts") if isinstance(d.get("local_qa_artifacts"), list) else ([d] if d.get("dmg_filename") else [])
+    remote_list = d.get("remote_official_artifacts") if isinstance(d.get("remote_official_artifacts"), list) else []
+    for art in local_list:
+        lines.append("- Local QA Build (non-distributable=%s): `%s` (`SHA256: %s`, codesign: `%s`)" % (str(not bool(art.get("distributable", False))).lower(), art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
+    for rart in remote_list:
+        lines.append("- Remote Official Audited Artifact (read-only): `%s` (`SHA256: %s`, codesign: `%s`)" % (rart.get("dmg_filename"), rart.get("sha256"), rart.get("codesign")))
 if scope.get("migration_files") or scope.get("env_templates_changed"):
     lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
 with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
     out.write("\n".join(lines) + "\n")
 PY
-      echo "[独立多模态验图通过] 已签发发版准出证 (${HEAD_SHA:0:7}) 并生成 ${QA_DIR}/RELEASE_VERIFICATION.md！"
+      echo "[独立多模态验图通过] 已签发发版准出证 (${HEAD_SHA:0:7}) 并生成内部 QA 报告 ${QA_DIR}/RELEASE_VERIFICATION.md！"
       exit 0
     else
       rm -f "${QA_DIR}/QA_APPROVED"
@@ -6486,13 +6660,294 @@ PY
     fi
     ;;
 
+  publish-plan)
+    TAG=""
+    REMOTE_RELEASE_JSON=""
+    REMOTE_RUN_STATUS="unknown"
+    OFFLINE_PLAN="0"
+    shift
+    while (( $# > 0 )); do
+      case "$1" in
+        --remote-release-json)
+          REMOTE_RELEASE_JSON="${2:?--remote-release-json 需要传入 JSON 文件路径}"
+          shift 2
+          ;;
+        --remote-run-status)
+          REMOTE_RUN_STATUS="${2:?--remote-run-status 需要传入 unknown|pending|failed|succeeded}"
+          shift 2
+          ;;
+        --offline)
+          OFFLINE_PLAN="1"
+          shift
+          ;;
+        -*)
+          echo "ERROR: publish-plan 未知参数 '$1'（支持: --remote-release-json <file> | --remote-run-status <status> | --offline）" >&2
+          exit 1
+          ;;
+        *)
+          if [[ -z "$TAG" ]]; then
+            TAG="$1"
+          else
+            echo "ERROR: publish-plan 多余参数 '$1'" >&2
+            exit 1
+          fi
+          shift
+          ;;
+      esac
+    done
+    if [[ -z "$TAG" ]]; then
+      echo "用法: scripts/release-preflight.sh publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <unknown|pending|failed|succeeded>] [--offline]" >&2
+      exit 1
+    fi
+    case "$REMOTE_RUN_STATUS" in
+      unknown|pending|failed|succeeded) ;;
+      *)
+        echo "ERROR: 无效的 --remote-run-status '${REMOTE_RUN_STATUS}'（仅允许 unknown | pending | failed | succeeded）" >&2
+        exit 1
+        ;;
+    esac
+    validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
+    validate_tag_and_qa_dir "$TAG"
+    if [[ ! -f "${QA_DIR}/scope.json" ]]; then
+      echo "ERROR: 缺少 ${QA_DIR}/scope.json，请先执行 init-matrix ${TAG}！" >&2
+      exit 1
+    fi
+    HEAD_SHA="$(git rev-parse HEAD)"
+    TMP_REM_JSON=""
+    if [[ -n "$REMOTE_RELEASE_JSON" ]]; then
+      if [[ ! -f "$REMOTE_RELEASE_JSON" ]]; then
+        echo "ERROR: 找不到 --remote-release-json 文件: ${REMOTE_RELEASE_JSON}" >&2
+        exit 1
+      fi
+    elif [[ "$OFFLINE_PLAN" != "1" ]] && [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && command -v gh >/dev/null 2>&1; then
+      TMP_REM_JSON="$(mktemp /tmp/rel-remote.XXXXXX)"
+      if ! gh release view "$TAG" --json tagName,isDraft,isPrerelease,assets > "$TMP_REM_JSON" 2>/dev/null; then
+        printf '{"exists": false, "assets": []}\n' > "$TMP_REM_JSON"
+      fi
+      REMOTE_RELEASE_JSON="$TMP_REM_JSON"
+    fi
+
+    python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" "${REMOTE_RELEASE_JSON:-}" "$REMOTE_RUN_STATUS" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "${ALLOW_UNSIGNED_LOCAL_RELEASE:-0}" "${ALLOW_LOCAL_ASSET_CLOBBER:-0}" <<'PY'
+import json, os, sys
+
+qa_dir, tag, head_sha, rem_json_path, rem_run_status, env_pub, cfg_pub, allow_uns, allow_clobber = sys.argv[1:10]
+scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
+ci_creates = bool(scope.get("ci_creates_release", False))
+
+allowed_pubs = ("external-deploy", "ci-workflow", "local-explicit", "source-only")
+ep = env_pub.strip()
+cp = cfg_pub.strip()
+if ep:
+    if ep not in allowed_pubs:
+        sys.stderr.write("ERROR: 无效的 RELEASE_ASSET_PUBLISHER='%s'\n" % ep)
+        sys.exit(1)
+    asset_publisher = ep
+    pub_source = "env"
+elif cp:
+    if cp not in allowed_pubs:
+        sys.stderr.write("ERROR: 无效的 DEFAULT_RELEASE_ASSET_PUBLISHER='%s'\n" % cp)
+        sys.exit(1)
+    asset_publisher = cp
+    pub_source = "repo_config"
+elif scope.get("asset_publisher") in allowed_pubs:
+    asset_publisher = str(scope["asset_publisher"])
+    pub_source = str(scope.get("asset_publisher_source") or "scope")
+elif ci_creates:
+    asset_publisher = "ci-workflow"
+    pub_source = "ci_workflow_detected"
+else:
+    asset_publisher = "unspecified"
+    pub_source = "default_fail_closed"
+
+local_upload_allowed = (asset_publisher == "local-explicit")
+is_prerelease_tag = ("-" in tag)
+
+rem_exists = False
+rem_is_draft = False
+rem_is_prerelease = False
+rem_assets = []
+if rem_json_path and os.path.isfile(rem_json_path):
+    try:
+        rdata = json.load(open(rem_json_path, "r", encoding="utf-8"))
+        if isinstance(rdata, dict):
+            if "exists" in rdata:
+                rem_exists = bool(rdata.get("exists"))
+            elif "tagName" in rdata:
+                rem_exists = True
+            if rem_exists:
+                rem_is_draft = bool(rdata.get("isDraft", False))
+                rem_is_prerelease = bool(rdata.get("isPrerelease", False))
+                if isinstance(rdata.get("assets"), list):
+                    rem_assets = [a for a in rdata["assets"] if isinstance(a, dict)]
+    except Exception as exc:
+        sys.stderr.write("ERROR: 解析远端 Release JSON 失败: %s\n" % exc)
+        sys.exit(1)
+
+if rem_run_status == "failed":
+    rem_asset_state = "ci_failed"
+elif len(rem_assets) > 0:
+    rem_asset_state = "present"
+else:
+    rem_asset_state = "absent_or_pending"
+
+prerelease_fix_required = bool(is_prerelease_tag and rem_exists and not rem_is_prerelease)
+
+local_qa = []
+local_dmg_stale = False
+dmg_p = os.path.join(qa_dir, "dmg-verified.json")
+if os.path.isfile(dmg_p):
+    try:
+        dmeta = json.load(open(dmg_p, "r", encoding="utf-8"))
+        if isinstance(dmeta, dict):
+            if dmeta.get("verified_sha") == head_sha:
+                if isinstance(dmeta.get("local_qa_artifacts"), list):
+                    local_qa = [x for x in dmeta["local_qa_artifacts"] if isinstance(x, dict)]
+                elif isinstance(dmeta.get("artifacts"), list):
+                    local_qa = [x for x in dmeta["artifacts"] if isinstance(x, dict)]
+                elif dmeta.get("dmg_filename"):
+                    local_qa = [dmeta]
+            else:
+                local_dmg_stale = True
+    except Exception:
+        local_qa = []
+        local_dmg_stale = True
+
+local_dmg_unsigned = any(x.get("codesign") != "verified_strict" for x in local_qa)
+local_distributable = [
+    x for x in local_qa if local_upload_allowed and (x.get("codesign") == "verified_strict" or allow_uns == "1")
+]
+
+allow_asset_write = False
+allow_supp_checksum = False
+allow_asset_clobber = False
+allow_local_publish = False
+allow_qa_body = False
+allow_text_or_draft = False
+
+if asset_publisher == "external-deploy":
+    allow_text_or_draft = (not ci_creates) and (not rem_exists)
+    if rem_asset_state == "present":
+        dist_status = "distributed_by_external"
+        guidance = "远端正式资产已由独立部署方发布；业务仓禁止上传、补传、覆盖或从本机改写正式资产，可按需只读复验。"
+    else:
+        dist_status = "pending_external_distribution"
+        guidance = "待独立部署方完成签名公证与正式分发（业务仓对附件写操作恒为 0，禁止上传本地验收包、补传校验清单、覆盖资产、从本机转正或将 QA 报告写入公开正文）。"
+elif asset_publisher == "ci-workflow":
+    if rem_asset_state == "present":
+        dist_status = "distributed_by_ci"
+        guidance = "本仓 Tag CI 已挂载正式资产；禁止从本机补传本地校验清单或覆盖远端资产，可按需只读复验。"
+    elif rem_asset_state == "ci_failed":
+        dist_status = "ci_distribution_failed"
+        guidance = "远端 Tag CI 构建或发布失败，待修复后重跑远端流水线；严禁回退上传本地未签名验收包。"
+    else:
+        dist_status = "pending_ci_distribution"
+        guidance = "等待本仓 Tag CI 构建并发布正式资产；业务仓本机对附件写操作恒为 0。"
+elif asset_publisher == "unspecified":
+    allow_text_or_draft = (not ci_creates) and (not rem_exists)
+    if rem_asset_state == "present":
+        dist_status = "remote_assets_present_readonly"
+        guidance = "远端已存在资产且项目未显式授权本地分发；保持只读，禁止上传、补传或覆盖。"
+    else:
+        dist_status = "pending_distribution_policy_unspecified"
+        guidance = "项目未显式声明资产发布方（安全默认禁用本地上传）；请通过 DEFAULT_RELEASE_ASSET_PUBLISHER 指定 external-deploy / ci-workflow / source-only / local-explicit。"
+elif asset_publisher == "source-only":
+    if ci_creates:
+        dist_status = "ci_managed_source_only_release"
+        guidance = "纯源码 Release 由本仓 Tag CI 托管；本机不上传任何二进制附件。"
+    else:
+        allow_text_or_draft = not rem_exists
+        allow_local_publish = True
+        dist_status = "ready_for_source_only_release"
+        guidance = "纯源码/仅文本发布模式：允许使用仓库发布说明创建并公开无附件 Release，禁止上传二进制或把 QA 报告写入公开正文。"
+else:
+    if ci_creates:
+        dist_status = "ci_creates_release_no_local_upload"
+        guidance = "仓库存在自动创建 Release 的 Tag CI 工作流；避免本机抢跑建单或覆盖远端资产。"
+    elif rem_asset_state == "present" and allow_clobber != "1":
+        dist_status = "blocked_existing_remote_assets"
+        guidance = "远端 Release 已存在正式资产，默认禁止 --clobber 覆盖（仅在人工明确确认并设置 ALLOW_LOCAL_ASSET_CLOBBER=1 时放行）。"
+    elif local_dmg_stale:
+        allow_text_or_draft = not rem_exists
+        dist_status = "blocked_stale_dmg_verification"
+        guidance = "本地 dmg-verified.json 对应的提交 SHA 已过期，禁止上传陈旧产物；请针对当前 HEAD 重跑 record-build 与 verify-dmg。"
+    elif local_qa and local_dmg_unsigned and allow_uns != "1":
+        allow_text_or_draft = not rem_exists
+        dist_status = "blocked_unsigned_local_artifact"
+        guidance = "本地 .dmg 仅为未签名或 ad-hoc 验收包，禁止直接对外分发；请先完成正式商业签名并重跑 verify-dmg，或改由独立部署仓/CI 分发。"
+    else:
+        allow_asset_write = True
+        allow_supp_checksum = True
+        allow_asset_clobber = (allow_clobber == "1")
+        allow_local_publish = True
+        allow_text_or_draft = not rem_exists
+        dist_status = "ready_for_local_distribution"
+        guidance = "项目已显式授权本地受控分发且本地产物满足校验：允许使用仓库发布说明建 --draft（不贴 QA 报告），上传已验签产物与干净 SHA256SUMS.txt 后转正公开。"
+
+plan = {
+    "tag": tag,
+    "ci_creates_release": ci_creates,
+    "asset_publisher": asset_publisher,
+    "asset_publisher_source": pub_source,
+    "local_asset_upload_allowed": local_upload_allowed,
+    "is_prerelease_tag": is_prerelease_tag,
+    "remote_release_exists": rem_exists,
+    "remote_release_is_draft": rem_is_draft,
+    "remote_release_is_prerelease": rem_is_prerelease,
+    "prerelease_fix_required": prerelease_fix_required,
+    "remote_asset_count": len(rem_assets),
+    "remote_asset_state": rem_asset_state,
+    "local_dmg_unsigned_or_adhoc": local_dmg_unsigned,
+    "local_distributable_count": len(local_distributable),
+    "allow_asset_write": allow_asset_write,
+    "allow_supplemental_checksum_upload": allow_supp_checksum,
+    "allow_asset_clobber": allow_asset_clobber,
+    "allow_local_publish_release": allow_local_publish,
+    "allow_qa_report_in_release_body": allow_qa_body,
+    "allow_text_only_release_or_draft": allow_text_or_draft,
+    "distribution_status": dist_status,
+    "publish_guidance": guidance,
+}
+with open(os.path.join(qa_dir, "publish-plan.json"), "w", encoding="utf-8") as pfh:
+    json.dump(plan, pfh, indent=2, ensure_ascii=False)
+
+def _b(v):
+    return "true" if v else "false"
+
+print("TAG=%s" % tag)
+print("CI_CREATES_RELEASE=%s" % _b(ci_creates))
+print("ASSET_PUBLISHER=%s" % asset_publisher)
+print("ASSET_PUBLISHER_SOURCE=%s" % pub_source)
+print("LOCAL_ASSET_UPLOAD_ALLOWED=%s" % _b(local_upload_allowed))
+print("IS_PRERELEASE_TAG=%s" % _b(is_prerelease_tag))
+print("REMOTE_RELEASE_EXISTS=%s" % _b(rem_exists))
+print("REMOTE_RELEASE_IS_DRAFT=%s" % _b(rem_is_draft))
+print("REMOTE_RELEASE_IS_PRERELEASE=%s" % _b(rem_is_prerelease))
+print("PRERELEASE_FIX_REQUIRED=%s" % _b(prerelease_fix_required))
+print("REMOTE_ASSET_COUNT=%d" % len(rem_assets))
+print("REMOTE_ASSET_STATE=%s" % rem_asset_state)
+print("LOCAL_DMG_UNSIGNED_OR_ADHOC=%s" % _b(local_dmg_unsigned))
+print("LOCAL_DISTRIBUTABLE_COUNT=%d" % len(local_distributable))
+print("ALLOW_ASSET_WRITE=%s" % _b(allow_asset_write))
+print("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD=%s" % _b(allow_supp_checksum))
+print("ALLOW_ASSET_CLOBBER=%s" % _b(allow_asset_clobber))
+print("ALLOW_LOCAL_PUBLISH_RELEASE=%s" % _b(allow_local_publish))
+print("ALLOW_QA_REPORT_IN_RELEASE_BODY=%s" % _b(allow_qa_body))
+print("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT=%s" % _b(allow_text_or_draft))
+print("DISTRIBUTION_STATUS=%s" % dist_status)
+print("PUBLISH_GUIDANCE=%s" % guidance)
+PY
+    if [[ -n "$TMP_REM_JSON" ]] && [[ -f "$TMP_REM_JSON" ]]; then
+      rm -f "$TMP_REM_JSON"
+    fi
+    ;;
+
   status)
     TAG="${2:?用法: scripts/release-preflight.sh status <vX.Y.Z>}"
     validate_tag_and_qa_dir "$TAG"
     ensure_safe_state_path "${QA_DIR}/qa-state.env"
     ensure_safe_state_path "${QA_DIR}/QA_APPROVED"
     HEAD_NOW="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-    echo "发版标签: ${TAG} | 当前分支: $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) | HEAD: ${HEAD_NOW:0:7}"
+    echo "发版标签: ${TAG} | 当前分支: $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) | HEAD: ${HEAD_NOW:0:7} | ASSET_PUBLISHER_CFG: ${RELEASE_ASSET_PUBLISHER:-${DEFAULT_RELEASE_ASSET_PUBLISHER:-default_fail_closed}}"
     [[ -f "${QA_DIR}/qa-state.env" ]] && cat "${QA_DIR}/qa-state.env" || echo "QA_ROUND=0"
     if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_NOW" ]]; then
       echo "RELEASE_QA_STATUS=APPROVED (${HEAD_NOW:0:7})"
@@ -6516,7 +6971,7 @@ PY
     ;;
 
   *)
-    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | status <vX.Y.Z> | reset <vX.Y.Z>}"
+    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> [fallback.app] [--remote-official] | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <status>] [--offline] | status <vX.Y.Z> | reset <vX.Y.Z>}"
     exit 1
     ;;
 esac
@@ -6545,7 +7000,7 @@ esac
    - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；单层跑 `r1`，`>= 2` 层栈先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1`（`r1 -> r2` 或收敛态 `r2 -> r3`）必须**静默直接补齐修复与回归单测推进，严禁输出 A/B 选项暂停请示人类，严禁擅自运行 `reset` 或 `continue-sealed`**；仅在触发退出码 `42`、须破坏已发布公共契约或申诉被驳回时停机交人类裁决。
    - **③ 非交互提交正式 Open PR**：单层 `git push -u origin HEAD && gh pr create`；多层栈 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`。
    - **④ 双挡位云端绿灯自动合入**：高危变更（`contract-spine` 公共契约及一切命中 CI `Gate 4b` 的共享 Schema/Migration/IPC 改动 / 核心鉴权计费）必须挂 `contract-spine` 标签并用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停在绿灯交人类拍板（单层契约 PR 严禁自动 `gh pr merge`）；常规多层栈先 `gh stack bottom` 再调 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 滚入主干，单层独立 PR 盯绿后执行 `gh pr merge #<PR号> --squash`。
-3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或用户触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与 `.dmg`/二进制草稿挂包转正。
+3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或用户触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与按分发策略协同发布（区分 Release 创建方与资产发布方）。
 
 ## 2. 项目业务上下文与已验证命令（由 Initializer 实测填入）
 - **项目专属业务与架构规范（编码前必读）**：`<存量项目填 docs/PROJECT_CONTEXT.md；全新项目填 README.md 或对应架构文档>`
@@ -6621,14 +7076,14 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
    - 运行 `scripts/release-preflight.sh init-matrix vX.Y.Z`（首次执行自动校验 `FREEZE_SHA` 未落后于最新 `origin/<主干>`——若触发「发版基线过期阻断」且用户未指定锁定历史快照，立即自动执行 `git fetch origin && git rebase "origin/<主干>"` 对齐最新远端主干后重跑 `init-matrix`；所有标签对比强制走完整引用 `refs/tags/<tag>` 防同名分支歧义）：
      - **预发布版（`-alpha.N` / `-beta.N` / `-rc.N`）**：自动以现存最高前置有效标签为 `DIFF_BASE_TAG` 与 `NOTES_START_TAG`（`prerelease_delta`，仅追溯上一预发布/正式版以来的净增量生产文件 + 常驻黄金主干）；
      - **跨 RC 晋升正式版（`vX.Y.Z` 且存在同序列 `vX.Y.Z-rc.N`）**：自动启用 `rc_promoted_delta`，实机增量矩阵锚定最近 `vX.Y.Z-rc.N`（支持零业务代码改动的纯净 RC 转正，同时仍对 `LAST_STABLE_TAG..HEAD` 全周期扫描 `Gate R2` 残桩与迁移告警，并将 `NOTES_START_TAG` 锚定上一正式版 `LAST_STABLE_TAG`；若需强制全量重测可传 `--full-since-stable` 或 `--base-tag <tag>`）；
-     - 同时读取输出的 `TAG_POLICY`（`adaptive` 或 `trunk-first`）、`CI_CREATES_RELEASE` 与 `DOC_COVERAGE_SCRIPT`。
+     - 同时读取输出的 `TAG_POLICY`（`adaptive` 或 `trunk-first`）、`CI_CREATES_RELEASE`、`ASSET_PUBLISHER`、`LOCAL_ASSET_UPLOAD_ALLOWED` 与 `DOC_COVERAGE_SCRIPT`。
    - 若输出提示 `GOLDEN_STATUS=MISSING_NEEDS_INIT`（首次发版尚无 `docs/GOLDEN_JOURNEYS.md`），立即扫描应用顶层路由、桌面窗口入口或 CLI 核心子命令，创建 `docs/GOLDEN_JOURNEYS.md`（使用 `### S01: <核心链路名>` 标题格式固化 3–5 条黄金冒烟主链路：冷启动、核心鉴权/主页加载、核心创建保存与持久化回读、关键配置导出）。
    - **打包前同步版本号与项目专属发版文档门禁（严禁触碰受保护根 `AGENTS.md`）**：运行 `scripts/release-preflight.sh sync-version vX.Y.Z`；若仓库存在项目级发版文档覆盖脚本或发版附属清单（如 `DOC_COVERAGE_SCRIPT=scripts/release-doc-coverage.mjs` 或 `.claude/skills/release/SKILL.md`），立即以 `--base "$NOTES_START_TAG"` 生成覆盖清单并补齐 `CHANGELOG.md`、`RELEASE_NOTES*.md`、`docs/` 等要求文件（**严禁修改受 `Gate 1` 保护的根 `AGENTS.md` / `REVIEW.md` / `.github/**`**），并在本地跑通该文档覆盖校验脚本确保零漏项。若产生了清单或发版文档变更，立即 `git add && git commit -m "chore(release): prepare vX.Y.Z"` 并重跑一次 `scripts/release-preflight.sh init-matrix vX.Y.Z` 刷新基线。
 
 3. **全量生产构建与零 Mock 真实产物拉起（严禁用 `dev` 模式或 Mock 顶替）**：
    - 执行 `scripts/release-preflight.sh record-build vX.Y.Z`（跑通 `AGENTS.md` 中的 `RELEASE_BUILD_CMD` 全量测试与生产打包，生成构建时间戳印章）。
    - 按项目真实交付形态拉起实机环境：
-     - **macOS 桌面端（`.dmg` / Tauri 2 双轨零污染 / Electron / 原生）**：生产构建严禁开启测试插件；若本地产出 `.dmg`，执行 `scripts/release-preflight.sh verify-dmg vX.Y.Z <path/to/app.dmg>`（静默挂载核验 `Info.plist` 版本号、`codesign` 签名与 `Gate R6` 二进制零测试后门污染，并将 `.app` 提取至 `.wt-meta/release-qa/vX.Y.Z/staged-app/`）。若为已接入 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 **Tauri 2** 应用，按 `05-release-and-versioning.md` 第四节在构建受测二进制时通过 Tauri CLI 编译期 `--config '{"identifier":"<prod.id>.verify.<tag_slug>"}'`（或 `TAURI_CONFIG`）烘焙独立 Bundle ID（防 `tauri-plugin-single-instance` `/tmp/{id}_si.sock` 冲突秒退，切勿误把 `--config` 当作已编译二进制的运行时参数），再注入独立沙箱 `HOME`（`.wt-meta/release-qa/vX.Y.Z/isolated-home`）与动态 `127.0.0.1:0` `TAURI_WEBDRIVER_PORT` 拉起同一 `HEAD` SHA 的受测进程并轮询 `/status` 就绪；其余桌面应用直接拉起提取出的真实 `.app`。
+     - **macOS 桌面端（`.dmg` / Tauri 2 双轨零污染 / Electron / 原生）**：生产构建严禁开启测试插件；若本地产出 `.dmg`，执行 `scripts/release-preflight.sh verify-dmg vX.Y.Z <path/to/app.dmg>`（静默挂载核验 `Info.plist` 版本号、签名状态与 `Gate R6` 二进制零测试后门污染，并将 `.app` 提取至 `.wt-meta/release-qa/vX.Y.Z/staged-app/`；注意默认放行 `unsigned_or_adhoc_warning` 仅用于本地实机 QA，绝不证明该包具备 Developer ID 签名、Apple 公证、系统扩展或 Universal 双架构，也不会生成可对外分发的 `SHA256SUMS.txt`）。若为已接入 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 **Tauri 2** 应用，按 `05-release-and-versioning.md` 第四节在构建受测二进制时通过 Tauri CLI 编译期 `--config '{"identifier":"<prod.id>.verify.<tag_slug>"}'`（或 `TAURI_CONFIG`）烘焙独立 Bundle ID（防 `tauri-plugin-single-instance` `/tmp/{id}_si.sock` 冲突秒退，切勿误把 `--config` 当作已编译二进制的运行时参数），再注入独立沙箱 `HOME`（`.wt-meta/release-qa/vX.Y.Z/isolated-home`）与动态 `127.0.0.1:0` `TAURI_WEBDRIVER_PORT` 拉起同一 `HEAD` SHA 的受测进程并轮询 `/status` 就绪；其余桌面应用直接拉起提取出的真实 `.app`。
      - **Web / 全栈应用**：以 Production 模式在 `.wt-meta/env.sh` 隔离端口 `$PORT` 启动生产产物与真实本地 DB/容器。
      - **纯 Go / API 服务**：启动编译出的生产二进制并完成健康探活；**纯 CLI / 脚本仓库**：在干净的 `mktemp -d` 沙箱目录按真实安装形态调用。
 
@@ -6646,19 +7101,23 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
      2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：确认受测应用与临时验证服务已停止后，立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
      3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（及 `verify-dmg`）重打最新真包，更新受影响项（含本次修复新增涉及的生产文件）与黄金主干的实机截图，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
 
-6. **受控分支感知打标（`trunk-first` vs `adaptive`）、`.dmg` 挂包转正与发完即焚清理**：
+6. **受控分支感知打标（`trunk-first` vs `adaptive`）、按分发策略协同发布（建单与资产发布解耦）与发完即焚清理**：
    - **6A · 锁定 `TAG_TARGET_SHA`（自动适配 `TAG_POLICY=trunk-first` 受控主干打标门禁与常规双路径）**：
-     执行 `git fetch origin --tags` 读取最新远端主干 `LATEST_TRUNK_SHA="$(git rev-parse origin/<主干>)"`、`CANDIDATE_SHA="$(git rev-parse HEAD)"`，以及 `scope.json` 中的 `FREEZE_SHA`、`NOTES_START_TAG`、`TAG_POLICY` 与 `CI_CREATES_RELEASE`：
+     执行 `git fetch origin --tags` 读取最新远端主干 `LATEST_TRUNK_SHA="$(git rev-parse origin/<主干>)"`、`CANDIDATE_SHA="$(git rev-parse HEAD)"`，以及 `scope.json` 中的 `FREEZE_SHA`、`NOTES_START_TAG`、`TAG_POLICY`、`CI_CREATES_RELEASE`、`ASSET_PUBLISHER` 与 `LOCAL_ASSET_UPLOAD_ALLOWED`：
      - **发版 PR 标签安全自检**：提交发版 PR 前核查 `git diff --name-only "$FREEZE_SHA" "$CANDIDATE_SHA"` 原则上不得包含 `Gate 1` 受保护路径；仅当尚未解耦的存量仓库被既有单测强制要求同步根 `AGENTS.md` 内的纯版本号行（经 `git diff "$FREEZE_SHA" "$CANDIDATE_SHA" -- AGENTS.md` 确认仅改动版本号字面量）时，方可同时附加 `--label "allow-governance-edit"`。
      - **路径 A0（无清单仓库且零代码修改，`CANDIDATE_SHA == FREEZE_SHA`）**：无需提 PR，令 `TAG_TARGET_SHA="$FREEZE_SHA"`、`NEED_FORWARD_SYNC=0`。
      - **路径 A1（`LATEST_TRUNK_SHA == FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`，或 `TAG_POLICY == trunk-first` 强制受控分支先合入再打标）**：
        - **若 `TAG_POLICY == trunk-first`（仓库配有 `verify-release-ci.*` 等受控分支 CI 证据校验，严禁走路径 B 直接对 `release/vX.Y.Z` 推 Tag！）且期间主干已前进（`LATEST_TRUNK_SHA != FREEZE_SHA`）**：若主干新提交可纳入本版，先 `git rebase "origin/<主干>"` 并删除 `scope.json` 重跑第 2–4 步（重新 `init-matrix`、`record-build`、刷新新 `HEAD` 实机截图证据、`verify-evidence` 与 `judge`，确保截图时间戳与新 `HEAD` 构建印章严格自洽）；若主干已合入下个大版本不可混入的特性，则保持本地分支仍检出在 `release/vX.Y.Z` 不变，直接将候选提交推送/合入远端受控维护分支 `git push origin HEAD:refs/heads/release/X.Y`（满足 `^release/[0-9]+\.[0-9]+$`），等待该受控分支 `ci.yml` push 全绿后对其打标。
        - 推送 `git push -u origin release/vX.Y.Z`，创建正式 PR（标题 `chore(release): vX.Y.Z`，按 `git diff --name-only "origin/<主干>...HEAD"` 精确填妥 `Declared File Bounds`，添加标签 `release-train`，若仅含版本号与发版文档变更（无封版期代码修复）则加 `skip-release-notes`），待 `governance-and-verify` 及仓库全部必过 PR 检查（含发版文档覆盖检查）绿灯后执行 `gh pr merge #<PR号> --squash` 并 `git push origin --delete release/vX.Y.Z 2>/dev/null || true`（保持当前 Worktree 本地 `HEAD` 不切回主干，切勿传 `--delete-branch`）；合并成功后 `git fetch origin`、校验 `git diff --quiet HEAD "origin/<主干>"` 确认字节树 100% 一致，**若 `TAG_POLICY == trunk-first` 还须轮询确认合入后 `origin/<主干>` 最新提交上的 `ci.yml` push 工作流跑绿**，随后令 `TAG_TARGET_SHA="$(git rev-parse origin/<主干>)"`、`NEED_FORWARD_SYNC=0`（仅在 `TAG_POLICY == adaptive` 且 `gh pr merge` 因最后一秒其他 Worktree 插队被拒止时，方可执行 `gh pr close #<PR号> 2>/dev/null || true` 转入路径 B）。
      - **路径 B（仅限 `TAG_POLICY == adaptive` 且主干已有并行新功能合入，`LATEST_TRUNK_SHA != FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`）**：**绝不先合入主干再打标，也绝不在挂包转正前切分支覆盖本地构建产物**！先 `git push -u origin release/vX.Y.Z` 将纯净候选提交锚定至远端，令 `TAG_TARGET_SHA="$CANDIDATE_SHA"`、`NEED_FORWARD_SYNC=1`，立即进入 6B 完成打标与挂包发布。
-   - **6B · 单枚推送 Annotated Tag + 自适应协同远端 Tag Release 工作流 / 本地 Draft 挂包转正**：
-     1. 若 `vX.Y.Z` 含预发布后缀（`-rc.` / `-alpha.` / `-beta.`）则设 `PRERELEASE_FLAG="--prerelease"`，否则设为空；执行 `git tag -a vX.Y.Z "$TAG_TARGET_SHA" -m "Release vX.Y.Z"` 并单枚推送 `git push origin "refs/tags/vX.Y.Z"`（用本地认证身份唤醒远端所有 Tag 构建工作流）；
-     2. **分支一（`CI_CREATES_RELEASE == true`，如仓库自带 `desktop-release.yml` 在 Tag 推送后校验 CI 并自动创建 GitHub Release）**：**严禁在本地抢跑 `gh release create --draft` 与远端工作流撞车**！立即通过 `gh run list` / `gh run watch` 盯紧该 Tag 工作流及下游独立商业签名部署流跑绿并创建好 GitHub Release（**预发布防误标保护**：若 `vX.Y.Z` 含 `-alpha.` / `-beta.` / `-rc.`，立即核查 `gh release view vX.Y.Z --json isPrerelease -q .isPrerelease`，若远端工作流未自动置为 `true` 则立即执行 `gh release edit vX.Y.Z --prerelease=true` 防止预发布版误抢占 Latest 正式版自动更新通道）；待远端正式签名 `.dmg`（含多区域/通用包及 `.sha256`）全部挂载至 Release 后，使用 `gh release download vX.Y.Z --pattern "*.dmg" --pattern "*.sha256" -D <临时目录>` 下载复核哈希并执行 `REQUIRE_STRICT_CODESIGN=1 scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg>` 完成二次验签与 `Gate R6` 二进制验毒，将 `.wt-meta/release-qa/vX.Y.Z/SHA256SUMS.txt` 补传至该 Release；
-     3. **分支二（`CI_CREATES_RELEASE == false`，标准本地受控草稿挂包流）**：执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z" --notes "$(cat .wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md)"`；上传本地已验签产物与 `SHA256SUMS.txt`（若有独立远端签名流则待其产出后下载执行 `REQUIRE_STRICT_CODESIGN=1 verify-dmg` 二次验签与 `Gate R6` 验毒后再 `--clobber` 上传），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+   - **6B · 单枚推送 Annotated Tag + 先判发布策略再执行 Release 协同（严格分离「谁创建 Release」与「谁发布资产」）**：
+     1. 若 `vX.Y.Z` 含预发布后缀（`-rc.` / `-alpha.` / `-beta.`）则设 `PRERELEASE_FLAG="--prerelease"`，否则设为空；执行 `git tag -a vX.Y.Z "$TAG_TARGET_SHA" -m "Release vX.Y.Z"` 并单枚推送 `git push origin "refs/tags/vX.Y.Z"`（用本地认证身份唤醒远端 Tag 工作流）。
+     2. **执行确定性发布决策门禁**：先运行 `scripts/release-preflight.sh publish-plan vX.Y.Z`，同时核对项目仓库文档/专属发版规范中的发布方声明（**优先尊重项目指定的发布方；凡 `LOCAL_ASSET_UPLOAD_ALLOWED != true` 或 `ALLOW_ASSET_WRITE != true` 时一律严禁上传、补传或覆盖任何资产！**）：
+        - **模式 A（`ASSET_PUBLISHER == external-deploy`，独立部署仓负责签名、公证、校验清单与分发）**：**无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓对 GitHub Release 资产的写操作恒为 0**——只提交源码/版本改动、实机验收、双语发布说明与 Tag；**严禁**上传本地产物、**严禁**补传 `SHA256SUMS.txt`、**严禁** `--clobber` 覆盖已有资产、**严禁**从本机执行 `gh release edit --draft=false` 转正二进制 Release、**严禁**把 `.wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md` 等内部 QA 报告写入公开 Release 正文！若 `CI_CREATES_RELEASE == false` 且远端尚无 Release，仅允许使用仓库自身的发布说明文案创建无附件草稿或纯文本说明（带 `--verify-tag ${PRERELEASE_FLAG}`，绝不挂本地包）；若远端已有预发布误标（`PRERELEASE_FIX_REQUIRED == true`），立即执行 `gh release edit vX.Y.Z --prerelease=true`；若远端正式资产尚未到达或外部构建失败，报告 `pending_external_distribution`（待外部部署方分发）并按项目交接规范输出固定版本 Tag 与完整提交 SHA；若远端正式资产已挂载，仅允许按需下载做只读复验（`scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg> --remote-official`），绝不回传或覆盖任何文件。
+        - **模式 B（`ASSET_PUBLISHER == ci-workflow`，本仓 Tag CI 工作流负责构建与上传正式资产）**：**严禁抢跑 `gh release create` 或从本机上传/补传本地产物与 `SHA256SUMS.txt`**！盯紧本仓 Tag 工作流跑绿并检查预发布保护（`PRERELEASE_FIX_REQUIRED == true` 时立即执行 `gh release edit vX.Y.Z --prerelease=true`）；若 CI 失败或资产尚未到位，报告 `ci_distribution_failed` / `pending_ci_distribution` 并停机，严禁回退上传本地未签名验收包；待远端正式资产挂载齐备后，按需执行只读 `verify-dmg --remote-official` 核验即可，绝不补传校验文件。
+        - **模式 C（`ASSET_PUBLISHER == unspecified`，未明确声明允许本地分发——安全默认禁传）**：严禁上传本地产物或从本机转正含二进制的草稿，报告 `pending_distribution_policy_unspecified`，提示项目维护者通过 `DEFAULT_RELEASE_ASSET_PUBLISHER` 明确指定 `external-deploy`、`ci-workflow`、`source-only` 或 `local-explicit`（若 `CI_CREATES_RELEASE == false` 且远端无 Release，最多保留无附件发布说明草稿）。
+        - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；若 `CI_CREATES_RELEASE == false`，使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release（预发布加 `--prerelease`）。
+        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：仅当 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端无冲突正式资产且本地产物已通过严格验签，非 `unsigned_or_adhoc_warning`）时，方可执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格验签的本地产物与干净 `SHA256SUMS.txt`（默认禁止 `--clobber` 覆盖远端已有资产），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
    - **6C · 路径 B 主干前向回流同步与发完即焚清理**：
      - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干后执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。
      - 若开启了 `--freeze-main` 则执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干；输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）。
@@ -6775,7 +7234,7 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
 5. **`docs/agent-playbooks/05-release-and-versioning.md`**：
 
 ~~~~markdown
-# 05 · 瞬态快照封版、四维完备性实机「一图一测」与 `.dmg`/二进制不可变发布 SOP
+# 05 · 瞬态快照封版、四维完备性实机「一图一测」与策略解耦发布 SOP
 
 ## 一、 封版隔离原则：锁 `FREEZE_SHA` 不锁 `main`，发完即焚
 1. **统一基于最新 `origin/<主干>` 拉起外部发版 Worktree**：每次发版必须先 `git fetch origin` 并显式传 `--base origin/<主干>` 拉起 `release/vX.Y.Z` 外部 Worktree（`init-matrix` 首次运行会自动拦截落后于远端主干的过期本地分支）。日常无需锁死 `main`，其他 Worktree 照常合入下一版新功能，物理隔绝未测代码窜入当前安装包（特殊重大版本可传 `--freeze-main` 临时开启 `RELEASE_FREEZE_TAG` 软门禁）。
@@ -6787,10 +7246,14 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
 3. **图像像素熵与零报错遥测**：`verify-evidence` 纯标准库校验 PNG 尺寸、压缩信息熵（拦截纯白/纯黑空壳图）、跨功能 SHA-256 去重、时间戳晚于 `record-build`，且 `console_errors / uncaught_exceptions / unexpected_5xx / process_panics` 必须全为 `0`。
 4. **独立无状态多模态裁判终审与 3 轮自愈**：`judge` 自动拉起独立无状态多模态裁判（默认 `self` 同端子进程，可选 `cross` 异构验图）看图核验；发现缺陷则在 `release/vX.Y.Z` 内补回归测试修 Bug、跑通 `local-peer-review.sh r1/r2(/r3)` 封账收敛后重打真包复测（满 3 轮未愈返回码 `42` 熔断）。
 
-## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与 `.dmg` 挂包转正
+## 三、 受控分支感知打标（`trunk-first` vs `adaptive`）与建单/资产发布方解耦协同
 - **`TAG_POLICY=trunk-first`（配有 `verify-release-ci.*` 等受控主干/维护分支 CI 校验的仓库）**：**严禁对 `release/vX.Y.Z` 直接推 Tag**；常规与预发布一律经 `release-train` PR 先合入主干（或 `release/X.Y` 维护分支）并等待受控分支 `ci.yml` push 全绿后再打 Annotated Tag。
-- **`TAG_POLICY=adaptive`（通用仓库）**：主干未漂移时先合入主干再打标；主干已进下一版新功能时直接对实机泡通的 `release/vX.Y.Z` 打标发纯净包，随后自动提 `release-train` + `skip-release-notes` 回流 PR。
-- **发布协同顺序**：单枚推送 `git push origin refs/tags/vX.Y.Z`；若 `CI_CREATES_RELEASE=true`（远端 Tag 工作流自动建 Release）则盯绿远端工作流与签名部署流并下载 `.dmg` 完成 `REQUIRE_STRICT_CODESIGN=1 verify-dmg` 复验；否则本地 `gh release create --verify-tag --draft --generate-notes --notes-start-tag <NOTES_START_TAG>` 挂齐资产后 `--draft=false` 公开。
+- **`TAG_POLICY=adaptive`（通用仓库）**：主干未漂移时先合入主干再打标；主干已进下一版新功能时直接对实机泡通的 `release/vX.Y.Z` 打标，随后自动提 `release-train` + `skip-release-notes` 回流 PR。
+- **建单与资产发布方严格解耦**：单枚推送 `git push origin refs/tags/vX.Y.Z` 后先运行 `scripts/release-preflight.sh publish-plan vX.Y.Z`，将 `CI_CREATES_RELEASE`（谁创建 Release）与 `ASSET_PUBLISHER`（谁签发并发布二进制资产）分开判断，**未显式配置 `local-explicit` 时一律禁止从本机上传、补传、覆盖资产或从本机转正二进制 Release**：
+  - `external-deploy`：无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓只提交源码、验收、双语发布说明和 Tag（允许无附件文案或草稿，严禁上传、补传 `SHA256SUMS.txt`、覆盖、本机转正或把 QA 报告写入公开正文），远端缺包时报告待外部部署方分发；
+  - `ci-workflow`：等待本仓 Tag CI 跑绿并保障预发布标记，严禁本机补传或回退上传本地未签名包；
+  - `source-only`：仅发布无附件文本说明；
+  - `local-explicit`：仅在项目显式授权且产物通过严格商业验签（非 `unsigned_or_adhoc_warning`）、远端无冲突资产时，使用仓库发布说明建 `--draft` 挂包并 `--draft=false` 公开。
 
 ## 四、 Tauri 2 桌面端零抢焦点、免 TCC 权限实机「一图一测」标准底座（`isolated-test` + `tauri-plugin-wdio-webdriver`）
 
@@ -6838,8 +7301,10 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
    - **前后端双端遥测归零**：通过 `/session/:id/execute/sync` 读取前端注入的 `console.error` / `uncaught_exceptions` 计数器，同时解析受测实例写入 `isolated-home` 的 Rust 结构化 JSONL `app_log`（统计 `ERROR` 条数）与进程 `stderr` `panic` 计数，如实填入 `matrix.json` 的 `telemetry`。
    - **可选本地鉴权 Trace Proxy + 双 MCP 进阶封装**：大型 Tauri 项目可在随机 `127.0.0.1:0` 端口前置一层白名单 W3C Trace Proxy（校验 `0600` 连接文件中的随机 Token + `timingSafeEqual`，自动记录 `trace.jsonl`），向上挂载受控版 `mcp-tauri-automation`（禁用不受控 `launch_app` 与 `execute_tauri_command`，锁定 `screenshotDir`）与只读日志证据 MCP（`read_backend_log` / `get_trace` / `get_scenario_evidence`），供编码与验图 Agent 直接以结构化 MCP 工具走查取证。
 
-5. **远端独立商业签名仓兼容（Apple `.p12` 私钥零本地落地）**：
-   若团队将 Apple Developer `.p12` 证书与公证凭据隔离存放在独立私有部署仓 CI 的临时 Keychain 中：本地第 3 步先用无私钥纯净生产构建 + `isolated-test` 完成全套四维一图一测；第 6B 步推送 Tag 触发远端签名流水线产出正式通用 `.dmg` 与 `.sha256` 后，将其下载至本地临时目录执行 `shasum -a 256 -c` 与 `REQUIRE_STRICT_CODESIGN=1 scripts/release-preflight.sh verify-dmg vX.Y.Z <signed.dmg>`（双重核验商业签名有效、`Info.plist` 版本一致且无测试插件符号残留），通过后再执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+5. **远端独立商业签名与部署仓协同（`ASSET_PUBLISHER=external-deploy`，Apple `.p12` 私钥零本地落地）**：
+   若团队将 Apple Developer `.p12` 证书、Apple 公证凭据、系统扩展打包或 Universal 双架构构建隔离在独立部署仓流水线中：
+   - **业务仓边界**：配置 `DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"`（升级时由 `yh-wf.py apply` 自动保留不回退）；本地第 3 步先用无私钥本地构建 + `isolated-test` 完成全套四维实机验收（`verify-dmg` 默认以本地 QA 角色记录到 `LOCAL_QA_SHA256SUMS.txt`，不生成可对外分发的 `SHA256SUMS.txt`）；第 6 步仅提交源码/版本变更、双语发布说明并推送固定版本 Annotated Tag（保留现有实机门禁、预发布标识校验与路径 B 回流流程），对 GitHub Release 附件的写操作严格为 0（禁止上传、补传、覆盖、从本机 `--draft=false` 转正或把 `RELEASE_VERIFICATION.md` 贴入公开正文）。
+   - **独立部署仓边界**：由部署方按业务仓交接的固定版本 Tag 与完整提交 SHA 执行正式签名、Apple 公证与校验清单生成，并将同一份正式安装包与校验文件发布至官网与 GitHub Release。若远端正式资产尚未到位或构建失败，业务仓仅报告待外部分发；正式资产发布后，业务仓可按需下载到本地临时目录执行只读复验 `scripts/release-preflight.sh verify-dmg vX.Y.Z <signed.dmg> --remote-official`（强制严格证书验签 + `Gate R6` 二进制验毒，仅记入本地审计文件 `REMOTE_VERIFIED_SHA256SUMS.txt`，绝不回传覆盖远端 Release 资产）。
 ~~~~
 
 ### 阶段 4：由 Initializer Agent 全自动装配 CI 门禁、Release 配置、创建标签、提基建 PR 与双 Ruleset 锁仓
@@ -7475,7 +7940,7 @@ JSON
 2. **直接对 Agent 发送一句话**：
    > `/ship-release v0.1.2`
 
-Agent 会全自动无人值守跑完全程：同步多清单版本号（纯 Go/脚本仓自动跳过）→ 编译并静默挂载真实 `.dmg` / 生产包 → 对 `last_tag..FREEZE_SHA` 100% 生产改动文件 + 常驻黄金主干逐项执行真实环境交互、硬刷新持久化核验、PNG 像素熵防白屏与遥测零报错检查 → 唤起独立无状态多模态裁判独立验图（发现缺陷最多 3 轮自动补回归单测修 Bug 并跑独立封账代码评审重打真包）→ 按 `main` 是否已有新功能插队自适应选择**合入主干打标**或**快照直接打标 + 自动回流 PR** → 创建 `--draft` Release 挂齐 `.dmg` 与 `SHA256SUMS.txt` 后正式公开。完成后在主控终端运行 `git pull --ff-only --tags && wt remove release/v0.1.2` 即无痕销毁临时封版目录（若需进一步启用密码学不可变发布，可在 GitHub 仓库 `Settings -> Releases` 勾选 `Enable release immutability`）。
+Agent 会全自动无人值守跑完全程：同步多清单版本号（纯 Go/脚本仓自动跳过）→ 编译并静默挂载真实 `.dmg` / 生产包 → 对 `last_tag..FREEZE_SHA` 100% 生产改动文件 + 常驻黄金主干逐项执行真实环境交互、硬刷新持久化核验、PNG 像素熵防白屏与遥测零报错检查 → 唤起独立无状态多模态裁判独立验图（发现缺陷最多 3 轮自动补回归单测修 Bug 并跑独立封账代码评审重打真包）→ 按 `main` 是否已有新功能插队自适应选择**合入主干打标**或**快照直接打标 + 自动回流 PR** → 运行 `publish-plan` 严格区分 Release 创建方与资产发布方完成策略协同发布（独立部署仓/CI 模式下零本机附件写操作，仅在项目显式授权 `local-explicit` 且资产通过严格验签时才由本机 `--draft` 挂包转正）。完成后在主控终端运行 `git pull --ff-only --tags && wt remove release/v0.1.2` 即无痕销毁临时封版目录（若需进一步启用密码学不可变发布，可在 GitHub 仓库 `Settings -> Releases` 勾选 `Enable release immutability`）。
 
 ### 4. 已用上旧版（v2.x / v3.0 / v3.1 / v3.2 / v3.3）且有任务在途的项目：一句话零中断热升级到最新 v3.4
 即使当前已有开发 Worktree 正在并行写代码，也可直接在主目录（`main` / `master`）打开 Agent 发送：

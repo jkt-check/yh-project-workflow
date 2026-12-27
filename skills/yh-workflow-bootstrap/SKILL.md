@@ -38,7 +38,7 @@ python3 "<yh_wf_py_path>" inspect --target "<target_repo_dir>" --flavor auto
    - **Mode and Flavor**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.3 -> v3.4`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`.
    - **Host Dependencies & Auth Boundary**: Missing tools/plugins (`wt`, `gh`, `gh-stack`, `Superpowers`, `Compound Engineering`) that Stage 2.0 will auto-install after confirmation, and whether `gh_authenticated` is true. Strictly honor the install-only boundary: install missing packages automatically after confirmation, but never invoke `gh auth login` or client login flows on the user's behalf.
    - **Reviewer Configuration**: Active review mode (`effective_mode`, defaulting to `self` single-client stateless review; optional `cross` heterogeneous review across `agy`, `claude`, `codex`, `opencode`; never `off`) and 3-tier effort (`FAST` / `STANDARD` / `DEEP`).
-   - **Commands & Lossless `AGENTS.md` Plan**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, custom `Gate 5` preservation, and how existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines.
+   - **Commands, Distribution Policy & Lossless `AGENTS.md` Plan**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, `DEFAULT_RELEASE_ASSET_PUBLISHER` (`external-deploy` / `ci-workflow` / `source-only` / `local-explicit`, defaulting fail-closed with local uploads forbidden), custom `Gate 5` preservation, and how existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines.
 
 ### Step 2: Bare-Machine Dependency Auto-Install, Optional Reviewer Config, and `yh-wf.py apply`
 
@@ -74,10 +74,11 @@ python3 "<yh_wf_py_path>" apply \
   --owner "<github_owner>" \
   --verify-cmd "<confirmed_fast_verify_cmd>" \
   --full-verify-cmd "<confirmed_full_verify_cmd>" \
-  --release-build-cmd "<confirmed_release_build_cmd>"
+  --release-build-cmd "<confirmed_release_build_cmd>" \
+  --release-asset-publisher "<external-deploy|ci-workflow|source-only|local-explicit>"
 ```
 
-Note: During a `hot-upgrade`, omit `--verify-cmd` and `--release-build-cmd` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while clearing any retired legacy `DEFAULT_PEER_CMD`.
+Note: Omit `--release-asset-publisher` to keep the fail-closed default (local upload disabled) or to preserve an existing repository policy on `hot-upgrade`. During a `hot-upgrade`, omit `--verify-cmd`, `--release-build-cmd`, and `--release-asset-publisher` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `DEFAULT_RELEASE_ASSET_PUBLISHER`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while clearing any retired legacy `DEFAULT_PEER_CMD`.
 
 ### Step 3: Losslessly Merge Root `AGENTS.md` and `CLAUDE.md`
 

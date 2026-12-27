@@ -24,6 +24,12 @@ PLACEHOLDER_OWNER = "YOUR_GITHUB_USERNAME"
 
 SUPPORTED_PEER_CLIS = ("agy", "claude", "codex", "opencode")
 SUPPORTED_PEER_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+SUPPORTED_RELEASE_ASSET_PUBLISHERS = (
+    "external-deploy",
+    "ci-workflow",
+    "local-explicit",
+    "source-only",
+)
 SAFE_PEER_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@#+,=-]*$")
 UNSAFE_PEER_META_RE = re.compile(r"[\$`|;&<>()\\\x00-\x1f\x7f]")
 
@@ -803,9 +809,13 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
         _, existing_peer_cmd = extract_bash_assignment(lpr_txt, "DEFAULT_PEER_CMD")
 
     existing_release_build_cmd: Optional[str] = None
+    existing_release_asset_publisher: Optional[str] = None
     if rpf_path.is_file():
         rpf_txt = rpf_path.read_text(encoding="utf-8", errors="replace")
         _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
+        _, existing_release_asset_publisher = extract_bash_assignment(
+            rpf_txt, "DEFAULT_RELEASE_ASSET_PUBLISHER"
+        )
 
     existing_gate5_block: Optional[str] = None
     if gate_path.is_file():
@@ -841,11 +851,27 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
             if wf.name == "agent-pr-gate.yml":
                 continue
             wtxt = wf.read_text(encoding="utf-8", errors="replace")
-            if any(
-                k in wtxt
-                for k in ("softprops/action-gh-release", "gh release create", "tauri-apps/tauri-action")
+            wclean = "\n".join(ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#"))
+            if re.search(r"\btags\s*:", wclean) and re.search(
+                r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)",
+                wclean,
             ):
                 ci_release_files.append(f".github/workflows/{wf.name}")
+
+    ci_creates_rel = len(ci_release_files) > 0
+    existing_pub = (existing_release_asset_publisher or "").strip()
+    if existing_pub in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        eff_pub = existing_pub
+        pub_source = "repo_config"
+    elif existing_pub:
+        eff_pub = "<invalid-repo-config>"
+        pub_source = "invalid"
+    elif ci_creates_rel:
+        eff_pub = "ci-workflow"
+        pub_source = "ci_workflow_detected"
+    else:
+        eff_pub = "unspecified"
+        pub_source = "default_fail_closed"
 
     return {
         "target_root": str(target_root),
@@ -888,8 +914,15 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
             "exists_codeowners": co_path.is_file(),
         },
         "version_manifests": detect_version_manifests(target_root),
-        "ci_creates_release": len(ci_release_files) > 0,
+        "ci_creates_release": ci_creates_rel,
         "ci_release_workflows": ci_release_files,
+        "release_distribution": {
+            "ci_creates_release": ci_creates_rel,
+            "existing_asset_publisher": existing_pub,
+            "effective_asset_publisher": eff_pub,
+            "asset_publisher_source": pub_source,
+            "local_asset_upload_allowed": (eff_pub == "local-explicit"),
+        },
         "host_tools": detect_host_tools(),
         "host_plugins": detect_host_plugins(),
         "reviewer_config": inspect_reviewer_config(target_root),
@@ -1078,6 +1111,18 @@ def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
     return True
 
 
+def normalize_release_asset_publisher(raw: str) -> str:
+    val = raw.strip()
+    if val in ("", "auto", "default", "clear", "unset"):
+        return ""
+    if val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        raise ValueError(
+            f"Invalid --release-asset-publisher {raw!r}: supported values are "
+            f"{', '.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)} (or 'clear' to reset to fail-closed default)"
+        )
+    return val
+
+
 def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     for flag_lbl, flag_val in (
         ("--verify-cmd", args.verify_cmd),
@@ -1087,6 +1132,10 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     ):
         if flag_val:
             validate_bash_command_syntax(str(flag_val), flag_lbl)
+
+    explicit_asset_publisher: Optional[str] = None
+    if args.release_asset_publisher is not None:
+        explicit_asset_publisher = normalize_release_asset_publisher(str(args.release_asset_publisher))
 
     info = inspect_target(args.target, args.flavor)
     target_root = pathlib.Path(str(info["target_root"]))
@@ -1188,15 +1237,18 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         lpr_rendered = replace_bash_assignment(lpr_rendered, "DEFAULT_PEER_CMD", raw_p_line)
     record(lpr_path, lpr_rendered, executable=True)
 
-    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD & active DEFAULT_PEER_CMD)
+    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD, DEFAULT_RELEASE_ASSET_PUBLISHER & active DEFAULT_PEER_CMD)
     rpf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.5 ")[0]
     rpf_path = target_root / "scripts" / "release-preflight.sh"
     raw_rb_line: Optional[str] = None
+    raw_ap_line: Optional[str] = None
+    raw_ap_val: Optional[str] = None
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
     if rpf_path.is_file():
         old_rpf = rpf_path.read_text(encoding="utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
+        raw_ap_line, raw_ap_val = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_ASSET_PUBLISHER")
         raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
 
     if args.release_build_cmd or not raw_rb_line:
@@ -1204,6 +1256,24 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     else:
         new_rb_line = raw_rb_line
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
+
+    effective_written_asset_pub = ""
+    if explicit_asset_publisher is not None:
+        effective_written_asset_pub = explicit_asset_publisher
+        rpf_rendered = replace_bash_assignment(
+            rpf_rendered,
+            "DEFAULT_RELEASE_ASSET_PUBLISHER",
+            f'DEFAULT_RELEASE_ASSET_PUBLISHER="{effective_written_asset_pub}"',
+        )
+    elif raw_ap_line and raw_ap_val in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        effective_written_asset_pub = str(raw_ap_val)
+        rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
+    elif raw_ap_val:
+        raise ValueError(
+            f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={raw_ap_val!r} in {rpf_path}: "
+            f"pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to replace it"
+        )
+
     if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
     record(rpf_path, rpf_rendered, executable=True)
@@ -1308,6 +1378,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         "owner": owner_display,
         "verify_cmd": verify_cmd,
         "release_build_cmd": release_build_cmd,
+        "release_asset_publisher": effective_written_asset_pub,
         "dry_run": bool(args.dry_run),
         "warnings": warnings,
         "actions": actions,
@@ -1648,6 +1719,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--verify-cmd", default="", help="Override fast verify command in local-peer-review.sh")
     p_app.add_argument("--full-verify-cmd", default="", help="Override full verify command in wt.toml / Gate 5")
     p_app.add_argument("--release-build-cmd", default="", help="Override release build command in release-preflight.sh")
+    p_app.add_argument(
+        "--release-asset-publisher",
+        default=None,
+        help="Asset distribution publisher policy in release-preflight.sh (external-deploy|ci-workflow|local-explicit|source-only|clear; preserved on hot-upgrade when omitted)",
+    )
     p_app.add_argument("--gate5-cmd", default="", help="Override Gate 5 script body in agent-pr-gate.yml")
     p_app.add_argument("--overwrite-workspace-config", action="store_true", help="Overwrite existing wt.toml / orca.yaml")
     p_app.add_argument("--overwrite-release-yml", action="store_true", help="Overwrite existing .github/release.yml")
