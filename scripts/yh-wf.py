@@ -311,41 +311,43 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
 
 
 def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER strictly without skipping any lines (fail-closed, zero heredoc-lexer bypass surface)."""
+    """Parse DEFAULT_RELEASE_ASSET_PUBLISHER with deny-by-default token allowlisting and bash -n top-level verification."""
     col0_assign_re = re.compile(
         r"^(?:(?:export|readonly)[ \t]+(?:--[ \t]+)?|(?:declare|typeset)(?:[ \t]+-[rxg]+)*[ \t]+(?:--[ \t]+)?)?DEFAULT_RELEASE_ASSET_PUBLISHER=(.*)$"
     )
     strict_val_re = re.compile(
         r"""^(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n]*)?[ \t]*$"""
     )
-    # Exact harmless Python stderr diagnostic emitted inside release-preflight.sh templates (not valid Bash syntax).
-    py_diag_re = re.compile(
-        r"""^[ \t]*sys\.stderr\.write\("ERROR:[^"]*DEFAULT_RELEASE_ASSET_PUBLISHER='%s'\\n" % [a-z_]+\)[ \t]*$"""
+    # Exact harmless post-dispatch Python lines emitted by release-preflight.sh templates (no $, `, or Bash mutations).
+    template_py_re = re.compile(
+        r"""^(?:[ \t]*sys\.stderr\.write\("ERROR: [^"$`]*DEFAULT_RELEASE_ASSET_PUBLISHER='%s'\\n" % [a-z_]+\)|[ \t]*guidance = "[^"$`]*DEFAULT_RELEASE_ASSET_PUBLISHER[^"$`]*")[ \t]*$"""
     )
-    # Any shell mutation mentioning DEFAULT_RELEASE_ASSET_PUBLISHER (=, +=, :=, quoted/unquoted unset).
-    any_mutation_re = re.compile(
-        r"""(?:\bDEFAULT_RELEASE_ASSET_PUBLISHER(?:\+?=)|\bunset(?:[ \t]+(?:-[fv]+|--))*[ \t]+(?:[^\n#]*\s)?(['"]?)DEFAULT_RELEASE_ASSET_PUBLISHER\1(?=$|[\s;|&)])|\$\{DEFAULT_RELEASE_ASSET_PUBLISHER:?=)"""
+    # Read-only Bash parameter expansions of DEFAULT_RELEASE_ASSET_PUBLISHER (never := or =).
+    readonly_exp_re = re.compile(
+        r"""(?<!\\)\$(?:DEFAULT_RELEASE_ASSET_PUBLISHER\b|\{(?:#)?DEFAULT_RELEASE_ASSET_PUBLISHER(?=\}|:?[-+?]|[#%/]))"""
     )
-    dispatch_start_re = re.compile(r'^[ \t]*case[ \t]+"?\$(?:SUBCMD|CMD)"?[ \t]+in\b')
+    bare_token_re = re.compile(r"\bDEFAULT_RELEASE_ASSET_PUBLISHER\b")
+    dispatch_start_re = re.compile(r'^case[ \t]+"?\$\{?(?:SUBCMD|CMD)\}?"?[ \t]+in\b')
 
-    matches: List[Tuple[str, Optional[str], Optional[str]]] = []
+    lines = script_text.split("\n")
+    matches: List[Tuple[int, str, Optional[str], Optional[str]]] = []
     in_dispatch = False
-    for raw_ln in script_text.splitlines():
-        stripped = raw_ln.lstrip()
+    for idx, raw_ln in enumerate(lines):
+        ln = raw_ln[:-1] if raw_ln.endswith("\r") else raw_ln
+        stripped = ln.lstrip(" \t")
         if not stripped or stripped.startswith("#"):
             continue
-        if py_diag_re.match(raw_ln):
-            continue
-        if not in_dispatch and dispatch_start_re.match(raw_ln):
+        if not in_dispatch and dispatch_start_re.match(ln):
             in_dispatch = True
+        if in_dispatch and template_py_re.match(ln):
             continue
         if not in_dispatch:
-            m_col0 = col0_assign_re.match(raw_ln)
+            m_col0 = col0_assign_re.match(ln)
             if m_col0:
                 rhs = m_col0.group(1)
                 m_strict = strict_val_re.match(rhs)
                 if not m_strict:
-                    matches.append((raw_ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {raw_ln.strip()!r}"))
+                    matches.append((idx, ln.strip(), None, f"Unsupported or ambiguous assignment syntax: {ln.strip()!r}"))
                     continue
                 if m_strict.group(1) is not None:
                     val = unescape_bash_double_quoted(m_strict.group(1))
@@ -353,19 +355,19 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
                     val = m_strict.group(2)
                 else:
                     val = m_strict.group(3) or ""
-                if "<Initializer Agent" in val:
-                    continue
                 if any(ch in val for ch in ("$", "`")):
-                    matches.append((raw_ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {raw_ln.strip()!r}"))
+                    matches.append((idx, ln.strip(), None, f"Dynamic expression not allowed in DEFAULT_RELEASE_ASSET_PUBLISHER: {ln.strip()!r}"))
                     continue
-                matches.append((raw_ln.strip(), val.strip(), None))
+                matches.append((idx, ln.strip(), val, None))
                 continue
-        if any_mutation_re.search(raw_ln):
+        cleaned = readonly_exp_re.sub("", ln)
+        if bare_token_re.search(cleaned):
             matches.append(
                 (
-                    raw_ln.strip(),
+                    idx,
+                    ln.strip(),
                     None,
-                    f"Unsupported, indented, chained, post-dispatch, or overriding DEFAULT_RELEASE_ASSET_PUBLISHER statement: {raw_ln.strip()!r}",
+                    f"Unsupported, indented, chained, post-dispatch, or overriding DEFAULT_RELEASE_ASSET_PUBLISHER statement: {ln.strip()!r}",
                 )
             )
 
@@ -375,20 +377,63 @@ def extract_release_asset_publisher_config(script_text: str) -> Tuple[Optional[s
         return (
             None,
             None,
-            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments found ({len(matches)}); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to resolve ambiguity",
+            f"Multiple DEFAULT_RELEASE_ASSET_PUBLISHER assignments or mutations found ({len(matches)}); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to resolve ambiguity",
         )
-    _, val, parse_err = matches[0]
+    cand_idx, cand_raw, val, parse_err = matches[0]
     if parse_err is not None:
         return None, None, parse_err
     assert val is not None
-    if val == "":
-        return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
-    if val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+    if val != "" and val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
         return (
             None,
             val,
             f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={val!r}: pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear> to replace it",
         )
+
+    # Verify the single pre-dispatch candidate is an active top-level Bash assignment (not continued, guarded, or data).
+    if cand_idx > 0:
+        prev_ln = lines[cand_idx - 1]
+        if prev_ln.endswith("\r"):
+            prev_ln = prev_ln[:-1]
+        if (len(prev_ln) - len(prev_ln.rstrip("\\"))) % 2 == 1:
+            return (
+                None,
+                None,
+                f"Backslash-continued DEFAULT_RELEASE_ASSET_PUBLISHER statement not allowed: {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+            )
+    bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
+    if not bash_bin:
+        return (
+            None,
+            None,
+            f"Cannot verify top-level Bash context for DEFAULT_RELEASE_ASSET_PUBLISHER (bash not found); pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+        )
+    r_full = subprocess.run([bash_bin, "-n"], input=script_text.encode("utf-8"), capture_output=True)
+    if r_full.returncode != 0:
+        return (
+            None,
+            None,
+            f"Existing release-preflight.sh failed bash -n syntax check; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+        )
+    prefix_text = "\n".join(lines[:cand_idx]) + "\n"
+    r_pre = subprocess.run([bash_bin, "-n"], input=prefix_text.encode("utf-8"), capture_output=True)
+    if r_pre.returncode != 0 or r_pre.stderr.decode("utf-8", errors="replace").strip():
+        return (
+            None,
+            None,
+            f"DEFAULT_RELEASE_ASSET_PUBLISHER assignment is not at top-level statement boundary (inside block/quote/heredoc/pipeline): {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+        )
+    probe_text = "\n".join(lines[:cand_idx] + [")))"] + lines[cand_idx + 1 :])
+    r_probe = subprocess.run([bash_bin, "-n"], input=probe_text.encode("utf-8"), capture_output=True)
+    if r_probe.returncode == 0:
+        return (
+            None,
+            None,
+            f"DEFAULT_RELEASE_ASSET_PUBLISHER line is inert data (heredoc/string body), not an active Bash assignment: {cand_raw!r}; pass --release-asset-publisher <{'|'.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)}|clear>",
+        )
+
+    if val == "":
+        return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
     return f'DEFAULT_RELEASE_ASSET_PUBLISHER="{val}"', val, None
 
 
@@ -894,7 +939,7 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
     existing_release_asset_publisher: Optional[str] = None
     existing_release_asset_publisher_err: Optional[str] = None
     if rpf_path.is_file():
-        rpf_txt = rpf_path.read_text(encoding="utf-8", errors="replace")
+        rpf_txt = rpf_path.read_bytes().decode("utf-8", errors="replace")
         _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
         _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
             extract_release_asset_publisher_config(rpf_txt)
@@ -1333,7 +1378,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
     if rpf_path.is_file():
-        old_rpf = rpf_path.read_text(encoding="utf-8", errors="replace")
+        old_rpf = rpf_path.read_bytes().decode("utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
         raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf)
         raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")

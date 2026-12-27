@@ -3806,8 +3806,19 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     for bad_stmt, err_label in (
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "duplicate"),
         ('if true; then\n  DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "indented conditional"),
+        ('if false; then\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', "unindented if block"),
+        ('dead_fn() {\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n}', "unindented function block"),
+        ('print_help() {\ncat <<\'EOF\'\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nEOF\n}', "sole pre-dispatch heredoc"),
+        ('false && \\\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"', "sole backslash continuation"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', "unset override"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset "DEFAULT_RELEASE_ASSET_PUBLISHER"', "quoted unset override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER>/dev/null', "redirected unset override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset \\\n  DEFAULT_RELEASE_ASSET_PUBLISHER', "multiline unset override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nprintf -v DEFAULT_RELEASE_ASSET_PUBLISHER "%s" "external-deploy"', "printf -v override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nread -r DEFAULT_RELEASE_ASSET_PUBLISHER <<< "external-deploy"', "read -r override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER[0]="external-deploy"', "indexed assignment override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport "DEFAULT_RELEASE_ASSET_PUBLISHER"="external-deploy"', "quoted LHS export override"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER+="local-explicit"', "append += mutation"),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\ntrue && DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "chained override"),
         (': "${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', "parameter expansion :="),
         ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMASK=$((1 << SHIFT))\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "arithmetic bitshift before override"),
@@ -3835,6 +3846,53 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             r_bad_upg.returncode != 0,
             f"Hot-upgrade failed to fail-closed on {err_label} DEFAULT_RELEASE_ASSET_PUBLISHER: {r_bad_upg.stdout} {r_bad_upg.stderr}",
         )
+
+    # R5-#2/#3/#4: Same-line dispatch override, standalone post-dispatch assignments (SUBCMD / ${SUBCMD} / CMD), and bare \r comment non-promotion
+    rpf_loc.write_text(
+        re.sub(
+            r'^case "\$SUBCMD" in$',
+            'case "$SUBCMD" in *) DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy" ;; esac\ncase "$SUBCMD" in',
+            re.sub(
+                r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$",
+                'DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"',
+                baseline_rpf_txt,
+                count=1,
+                flags=re.M,
+            ),
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    r_same_case = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(r_same_case.returncode != 0, f"Same-line case dispatch override was silently ignored: {r_same_case.stdout} {r_same_case.stderr}")
+
+    no_pre_rpf = re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*\n", "", baseline_rpf_txt, count=1, flags=re.M)
+    for post_hdr, post_label in (
+        ('case "$SUBCMD" in', "post-dispatch $SUBCMD"),
+        ('case "${SUBCMD}" in', "post-dispatch ${SUBCMD}"),
+        ('case "$CMD" in', "post-dispatch $CMD"),
+    ):
+        rpf_loc.write_text(
+            re.sub(
+                r'^case "\$SUBCMD" in$',
+                post_hdr + '\n  dummy)\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n    ;;',
+                no_pre_rpf,
+                count=1,
+                flags=re.M,
+            ),
+            encoding="utf-8",
+        )
+        r_post = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+        check(r_post.returncode != 0, f"Standalone {post_label} assignment failed to fail-closed: {r_post.stdout} {r_post.stderr}")
+
+    # Bare \r inside a # comment must NOT split into a promoted column-0 assignment
+    rpf_loc.write_bytes(('# note\rDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n' + no_pre_rpf).encode("utf-8"))
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in rpf_loc.read_text("utf-8"),
+        "Bare \\r inside a # comment was falsely promoted to DEFAULT_RELEASE_ASSET_PUBLISHER=local-explicit!",
+    )
 
     print("[OK] Decoupled release distribution policy 2x3 matrix, verify-dmg isolation & hot-upgrade preservation E2E passed")
 
