@@ -3895,10 +3895,41 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         '#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="${RELEASE_ASSET_PUBLISHER:=local-explicit}"\nDEFAULT_PEER_CMD=""\n',
         encoding="utf-8",
     )
-    r_bad_leg_rb = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    lpr_loc = loc_repo / "scripts" / "local-peer-review.sh"
+    lpr_sentinel = lpr_loc.read_text("utf-8") + "# atomic-abort-sentinel\n"
+    lpr_loc.write_text(lpr_sentinel, encoding="utf-8")
+    orca_yaml_loc = loc_repo / "orca.yaml"
+    if orca_yaml_loc.exists():
+        orca_yaml_loc.unlink()
+    r_bad_leg_rb = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "orca"],
+        text=True,
+        capture_output=True,
+    )
     check(
-        r_bad_leg_rb.returncode != 0 and "--release-build-cmd" in (r_bad_leg_rb.stdout + r_bad_leg_rb.stderr),
-        f"Legacy upgrade carried over poisoned DEFAULT_RELEASE_BUILD_CMD: {r_bad_leg_rb.stdout} {r_bad_leg_rb.stderr}",
+        r_bad_leg_rb.returncode != 0
+        and "--release-build-cmd" in (r_bad_leg_rb.stdout + r_bad_leg_rb.stderr)
+        and lpr_loc.read_text("utf-8") == lpr_sentinel
+        and not orca_yaml_loc.exists(),
+        f"Failed apply must abort atomically without mutating local-peer-review.sh or creating orca.yaml: {r_bad_leg_rb.stdout} {r_bad_leg_rb.stderr}",
+    )
+
+    # CRLF/unparsed DEFAULT_PEER_CMD or DEFAULT_RELEASE_BUILD_CMD must fail closed instead of downgrading Gate R4
+    rpf_loc.write_bytes(
+        b'#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm test"\nDEFAULT_PEER_CMD="my-peer"\r\n'
+    )
+    r_crlf_rp = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(
+        r_crlf_rp.returncode != 0 and "DEFAULT_PEER_CMD" in (r_crlf_rp.stdout + r_crlf_rp.stderr),
+        f"CRLF DEFAULT_PEER_CMD failed to fail closed: {r_crlf_rp.stdout} {r_crlf_rp.stderr}",
+    )
+    rpf_loc.write_bytes(
+        b'#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm test && pnpm build"\r\nDEFAULT_PEER_CMD=""\n'
+    )
+    r_crlf_rb = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(
+        r_crlf_rb.returncode != 0 and "--release-build-cmd" in (r_crlf_rb.stdout + r_crlf_rb.stderr),
+        f"CRLF DEFAULT_RELEASE_BUILD_CMD was silently downgraded instead of failing closed: {r_crlf_rb.stdout} {r_crlf_rb.stderr}",
     )
 
     # Explicit --release-asset-publisher + --release-build-cmd cleanly recovers to a verified canonical script

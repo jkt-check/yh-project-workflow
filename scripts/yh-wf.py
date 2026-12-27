@@ -1287,14 +1287,10 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         release_build_cmd = inferred_rb or full_verify_cmd
 
     actions: List[Dict[str, str]] = []
+    pending_writes: List[Tuple[pathlib.Path, str, bool]] = []
 
     def record(dst: pathlib.Path, text_content: str, executable: bool = False) -> None:
-        write_or_record(target_root, dst, text_content, executable, args.dry_run, actions)
-
-    if args.git_config and bool(info["is_git_repo"]) and not args.dry_run:
-        run_git(target_root, ["config", "rerere.enabled", "true"])
-        run_git(target_root, ["config", "rerere.autoupdate", "true"])
-        run_git(target_root, ["config", "core.quotepath", "false"])
+        pending_writes.append((dst, text_content, executable))
 
     # 2.2 .worktreeinclude & .gitignore
     sec22 = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.2 ")
@@ -1355,21 +1351,35 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     raw_ap_err: Optional[str] = None
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
+    old_rpf = ""
     if rpf_path.is_file():
         old_rpf = rpf_path.read_bytes().decode("utf-8", errors="replace")
         raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
         raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf, bundle_root=bundle_root)
         raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
 
-    if args.release_build_cmd or not raw_rb_line:
+    if args.release_build_cmd:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
-    else:
+    elif raw_rb_line:
         if "\x00" in raw_rb_line or "\r" in raw_rb_line or "\n" in raw_rb_line or not _RPF_BUILD_LINE_RE.fullmatch(raw_rb_line):
             raise ValueError(
                 f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
                 "pass --release-build-cmd <cmd> to replace it safely"
             )
         new_rb_line = raw_rb_line
+    else:
+        unparsed_rb_lines = [
+            ln
+            for ln in old_rpf.split("\n")
+            if re.match(r"^[ \t]*DEFAULT_RELEASE_BUILD_CMD=", ln)
+            and not re.match(r'^DEFAULT_RELEASE_BUILD_CMD="<Initializer Agent [^"\n\r]*>"[ \t]*$', ln)
+        ]
+        if unparsed_rb_lines:
+            raise ValueError(
+                f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} could not be parsed canonically; "
+                "pass --release-build-cmd <cmd> to replace it safely"
+            )
+        new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
 
     effective_written_asset_pub = ""
@@ -1386,13 +1396,26 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         effective_written_asset_pub = str(raw_ap_val)
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
 
-    if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
-        if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
+    if raw_rp_line:
+        if should_preserve_peer_cmd(raw_rp_val):
+            if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
+                raise ValueError(
+                    f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                    "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+                )
+            rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
+    elif old_rpf:
+        unparsed_rp_lines = [
+            ln
+            for ln in old_rpf.split("\n")
+            if re.match(r"^[ \t]*DEFAULT_PEER_CMD=", ln)
+            and not re.match(r"""^[ \t]*DEFAULT_PEER_CMD=(?:""|''|)(?:[ \t]+#[^\n\r]*)?[ \t]*$""", ln)
+        ]
+        if unparsed_rp_lines:
             raise ValueError(
-                f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                f"Existing DEFAULT_PEER_CMD in {rpf_path} could not be parsed canonically; "
                 "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
             )
-        rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
 
     rendered_digest, _, rendered_norm_err = _normalize_canonical_rpf(rpf_rendered)
     if rendered_norm_err or rendered_digest not in _get_known_rpf_template_hashes(bundle_root):
@@ -1485,6 +1508,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         flags=re.S,
     )
     record(wf_path, wf_rendered)
+
+    if args.git_config and bool(info["is_git_repo"]) and not args.dry_run:
+        run_git(target_root, ["config", "rerere.enabled", "true"])
+        run_git(target_root, ["config", "rerere.autoupdate", "true"])
+        run_git(target_root, ["config", "core.quotepath", "false"])
+
+    for dst, text_content, executable in pending_writes:
+        write_or_record(target_root, dst, text_content, executable, args.dry_run, actions)
 
     warnings: List[str] = []
     if not formatted_owners:
