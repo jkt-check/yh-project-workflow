@@ -32,6 +32,9 @@ SUPPORTED_RELEASE_ASSET_PUBLISHERS = (
     "local-explicit",
     "source-only",
 )
+STRICT_RELEASE_TAG_RE = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:rc|alpha|beta)\.(0|[1-9][0-9]*))?$"
+)
 SAFE_PEER_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@#+,=-]*$")
 UNSAFE_PEER_META_RE = re.compile(r"[\$`|;&<>()\\\x00-\x1f\x7f]")
 
@@ -190,12 +193,83 @@ def detect_trunk_branch(target_root: pathlib.Path, is_git: bool) -> str:
     return cur if (rc_c == 0 and cur) else "main"
 
 
+def ensure_no_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    root_res = target_root.resolve()
+    rel = path.relative_to(target_root)
+    cur = target_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            resolved_dir = cur.resolve()
+            if resolved_dir != root_res and root_res not in resolved_dir.parents:
+                raise ValueError(
+                    f"Refusing to traverse symlinked directory escaping target root: {cur} -> {resolved_dir}"
+                )
+            if not cur.exists():
+                raise ValueError(f"Refusing to traverse broken symlink directory: {cur}")
+
+
+def has_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    try:
+        ensure_no_symlink_dir_escape(target_root, path)
+        return False
+    except ValueError:
+        return True
+
+
+def is_safe_repo_file(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    return (not has_symlink_dir_escape(target_root, path)) and (not path.is_symlink()) and path.is_file()
+
+
+def is_safe_repo_dir(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    return (not has_symlink_dir_escape(target_root, path)) and (not path.is_symlink()) and path.is_dir()
+
+
+def check_bash_command_syntax_err(cmd: str, label: str) -> Optional[str]:
+    if not cmd.strip():
+        return None
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    clean_cmd = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", cmd)
+    r = subprocess.run([bash_bin, "-n"], input=clean_cmd + "\n", text=True, capture_output=True, check=False)
+    if r.returncode != 0:
+        return f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}"
+    return None
+
+
+def validate_bash_command_syntax(cmd: str, label: str) -> None:
+    err = check_bash_command_syntax_err(cmd, label)
+    if err is not None:
+        raise ValueError(err)
+
+
+def resolve_effective_commands(
+    existing_v: str,
+    existing_rb: str,
+    inferred_v: str,
+    inferred_rb: str,
+    arg_v: Optional[str] = None,
+    arg_fv: Optional[str] = None,
+    arg_rb: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    v_cmd = str(arg_v or existing_v or arg_fv or inferred_v or "true")
+    fv_cmd = str(arg_fv or arg_v or existing_v or inferred_v or "true")
+    if arg_rb is not None:
+        rb_cmd = str(arg_rb)
+    elif existing_rb:
+        rb_cmd = existing_rb
+    elif (arg_fv is not None or arg_v is not None) and not inferred_rb:
+        rb_cmd = fv_cmd
+    else:
+        rb_cmd = inferred_rb or fv_cmd
+    return v_cmd, fv_cmd, rb_cmd
+
+
 def detect_package_manager(target_root: pathlib.Path) -> str:
-    if (target_root / "pnpm-lock.yaml").is_file():
+    if is_safe_repo_file(target_root, target_root / "pnpm-lock.yaml"):
         return "pnpm"
-    if (target_root / "bun.lock").is_file() or (target_root / "bun.lockb").is_file():
+    if is_safe_repo_file(target_root, target_root / "bun.lock") or is_safe_repo_file(target_root, target_root / "bun.lockb"):
         return "bun"
-    if (target_root / "yarn.lock").is_file():
+    if is_safe_repo_file(target_root, target_root / "yarn.lock"):
         return "yarn"
     return "npm"
 
@@ -205,8 +279,8 @@ def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
     build_parts: List[str] = []
 
     pkg_json = target_root / "package.json"
-    has_tauri = (target_root / "src-tauri" / "Cargo.toml").is_file()
-    if pkg_json.is_file():
+    has_tauri = is_safe_repo_file(target_root, target_root / "src-tauri" / "Cargo.toml")
+    if is_safe_repo_file(target_root, pkg_json):
         pm = detect_package_manager(target_root)
         run_prefix = f"{pm} run" if pm == "npm" else pm
         try:
@@ -239,24 +313,24 @@ def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
         verify_parts.append("cargo test --manifest-path src-tauri/Cargo.toml")
         if not build_parts:
             build_parts.append("cargo build --release --manifest-path src-tauri/Cargo.toml")
-    elif (target_root / "Cargo.toml").is_file():
+    elif is_safe_repo_file(target_root, target_root / "Cargo.toml"):
         verify_parts.append("cargo test")
         build_parts.append("cargo build --release")
 
-    if (target_root / "go.mod").is_file():
+    if is_safe_repo_file(target_root, target_root / "go.mod"):
         verify_parts.append("go test ./...")
         build_parts.append("go build ./...")
 
-    if (target_root / "pyproject.toml").is_file() and not verify_parts:
-        if (target_root / "uv.lock").is_file():
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml") and not verify_parts:
+        if is_safe_repo_file(target_root, target_root / "uv.lock"):
             verify_parts.append("uv run pytest")
-        elif (target_root / "poetry.lock").is_file():
+        elif is_safe_repo_file(target_root, target_root / "poetry.lock"):
             verify_parts.append("poetry run pytest")
         else:
             verify_parts.append("pytest")
 
     makefile = target_root / "Makefile"
-    if not verify_parts and makefile.is_file():
+    if not verify_parts and is_safe_repo_file(target_root, makefile):
         mtxt = makefile.read_text(encoding="utf-8", errors="replace")
         if re.search(r"^check\s*:", mtxt, re.M):
             verify_parts.append("make check")
@@ -314,9 +388,9 @@ def inspect_bash_var_assignments(
     if "\x00" in script_text:
         return None, None, f"Embedded NUL byte in script affecting {var_name}"
     cand_re = re.compile(
-        r"^[ \t]*(?:(?:export|readonly)[ \t]+|declare[ \t]+-[A-Za-z]+[ \t]+)?"
+        r"^[ \t]*(?:(?:export|readonly|local|declare|typeset)(?:[ \t]+-[A-Za-z]+)*[ \t]+)*"
         + re.escape(var_name)
-        + r"=",
+        + r"\+?=",
     )
     unset_re = re.compile(r"^[ \t]*unset[ \t]+[^#\n\r]*\b" + re.escape(var_name) + r"\b")
     placeholder_re = re.compile(
@@ -532,9 +606,10 @@ def _consume_balanced_yaml_flow(
     return None, n
 
 
-def _parse_flow_map_tag_filters(flow_inner: str) -> Tuple[bool, bool, List[str], List[str], bool]:
+def _parse_flow_map_push_filters(flow_inner: str) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
     saw_tags = False
     saw_ignore = False
+    saw_branches = False
     tag_pats: List[str] = []
     ignore_pats: List[str] = []
     for entry in _split_yaml_top_level(flow_inner, ","):
@@ -543,9 +618,12 @@ def _parse_flow_map_tag_filters(flow_inner: str) -> Tuple[bool, bool, List[str],
             continue
         m = re.match(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""", s, re.S)
         if not m:
-            continue
+            return False, False, False, False, [], []
         key = m.group(1) or m.group(2) or m.group(3) or ""
         val_raw = m.group(4).strip()
+        if key in ("branches", "branches-ignore"):
+            saw_branches = True
+            continue
         if key not in ("tags", "tags-ignore"):
             continue
         if key == "tags":
@@ -557,16 +635,43 @@ def _parse_flow_map_tag_filters(flow_inner: str) -> Tuple[bool, bool, List[str],
         if val_raw.startswith("["):
             inner_seq, _ = _consume_balanced_yaml_flow([val_raw], 0, val_raw, "[", "]")
             if inner_seq is None:
-                return False, False, [], [], False
+                return False, False, False, False, [], []
             dest.extend(_split_yaml_flow_seq(inner_seq))
-        elif val_raw:
+        elif val_raw and val_raw not in ("~", "null"):
             tok = _strip_yaml_inline_comment_and_quotes(val_raw)
             if tok:
                 dest.append(tok)
-    return saw_tags, saw_ignore, tag_pats, ignore_pats, True
+    if saw_tags and saw_ignore:
+        return False, False, False, False, [], []
+    if saw_tags or saw_ignore:
+        return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+    if saw_branches:
+        return False, False, False, False, [], []
+    return True, True, False, False, [], []
 
 
-def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, List[str], List[str]]:
+def _parse_on_flow_map(on_inner: str) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
+    for entry in _split_yaml_top_level(on_inner, ","):
+        es = entry.strip()
+        if not es:
+            continue
+        mp = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", es, re.S)
+        if mp:
+            p_val = mp.group(1).strip()
+            if p_val in ("", "~", "null"):
+                return True, True, False, False, [], []
+            if p_val.startswith("{"):
+                p_inner, _ = _consume_balanced_yaml_flow([p_val], 0, p_val, "{", "}")
+                if p_inner is None:
+                    return False, False, False, False, [], []
+                return _parse_flow_map_push_filters(p_inner)
+            return False, False, False, False, [], []
+    return False, False, False, False, [], []
+
+
+def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
+    no_match: Tuple[bool, bool, bool, bool, List[str], List[str]] = (False, False, False, False, [], [])
+    unrestricted: Tuple[bool, bool, bool, bool, List[str], List[str]] = (True, True, False, False, [], [])
     n = len(clean_lines)
     idx = 0
     while idx < n:
@@ -581,23 +686,17 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                 on_rest = m_on.group(1).strip()
                 if on_rest.startswith("{"):
                     on_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, on_rest, "{", "}")
-                    if on_inner is None:
-                        return False, False, [], []
-                    for entry in _split_yaml_top_level(on_inner, ","):
-                        es = entry.strip()
-                        mp = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", es, re.S)
-                        if mp:
-                            p_val = mp.group(1).strip()
-                            if p_val.startswith("{"):
-                                p_inner, _ = _consume_balanced_yaml_flow([p_val], 0, p_val, "{", "}")
-                                if p_inner is None:
-                                    return False, False, [], []
-                                st, si, tp, ip, ok = _parse_flow_map_tag_filters(p_inner)
-                                return (st, si, tp, ip) if ok else (False, False, [], [])
-                    return False, False, [], []
+                    return _parse_on_flow_map(on_inner) if on_inner is not None else no_match
+                if on_rest.startswith("["):
+                    seq_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, on_rest, "[", "]")
+                    if seq_inner is None:
+                        return no_match
+                    return unrestricted if "push" in _split_yaml_flow_seq(seq_inner) else no_match
                 if on_rest:
-                    return False, False, [], []
+                    scalar_on = _strip_yaml_inline_comment_and_quotes(on_rest)
+                    return unrestricted if scalar_on == "push" else no_match
                 idx += 1
+                on_child_ind: Optional[int] = None
                 while idx < n:
                     sub = clean_lines[idx]
                     if not sub.strip():
@@ -606,22 +705,45 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                     sub_ind = len(sub[: len(sub) - len(sub.lstrip())].expandtabs(2))
                     if sub_ind == 0:
                         break
-                    m_push = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", sub.strip())
+                    sub_str = sub.strip()
+                    if on_child_ind is None:
+                        if sub_str.startswith("{"):
+                            on_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, sub_str, "{", "}")
+                            return _parse_on_flow_map(on_inner) if on_inner is not None else no_match
+                        if sub_str.startswith("["):
+                            seq_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, sub_str, "[", "]")
+                            if seq_inner is None:
+                                return no_match
+                            return unrestricted if "push" in _split_yaml_flow_seq(seq_inner) else no_match
+                        on_child_ind = sub_ind
+                    if sub_ind > on_child_ind:
+                        idx += 1
+                        continue
+                    if sub_ind < on_child_ind:
+                        break
+                    if sub_str == "-" or sub_str.startswith(("- ", "-\t")):
+                        ev_tok = _strip_yaml_inline_comment_and_quotes(sub_str[1:].strip())
+                        if ev_tok == "push":
+                            return unrestricted
+                        idx += 1
+                        continue
+                    m_push = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", sub_str)
                     if m_push:
                         push_ind = sub_ind
                         push_rest = m_push.group(1).strip()
+                        if push_rest in ("~", "null"):
+                            return unrestricted
                         if push_rest.startswith("{"):
                             p_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, push_rest, "{", "}")
-                            if p_inner is None:
-                                return False, False, [], []
-                            st, si, tp, ip, ok = _parse_flow_map_tag_filters(p_inner)
-                            return (st, si, tp, ip) if ok else (False, False, [], [])
+                            return _parse_flow_map_push_filters(p_inner) if p_inner is not None else no_match
                         if push_rest:
-                            return False, False, [], []
+                            return no_match
                         saw_tags = False
                         saw_ignore = False
+                        saw_branches = False
                         tag_pats: List[str] = []
                         ignore_pats: List[str] = []
+                        push_child_ind: Optional[int] = None
                         idx += 1
                         while idx < n:
                             pln = clean_lines[idx]
@@ -631,15 +753,31 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                             p_ind = len(pln[: len(pln) - len(pln.lstrip())].expandtabs(2))
                             if p_ind <= push_ind:
                                 break
+                            p_str = pln.strip()
+                            if push_child_ind is None:
+                                if p_str.startswith("{"):
+                                    p_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, p_str, "{", "}")
+                                    return _parse_flow_map_push_filters(p_inner) if p_inner is not None else no_match
+                                push_child_ind = p_ind
+                            if p_ind != push_child_ind:
+                                idx += 1
+                                continue
                             mk = re.match(
-                                r"""^(?:'(tags(?:-ignore)?)'|"(tags(?:-ignore)?)"|(tags(?:-ignore)?))\s*:(.*)$""",
-                                pln.strip(),
+                                r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""",
+                                p_str,
                             )
                             if not mk:
                                 idx += 1
                                 continue
                             key = mk.group(1) or mk.group(2) or mk.group(3) or ""
                             k_rest = mk.group(4).strip()
+                            if key in ("branches", "branches-ignore"):
+                                saw_branches = True
+                                idx += 1
+                                continue
+                            if key not in ("tags", "tags-ignore"):
+                                idx += 1
+                                continue
                             if key == "tags":
                                 saw_tags = True
                                 dest = tag_pats
@@ -649,16 +787,33 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                             if k_rest.startswith("["):
                                 seq_inner, next_i = _consume_balanced_yaml_flow(clean_lines, idx, k_rest, "[", "]")
                                 if seq_inner is None:
-                                    return False, False, [], []
+                                    return no_match
                                 dest.extend(_split_yaml_flow_seq(seq_inner))
                                 idx = next_i
                             elif k_rest:
-                                v = _strip_yaml_inline_comment_and_quotes(k_rest)
-                                if v:
-                                    dest.append(v)
+                                if k_rest not in ("~", "null"):
+                                    v = _strip_yaml_inline_comment_and_quotes(k_rest)
+                                    if v:
+                                        dest.append(v)
                                 idx += 1
                             else:
                                 idx += 1
+                                peek_i = idx
+                                while peek_i < n and not clean_lines[peek_i].strip():
+                                    peek_i += 1
+                                if peek_i < n:
+                                    pk_ln = clean_lines[peek_i]
+                                    pk_ind = len(pk_ln[: len(pk_ln) - len(pk_ln.lstrip())].expandtabs(2))
+                                    pk_str = pk_ln.strip()
+                                    if pk_ind > p_ind and pk_str.startswith("["):
+                                        seq_inner, next_i = _consume_balanced_yaml_flow(
+                                            clean_lines, peek_i, pk_str, "[", "]"
+                                        )
+                                        if seq_inner is None:
+                                            return no_match
+                                        dest.extend(_split_yaml_flow_seq(seq_inner))
+                                        idx = next_i
+                                        continue
                                 while idx < n:
                                     sln = clean_lines[idx]
                                     if not sln.strip():
@@ -666,7 +821,9 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                                         continue
                                     s_ind = len(sln[: len(sln) - len(sln.lstrip())].expandtabs(2))
                                     s_str = sln.strip()
-                                    if s_ind < p_ind or (s_ind == p_ind and not (s_str == "-" or s_str.startswith(("- ", "-\t")))):
+                                    if s_ind < p_ind or (
+                                        s_ind == p_ind and not (s_str == "-" or s_str.startswith(("- ", "-\t")))
+                                    ):
                                         break
                                     if s_str == "-" or s_str.startswith(("- ", "-\t")):
                                         v = _strip_yaml_inline_comment_and_quotes(s_str[1:].strip())
@@ -675,11 +832,17 @@ def _extract_on_push_tag_filters(clean_lines: List[str]) -> Tuple[bool, bool, Li
                                         idx += 1
                                     else:
                                         break
-                        return saw_tags, saw_ignore, tag_pats, ignore_pats
+                        if saw_tags and saw_ignore:
+                            return no_match
+                        if saw_tags or saw_ignore:
+                            return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+                        if saw_branches:
+                            return no_match
+                        return unrestricted
                     idx += 1
-                return False, False, [], []
+                return no_match
         idx += 1
-    return False, False, [], []
+    return no_match
 
 
 def _gh_ref_pattern_match(tag: str, pat: str) -> bool:
@@ -749,11 +912,148 @@ def _gh_ref_pattern_match(tag: str, pat: str) -> bool:
     return re.match(rx, tag) is not None
 
 
-def _wf_has_release_creator(wclean: str) -> bool:
-    if re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b)", wclean):
+def _flow_map_has_nonempty_key(flow_inner: str, target_key: str) -> bool:
+    for entry in _split_yaml_top_level(flow_inner, ","):
+        s = entry.strip()
+        if not s:
+            continue
+        m = re.match(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""", s, re.S)
+        if not m:
+            continue
+        k = m.group(1) or m.group(2) or m.group(3) or ""
+        if k == target_key:
+            raw_v = m.group(4).strip()
+            if raw_v in ("", "~", "null"):
+                return False
+            val = _strip_yaml_inline_comment_and_quotes(raw_v)
+            return bool(val and val not in ("~", "null"))
+    return False
+
+
+def _wf_has_release_creator(clean_lines: List[str]) -> bool:
+    wclean = "\n".join(clean_lines)
+    if re.search(
+        r"""(?:^|[\s,{])(?:-\s*)?(?:uses|'uses'|"uses")\s*:\s*['"]?[^'"\s,#}]*(?:softprops/action-gh-release|ncipollo/release-action)\b""",
+        wclean,
+        re.M,
+    ):
         return True
-    if "tauri-apps/tauri-action" in wclean and re.search(r"\b(?:tagName|releaseName|releaseId)\s*:", wclean):
-        return True
+
+    n = len(clean_lines)
+    idx = 0
+    while idx < n:
+        ln = clean_lines[idx]
+        s = ln.strip()
+        if not s:
+            idx += 1
+            continue
+        ind = len(ln[: len(ln) - len(ln.lstrip())].expandtabs(2))
+        m_run = re.match(r"""^(-[ \t]+)?(?:run|'run'|"run")\s*:(.*)$""", s)
+        if m_run:
+            key_ind = ind + (len(m_run.group(1).expandtabs(2)) if m_run.group(1) else 0)
+            run_rest = m_run.group(2).strip()
+            if run_rest not in ("", "|", "|-", "|+", ">", ">-", ">+") and re.search(
+                r"\bgh\s+release\s+create\b", run_rest
+            ):
+                return True
+            j = idx + 1
+            while j < n:
+                rln = clean_lines[j]
+                if not rln.strip():
+                    j += 1
+                    continue
+                r_ind = len(rln[: len(rln) - len(rln.lstrip())].expandtabs(2))
+                if r_ind <= key_ind:
+                    break
+                if re.search(r"\bgh\s+release\s+create\b", rln):
+                    return True
+                j += 1
+        idx += 1
+
+    if "tauri-apps/tauri-action" in wclean:
+        for fm in re.finditer(r"\{[^{}]*tauri-apps/tauri-action[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", wclean, re.S):
+            wm = re.search(r"(?:with|'with'|\"with\")\s*:\s*\{([^{}]*)\}", fm.group(0), re.S)
+            if wm and _flow_map_has_nonempty_key(wm.group(1), "releaseName"):
+                return True
+        idx = 0
+        while idx < n:
+            ln = clean_lines[idx]
+            if not ln.strip():
+                idx += 1
+                continue
+            ind = len(ln[: len(ln) - len(ln.lstrip())].expandtabs(2))
+            stripped = ln.lstrip()
+            if stripped == "-" or stripped.startswith(("- ", "-\t")):
+                step_lines: List[Tuple[int, str]] = []
+                first_after = stripped[1:]
+                first_pad = len(first_after) - len(first_after.lstrip())
+                first_txt = first_after.lstrip()
+                if first_txt:
+                    step_lines.append((ind + 1 + len(first_after[:first_pad].expandtabs(2)), first_txt))
+                j = idx + 1
+                while j < n:
+                    sln = clean_lines[j]
+                    if not sln.strip():
+                        j += 1
+                        continue
+                    s_ind = len(sln[: len(sln) - len(sln.lstrip())].expandtabs(2))
+                    if s_ind <= ind:
+                        break
+                    step_lines.append((s_ind, sln.strip()))
+                    j += 1
+                if step_lines:
+                    key_ind = step_lines[0][0]
+                    is_tauri = False
+                    has_rel_name = False
+                    k = 0
+                    while k < len(step_lines):
+                        k_ind, k_txt = step_lines[k]
+                        if k_ind == key_ind:
+                            mu = re.match(r"""^(?:uses|'uses'|"uses")\s*:(.*)$""", k_txt)
+                            if mu and "tauri-apps/tauri-action" in mu.group(1):
+                                is_tauri = True
+                            mw = re.match(r"""^(?:with|'with'|"with")\s*:(.*)$""", k_txt)
+                            if mw:
+                                w_rest = mw.group(1).strip()
+                                if w_rest.startswith("{"):
+                                    raw_w = [w_rest] + [x[1] for x in step_lines[k + 1 :] if x[0] > key_ind]
+                                    w_inner, _ = _consume_balanced_yaml_flow(raw_w, 0, w_rest, "{", "}")
+                                    if w_inner is not None and _flow_map_has_nonempty_key(w_inner, "releaseName"):
+                                        has_rel_name = True
+                                elif not w_rest:
+                                    w_child_ind: Optional[int] = None
+                                    wk = k + 1
+                                    while wk < len(step_lines) and step_lines[wk][0] > key_ind:
+                                        wc_ind, wc_txt = step_lines[wk]
+                                        if w_child_ind is None:
+                                            if wc_txt.startswith("{"):
+                                                raw_w2 = [x[1] for x in step_lines[wk:] if x[0] > key_ind]
+                                                w_in2, _ = _consume_balanced_yaml_flow(raw_w2, 0, wc_txt, "{", "}")
+                                                if w_in2 is not None and _flow_map_has_nonempty_key(w_in2, "releaseName"):
+                                                    has_rel_name = True
+                                                break
+                                            w_child_ind = wc_ind
+                                        if wc_ind == w_child_ind:
+                                            mrn = re.match(
+                                                r"""^(?:releaseName|'releaseName'|"releaseName")\s*:(.*)$""",
+                                                wc_txt,
+                                            )
+                                            if mrn:
+                                                rn_rest = mrn.group(1).strip()
+                                                if rn_rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                                                    if wk + 1 < len(step_lines) and step_lines[wk + 1][0] > w_child_ind:
+                                                        has_rel_name = True
+                                                elif rn_rest not in ("", "~", "null"):
+                                                    rn_v = _strip_yaml_inline_comment_and_quotes(rn_rest)
+                                                    if rn_v and rn_v not in ("~", "null"):
+                                                        has_rel_name = True
+                                        wk += 1
+                        k += 1
+                    if is_tauri and has_rel_name:
+                        return True
+                idx = j
+                continue
+            idx += 1
     return False
 
 
@@ -762,31 +1062,52 @@ def workflow_creates_semver_release(
     target_tags: Optional[Tuple[str, ...]] = None,
 ) -> bool:
     clean_lines = [_strip_yaml_line_comment(ln) for ln in wtxt.splitlines() if not ln.lstrip().startswith("#")]
-    wclean = "\n".join(clean_lines)
-    if not _wf_has_release_creator(wclean):
-        return False
-    if not re.search(r"\btags(?:-ignore)?\s*:", wclean):
+    if not _wf_has_release_creator(clean_lines):
         return False
 
-    saw_tags, saw_ignore, tag_pats, ignore_pats = _extract_on_push_tag_filters(clean_lines)
+    can_run_on_tags, unrestricted_push, saw_tags, saw_ignore, tag_pats, ignore_pats = _extract_on_push_tag_filters(
+        clean_lines
+    )
+    if not can_run_on_tags:
+        return False
+    if unrestricted_push:
+        return True
     if not saw_tags and not saw_ignore:
         return False
 
-    def _norm_ref_pat(p: str) -> str:
-        return p[10:] if p.startswith("refs/tags/") else p
+    def _norm_caller_tag(t: str) -> str:
+        return t[10:] if t.startswith("refs/tags/") else t
 
     if target_tags is None:
         probe_list = [
             "v0.1.0",
+            "v0.1.0-alpha.1",
+            "v0.1.0-beta.1",
             "v0.1.0-rc.1",
             "v1.0.0",
+            "v1.0.0-alpha.1",
+            "v1.0.0-beta.1",
             "v1.0.0-rc.1",
             "v2.0.0",
+            "v2.0.0-alpha.1",
+            "v2.0.0-beta.1",
             "v2.0.0-rc.1",
             "v3.0.0",
         ]
         seen_nums: List[int] = []
         for raw_pat in tag_pats + ignore_pats:
+            for sv in re.findall(
+                r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)\.(?:0|[1-9][0-9]*))?",
+                raw_pat,
+            ):
+                norm_sv = sv if sv.startswith("v") else f"v{sv}"
+                if norm_sv not in probe_list:
+                    probe_list.append(norm_sv)
+                base_sv = norm_sv.split("-", 1)[0]
+                for pre_sfx in ("", "-alpha.1", "-beta.1", "-rc.1"):
+                    cand_sv = f"{base_sv}{pre_sfx}"
+                    if cand_sv not in probe_list:
+                        probe_list.append(cand_sv)
             for d_str in re.findall(r"\d+", raw_pat):
                 try:
                     num = int(d_str)
@@ -797,29 +1118,35 @@ def workflow_creates_semver_release(
                     if len(seen_nums) >= 12:
                         break
         for num in seen_nums:
-            for cand in (f"v{num}.0.0", f"v{num}.0.0-rc.1", f"v{num + 1}.0.0"):
+            for cand in (
+                f"v{num}.0.0",
+                f"v{num}.0.0-alpha.1",
+                f"v{num}.0.0-beta.1",
+                f"v{num}.0.0-rc.1",
+                f"v{num + 1}.0.0",
+            ):
                 if cand not in probe_list:
                     probe_list.append(cand)
         effective_tags: Tuple[str, ...] = tuple(probe_list)
     else:
-        effective_tags = tuple(_norm_ref_pat(t) for t in target_tags if t)
+        effective_tags = tuple(_norm_caller_tag(t) for t in target_tags if t)
 
     for t in effective_tags:
         if saw_tags:
             if not tag_pats:
-                matched = True
+                matched = False
             else:
                 matched = False
                 for raw_p in tag_pats:
                     neg = raw_p.startswith("!")
-                    pat = _norm_ref_pat(raw_p[1:] if neg else raw_p)
+                    pat = raw_p[1:] if neg else raw_p
                     if not pat:
                         continue
                     if _gh_ref_pattern_match(t, pat):
                         matched = not neg
         else:
             matched = True
-        if matched and any(_gh_ref_pattern_match(t, _norm_ref_pat(ig.lstrip("!"))) for ig in ignore_pats if ig):
+        if matched and any(_gh_ref_pattern_match(t, ig) for ig in ignore_pats if ig):
             matched = False
         if matched:
             return True
@@ -975,7 +1302,7 @@ def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
     if last_gov_idx == -1 or last_gov_idx + 1 >= len(parts):
         return None
     tail = "".join(parts[last_gov_idx + 1 :]).rstrip() + "\n"
-    if "Gate 5" not in tail or "<Initializer Agent" in tail:
+    if "Gate 5" not in tail or re.search(r"<Initializer Agent [^>\n]*>", tail):
         return None
     return tail
 
@@ -1298,14 +1625,21 @@ def detect_version_manifests(target_root: pathlib.Path) -> List[str]:
         "src-tauri/tauri.conf.json",
         "pyproject.toml",
     ):
-        if (target_root / rel).is_file():
+        if is_safe_repo_file(target_root, target_root / rel):
             manifests.append(rel)
     tauri_dir = target_root / "src-tauri"
-    if tauri_dir.is_dir():
-        for p in sorted(tauri_dir.glob("tauri.*.conf.json")):
-            rel_p = f"src-tauri/{p.name}"
-            if rel_p not in manifests:
-                manifests.append(rel_p)
+    if is_safe_repo_dir(target_root, tauri_dir):
+        try:
+            entries = sorted(os.listdir(tauri_dir))
+        except OSError:
+            entries = []
+        for fname in entries:
+            if fname.startswith("tauri.") and fname.endswith(".conf.json") and fname != "tauri.conf.json":
+                cand = tauri_dir / fname
+                if is_safe_repo_file(target_root, cand):
+                    rel_p = f"src-tauri/{fname}"
+                    if rel_p not in manifests:
+                        manifests.append(rel_p)
     return manifests
 
 
@@ -1398,10 +1732,12 @@ def _normalize_inspect_tag(raw_tag: str) -> str:
         return ""
     if cleaned.startswith("refs/tags/"):
         cleaned = cleaned[10:]
-    if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", cleaned):
+    if re.match(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:rc|alpha|beta)\.(?:0|[1-9][0-9]*))?$", cleaned):
         cleaned = "v" + cleaned
-    if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", cleaned):
-        raise ValueError(f"Invalid --tag {raw_tag!r}: expected SemVer tag vX.Y.Z")
+    if not STRICT_RELEASE_TAG_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid --tag {raw_tag!r}: expected strict SemVer release tag vX.Y.Z or vX.Y.Z-(rc|alpha|beta).N"
+        )
     return cleaned
 
 
@@ -1418,7 +1754,7 @@ def inspect_target(
     orca_cfg_p = target_root / "orca.yaml"
     resolved_flavor = flavor_arg
     if resolved_flavor == "auto":
-        resolved_flavor = "orca" if (not orca_cfg_p.is_symlink() and orca_cfg_p.is_file()) else "cli"
+        resolved_flavor = "orca" if is_safe_repo_file(target_root, orca_cfg_p) else "cli"
 
     pb_path = bundle_root / (ORCA_PLAYBOOK_NAME if resolved_flavor == "orca" else CLI_PLAYBOOK_NAME)
     pb_text = pb_path.read_text(encoding="utf-8")
@@ -1427,7 +1763,7 @@ def inspect_target(
     remote_owner, repo_name = detect_github_remote(target_root, is_git)
     co_path = target_root / ".github" / "CODEOWNERS"
     co_owner = ""
-    if not co_path.is_symlink() and co_path.is_file():
+    if is_safe_repo_file(target_root, co_path):
         co_owner = detect_existing_codeowners_owner(co_path.read_text(encoding="utf-8", errors="replace"))
     owner = co_owner or remote_owner
 
@@ -1445,7 +1781,10 @@ def inspect_target(
     existing_verify_cmd_err: Optional[str] = None
     existing_peer_cmd: Optional[str] = None
     existing_peer_cmd_err: Optional[str] = None
-    if lpr_path.is_symlink():
+    if has_symlink_dir_escape(target_root, lpr_path):
+        installed_ver = "legacy-installed"
+        existing_verify_cmd_err = f"Refusing to traverse symlinked directory escaping target root for {lpr_path}"
+    elif lpr_path.is_symlink():
         installed_ver = "legacy-installed"
         existing_verify_cmd_err = f"Refusing to read symlinked {lpr_path}"
     elif lpr_path.is_file():
@@ -1460,7 +1799,11 @@ def inspect_target(
                 if "\x00" in raw_lpr_v or "\r" in raw_lpr_v or "\n" in raw_lpr_v or not _LPR_VERIFY_LINE_RE.fullmatch(raw_lpr_v):
                     existing_verify_cmd_err = "DEFAULT_VERIFY_CMD is non-canonical or contains unescaped shell expansions"
                 else:
-                    existing_verify_cmd = val_lpr_v
+                    v_syn_err = check_bash_command_syntax_err(val_lpr_v or "", "DEFAULT_VERIFY_CMD")
+                    if v_syn_err is not None:
+                        existing_verify_cmd_err = v_syn_err
+                    else:
+                        existing_verify_cmd = val_lpr_v
             raw_lpr_p, val_lpr_p, err_lpr_p = inspect_bash_var_assignments(lpr_txt, "DEFAULT_PEER_CMD", allow_empty=True)
             if err_lpr_p is not None:
                 existing_peer_cmd_err = err_lpr_p
@@ -1480,7 +1823,10 @@ def inspect_target(
     rpf_peer_cmd_err: Optional[str] = None
     existing_release_asset_publisher: Optional[str] = None
     existing_release_asset_publisher_err: Optional[str] = None
-    if rpf_path.is_symlink():
+    if has_symlink_dir_escape(target_root, rpf_path):
+        existing_release_build_cmd_err = f"Refusing to traverse symlinked directory escaping target root for {rpf_path}"
+        existing_release_asset_publisher_err = existing_release_build_cmd_err
+    elif rpf_path.is_symlink():
         existing_release_build_cmd_err = f"Refusing to read symlinked {rpf_path}"
         existing_release_asset_publisher_err = f"Refusing to read symlinked {rpf_path}"
     elif rpf_path.is_file():
@@ -1497,7 +1843,11 @@ def inspect_target(
                         "DEFAULT_RELEASE_BUILD_CMD is non-canonical or contains unescaped shell expansions"
                     )
                 else:
-                    existing_release_build_cmd = val_rpf_rb
+                    rb_syn_err = check_bash_command_syntax_err(val_rpf_rb or "", "DEFAULT_RELEASE_BUILD_CMD")
+                    if rb_syn_err is not None:
+                        existing_release_build_cmd_err = rb_syn_err
+                    else:
+                        existing_release_build_cmd = val_rpf_rb
             raw_rpf_p, val_rpf_p, err_rpf_p = inspect_bash_var_assignments(rpf_txt, "DEFAULT_PEER_CMD", allow_empty=True)
             if err_rpf_p is not None:
                 rpf_peer_cmd_err = err_rpf_p
@@ -1513,12 +1863,12 @@ def inspect_target(
             existing_release_asset_publisher_err = rpf_utf8_err or f"Failed to decode {rpf_path}"
 
     existing_gate5_block: Optional[str] = None
-    if not gate_path.is_symlink() and gate_path.is_file():
+    if is_safe_repo_file(target_root, gate_path):
         existing_gate5_block = extract_existing_gate5_block(
             gate_path.read_text(encoding="utf-8", errors="replace")
         )
 
-    if lpr_path.is_symlink() or lpr_path.is_file():
+    if (not has_symlink_dir_escape(target_root, lpr_path)) and (lpr_path.is_symlink() or lpr_path.is_file()):
         mode = "hot-upgrade"
     elif is_git and rc_hd == 0:
         mode = "legacy"
@@ -1528,12 +1878,18 @@ def inspect_target(
     raw_suggested_verify, raw_suggested_rb = infer_project_commands(target_root)
     suggested_verify = raw_suggested_verify or "true"
     suggested_release_build = raw_suggested_rb or "true"
+    eff_v_resolved, _, eff_rb_resolved = resolve_effective_commands(
+        str(existing_verify_cmd or ""),
+        str(existing_release_build_cmd or ""),
+        raw_suggested_verify,
+        raw_suggested_rb,
+    )
 
     agents_path = target_root / "AGENTS.md"
     claude_path = target_root / "CLAUDE.md"
     agents_txt = (
         agents_path.read_text(encoding="utf-8", errors="replace")
-        if (not agents_path.is_symlink() and agents_path.is_file())
+        if is_safe_repo_file(target_root, agents_path)
         else ""
     )
     has_solutions_3 = all(
@@ -1546,13 +1902,20 @@ def inspect_target(
     ci_release_files: List[str] = []
     wf_dir = target_root / ".github" / "workflows"
     probe_arg: Optional[Tuple[str, ...]] = (norm_tag,) if norm_tag else None
-    if not wf_dir.is_symlink() and wf_dir.is_dir():
-        for wf in sorted(wf_dir.glob("*.y*ml")):
-            if wf.name == "agent-pr-gate.yml" or wf.is_symlink() or not wf.is_file():
+    if is_safe_repo_dir(target_root, wf_dir):
+        try:
+            wf_entries = sorted(os.listdir(wf_dir))
+        except OSError:
+            wf_entries = []
+        for wf_name in wf_entries:
+            if wf_name.startswith(".") or wf_name == "agent-pr-gate.yml" or not (wf_name.endswith(".yml") or wf_name.endswith(".yaml")):
+                continue
+            wf = wf_dir / wf_name
+            if not is_safe_repo_file(target_root, wf):
                 continue
             wtxt = wf.read_text(encoding="utf-8", errors="replace")
             if workflow_creates_semver_release(wtxt, target_tags=probe_arg):
-                ci_release_files.append(f".github/workflows/{wf.name}")
+                ci_release_files.append(f".github/workflows/{wf_name}")
 
     ci_creates_rel = len(ci_release_files) > 0
     existing_pub = (existing_release_asset_publisher or "").strip()
@@ -1600,23 +1963,23 @@ def inspect_target(
             "inferred_release_build_cmd": raw_suggested_rb,
             "suggested_verify_cmd": suggested_verify,
             "suggested_release_build_cmd": suggested_release_build,
-            "effective_verify_cmd": "<invalid-repo-config>" if existing_verify_cmd_err else (existing_verify_cmd or suggested_verify),
+            "effective_verify_cmd": "<invalid-repo-config>" if existing_verify_cmd_err else eff_v_resolved,
             "effective_release_build_cmd": (
-                "<invalid-repo-config>" if existing_release_build_cmd_err else (existing_release_build_cmd or suggested_release_build)
+                "<invalid-repo-config>" if existing_release_build_cmd_err else eff_rb_resolved
             ),
         },
         "governance_files": {
-            "exists_agents_md": not agents_path.is_symlink() and agents_path.is_file(),
+            "exists_agents_md": is_safe_repo_file(target_root, agents_path),
             "agents_md_lines": len(agents_txt.splitlines()) if agents_txt else 0,
             "agents_has_solutions_3_elements": has_solutions_3,
             "agents_has_hardcoded_version": has_hardcoded_ver,
-            "exists_claude_md": not claude_path.is_symlink() and claude_path.is_file(),
-            "exists_project_context": (target_root / "docs" / "PROJECT_CONTEXT.md").is_file(),
-            "exists_golden_journeys": (target_root / "docs" / "GOLDEN_JOURNEYS.md").is_file(),
-            "exists_contract_paths": (target_root / ".contract-paths").is_file(),
-            "exists_wt_toml": not (target_root / ".config" / "wt.toml").is_symlink() and (target_root / ".config" / "wt.toml").is_file(),
-            "exists_orca_yaml": not orca_cfg_p.is_symlink() and orca_cfg_p.is_file(),
-            "exists_codeowners": not co_path.is_symlink() and co_path.is_file(),
+            "exists_claude_md": is_safe_repo_file(target_root, claude_path),
+            "exists_project_context": is_safe_repo_file(target_root, target_root / "docs" / "PROJECT_CONTEXT.md"),
+            "exists_golden_journeys": is_safe_repo_file(target_root, target_root / "docs" / "GOLDEN_JOURNEYS.md"),
+            "exists_contract_paths": is_safe_repo_file(target_root, target_root / ".contract-paths"),
+            "exists_wt_toml": is_safe_repo_file(target_root, target_root / ".config" / "wt.toml"),
+            "exists_orca_yaml": is_safe_repo_file(target_root, orca_cfg_p),
+            "exists_codeowners": is_safe_repo_file(target_root, co_path),
         },
         "version_manifests": detect_version_manifests(target_root),
         "ci_creates_release": ci_creates_rel,
@@ -1718,22 +2081,6 @@ def merge_codeowners_idempotent(existing_text: str, tpl_raw: str, formatted_owne
     return base + "\n" + "\n".join(appended) + "\n"
 
 
-def ensure_no_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> None:
-    root_res = target_root.resolve()
-    rel = path.relative_to(target_root)
-    cur = target_root
-    for part in rel.parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            resolved_dir = cur.resolve()
-            if resolved_dir != root_res and root_res not in resolved_dir.parents:
-                raise ValueError(
-                    f"Refusing to write through symlinked directory escaping target root: {cur} -> {resolved_dir}"
-                )
-            if not cur.exists():
-                raise ValueError(f"Refusing to traverse broken symlink directory: {cur}")
-
-
 def preflight_write_destination(target_root: pathlib.Path, path: pathlib.Path) -> None:
     ensure_no_symlink_dir_escape(target_root, path)
     rel = path.relative_to(target_root)
@@ -1785,16 +2132,6 @@ def format_yaml_run_lines(cmd_block: str, indent: int = 10) -> str:
     pad = " " * indent
     lines = [f"{pad}{ln}" if ln.strip() else "" for ln in cmd_block.splitlines()]
     return "\n".join(lines) if lines else f"{pad}true"
-
-
-def validate_bash_command_syntax(cmd: str, label: str) -> None:
-    if not cmd.strip():
-        return
-    bash_bin = shutil.which("bash") or "/bin/bash"
-    clean_cmd = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", cmd)
-    r = subprocess.run([bash_bin, "-n"], input=clean_cmd + "\n", text=True, capture_output=True, check=False)
-    if r.returncode != 0:
-        raise ValueError(f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}")
 
 
 def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
@@ -1888,16 +2225,15 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     inferred_v = str(cmds.get("inferred_verify_cmd") or "")
     inferred_rb = str(cmds.get("inferred_release_build_cmd") or "")
 
-    verify_cmd = str(args.verify_cmd or existing_v or args.full_verify_cmd or inferred_v or "true")
-    full_verify_cmd = str(args.full_verify_cmd or args.verify_cmd or existing_v or inferred_v or "true")
-    if args.release_build_cmd is not None:
-        release_build_cmd = str(args.release_build_cmd)
-    elif existing_rb:
-        release_build_cmd = existing_rb
-    elif (args.full_verify_cmd is not None or args.verify_cmd is not None) and not inferred_rb:
-        release_build_cmd = full_verify_cmd
-    else:
-        release_build_cmd = inferred_rb or full_verify_cmd
+    verify_cmd, full_verify_cmd, release_build_cmd = resolve_effective_commands(
+        existing_v,
+        existing_rb,
+        inferred_v,
+        inferred_rb,
+        arg_v=args.verify_cmd,
+        arg_fv=args.full_verify_cmd,
+        arg_rb=args.release_build_cmd,
+    )
 
     actions: List[Dict[str, str]] = []
     pending_writes: List[Tuple[pathlib.Path, str, bool]] = []
@@ -1908,6 +2244,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 2.2 .worktreeinclude & .gitignore
     sec22 = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.2 ")
     wti_path = target_root / ".worktreeinclude"
+    ensure_no_symlink_dir_escape(target_root, wti_path)
     wti_existing = (
         wti_path.read_text(encoding="utf-8", errors="replace")
         if (not wti_path.is_symlink() and wti_path.is_file())
@@ -1916,6 +2253,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     record(wti_path, merge_lines_idempotent(wti_existing, sec22[0]))
 
     gi_path = target_root / ".gitignore"
+    ensure_no_symlink_dir_escape(target_root, gi_path)
     gi_existing = (
         gi_path.read_text(encoding="utf-8", errors="replace")
         if (not gi_path.is_symlink() and gi_path.is_file())
@@ -1927,6 +2265,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     sec23 = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.3 ")[0]
     if flavor == "cli":
         ws_cfg_path = target_root / ".config" / "wt.toml"
+        ensure_no_symlink_dir_escape(target_root, ws_cfg_path)
         if not ws_cfg_path.is_symlink() and ws_cfg_path.is_file() and not args.overwrite_workspace_config:
             actions.append({"file": str(ws_cfg_path), "status": "preserved"})
         else:
@@ -1938,6 +2277,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             record(ws_cfg_path, rendered_wt)
     else:
         ws_cfg_path = target_root / "orca.yaml"
+        ensure_no_symlink_dir_escape(target_root, ws_cfg_path)
         if not ws_cfg_path.is_symlink() and ws_cfg_path.is_file() and not args.overwrite_workspace_config:
             actions.append({"file": str(ws_cfg_path), "status": "preserved"})
         else:
@@ -1946,9 +2286,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 2.4 scripts/local-peer-review.sh (losslessly preserve existing DEFAULT_VERIFY_CMD & active DEFAULT_PEER_CMD)
     lpr_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.4 ")[0]
     lpr_path = target_root / "scripts" / "local-peer-review.sh"
+    ensure_no_symlink_dir_escape(target_root, lpr_path)
     if lpr_path.is_symlink():
         raise ValueError(f"Refusing to read symlinked {lpr_path}; replace with a regular file before upgrading")
     raw_v_line: Optional[str] = None
+    raw_v_val: Optional[str] = None
     raw_v_err: Optional[str] = None
     raw_p_line: Optional[str] = None
     raw_p_val: Optional[str] = None
@@ -1957,7 +2299,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         old_lpr, lpr_decode_err = read_strict_utf8_script(lpr_path)
         if lpr_decode_err or old_lpr is None:
             raise ValueError(lpr_decode_err or f"Failed to decode {lpr_path}")
-        raw_v_line, _, raw_v_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_VERIFY_CMD", allow_empty=False)
+        raw_v_line, raw_v_val, raw_v_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_VERIFY_CMD", allow_empty=False)
         raw_p_line, raw_p_val, raw_p_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_PEER_CMD", allow_empty=True)
 
     if args.verify_cmd is not None:
@@ -1973,6 +2315,9 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 f"Existing DEFAULT_VERIFY_CMD in {lpr_path} is non-canonical or contains unescaped shell expansions; "
                 "pass --verify-cmd <cmd> to replace it safely"
             )
+        v_syn_err = check_bash_command_syntax_err(raw_v_val or "", "existing DEFAULT_VERIFY_CMD")
+        if v_syn_err is not None:
+            raise ValueError(f"{v_syn_err} (in {lpr_path}); pass --verify-cmd <cmd> to replace it safely")
         new_v_line = raw_v_line
     else:
         new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
@@ -1994,9 +2339,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD, DEFAULT_RELEASE_ASSET_PUBLISHER & active DEFAULT_PEER_CMD)
     rpf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.5 ")[0]
     rpf_path = target_root / "scripts" / "release-preflight.sh"
+    ensure_no_symlink_dir_escape(target_root, rpf_path)
     if rpf_path.is_symlink():
         raise ValueError(f"Refusing to read symlinked {rpf_path}; replace with a regular file before upgrading")
     raw_rb_line: Optional[str] = None
+    raw_rb_val: Optional[str] = None
     raw_rb_err: Optional[str] = None
     raw_ap_line: Optional[str] = None
     raw_ap_val: Optional[str] = None
@@ -2008,7 +2355,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         old_rpf_opt, rpf_decode_err = read_strict_utf8_script(rpf_path)
         if rpf_decode_err or old_rpf_opt is None:
             raise ValueError(rpf_decode_err or f"Failed to decode {rpf_path}")
-        raw_rb_line, _, raw_rb_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False)
+        raw_rb_line, raw_rb_val, raw_rb_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False)
         raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf_opt, bundle_root=bundle_root)
         raw_rp_line, raw_rp_val, raw_rp_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_PEER_CMD", allow_empty=True)
 
@@ -2025,6 +2372,9 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
                 "pass --release-build-cmd <cmd> to replace it safely"
             )
+        rb_syn_err = check_bash_command_syntax_err(raw_rb_val or "", "existing DEFAULT_RELEASE_BUILD_CMD")
+        if rb_syn_err is not None:
+            raise ValueError(f"{rb_syn_err} (in {rpf_path}); pass --release-build-cmd <cmd> to replace it safely")
         new_rb_line = raw_rb_line
     else:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
@@ -2079,10 +2429,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 3.5 docs/solutions/.gitkeep (only when docs/solutions has no files yet) & docs/agent-playbooks/01..05
     sol_dir = target_root / "docs" / "solutions"
     gitkeep = sol_dir / ".gitkeep"
+    ensure_no_symlink_dir_escape(target_root, gitkeep)
     has_existing_solutions = (
         not sol_dir.is_symlink()
         and sol_dir.is_dir()
-        and any(not p.is_symlink() and p.is_file() for p in sol_dir.rglob("*"))
+        and any(is_safe_repo_file(target_root, p) for p in sol_dir.rglob("*"))
     )
     if not has_existing_solutions:
         record(gitkeep, "")
@@ -2105,12 +2456,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     record(target_root / ".github" / "PULL_REQUEST_TEMPLATE.md", sec41[0])
 
     rel_yml_path = target_root / ".github" / "release.yml"
+    ensure_no_symlink_dir_escape(target_root, rel_yml_path)
     if not rel_yml_path.is_symlink() and rel_yml_path.is_file() and not args.overwrite_release_yml:
         actions.append({"file": str(rel_yml_path), "status": "preserved"})
     else:
         record(rel_yml_path, sec41[1])
 
     co_path = target_root / ".github" / "CODEOWNERS"
+    ensure_no_symlink_dir_escape(target_root, co_path)
     co_existing = (
         co_path.read_text(encoding="utf-8", errors="replace")
         if (not co_path.is_symlink() and co_path.is_file())
@@ -2122,6 +2475,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block on hot-upgrade)
     wf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
     wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
+    ensure_no_symlink_dir_escape(target_root, wf_path)
     existing_g5: Optional[str] = None
     if not wf_path.is_symlink() and wf_path.is_file():
         existing_g5 = extract_existing_gate5_block(wf_path.read_text(encoding="utf-8", errors="replace"))
@@ -2200,8 +2554,8 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 for part in rel_parts:
                     cur_d = cur_d / part
                     if not cur_d.exists() and not cur_d.is_symlink():
-                        cur_d.mkdir(parents=False, exist_ok=False)
                         created_dirs.append(cur_d)
+                        cur_d.mkdir(parents=False, exist_ok=False)
 
                 tmp_new = dst.parent / f".yh-wf-new-{pid_tag}-{idx}-{dst.name}"
                 if tmp_new.is_symlink() or tmp_new.exists():
@@ -2213,11 +2567,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                     written = 0
                     while written < len(mv):
                         written += os.write(fd, mv[written:])
+                    if preserved_mode is not None:
+                        os.fchmod(fd, preserved_mode)
                 finally:
                     os.close(fd)
-                if preserved_mode is not None:
-                    os.chmod(tmp_new, preserved_mode)
-                elif executable:
+                if preserved_mode is None and executable:
                     cur_m = stat.S_IMODE(tmp_new.stat().st_mode)
                     os.chmod(tmp_new, cur_m | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                 write_plan.append((dst, "updated" if existed else "created", tmp_new, existed, None))
@@ -2245,6 +2599,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                         cfg_mode = stat.S_IMODE(git_cfg_path.stat().st_mode)
                         cfd = os.open(str(git_cfg_bak), os.O_WRONLY | os.O_CREAT | os.O_EXCL, cfg_mode)
                         try:
+                            os.fchmod(cfd, cfg_mode)
                             cmv = memoryview(cfg_bytes)
                             cw = 0
                             while cw < len(cmv):
@@ -2255,16 +2610,16 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             for idx, (dst, status_str, tmp_new, existed, chmod_delta) in enumerate(write_plan):
                 if tmp_new is None:
                     if chmod_delta is not None:
-                        dst.chmod(chmod_delta[1])
                         chmod_applied.append((dst, chmod_delta[0]))
+                        dst.chmod(chmod_delta[1])
                     actions.append({"file": str(dst), "status": status_str})
                     continue
                 if existed and (dst.is_symlink() or dst.exists()):
                     bak_p = dst.parent / f".yh-wf-bak-{pid_tag}-{idx}-{dst.name}"
                     if bak_p.is_symlink() or bak_p.exists():
                         bak_p.unlink()
-                    os.replace(dst, bak_p)
                     swapped_files.append((dst, bak_p))
+                    os.replace(dst, bak_p)
                 else:
                     swapped_files.append((dst, None))
                 os.replace(tmp_new, dst)
@@ -2280,15 +2635,21 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                         raise RuntimeError(f"Failed to set git config {gk}={gv}")
         except BaseException as exc:
             rollback_errors: List[str] = []
+            git_cfg_cleanup_ok = not git_cfg_mutated
             if git_cfg_mutated and git_cfg_path is not None:
                 try:
                     if git_cfg_existed and git_cfg_bak is not None and git_cfg_bak.exists():
                         os.replace(git_cfg_bak, git_cfg_path)
+                        git_cfg_cleanup_ok = True
                     elif not git_cfg_existed and (git_cfg_path.is_symlink() or git_cfg_path.exists()):
                         git_cfg_path.unlink()
+                        git_cfg_cleanup_ok = True
+                    elif not git_cfg_existed:
+                        git_cfg_cleanup_ok = True
                 except OSError as rb_err:
-                    rollback_errors.append(f"git config rollback ({git_cfg_path}): {rb_err}")
-            if git_cfg_bak is not None:
+                    bak_note = f" (backup retained at {git_cfg_bak})" if git_cfg_bak is not None else ""
+                    rollback_errors.append(f"git config rollback ({git_cfg_path}): {rb_err}{bak_note}")
+            if git_cfg_cleanup_ok and git_cfg_bak is not None:
                 try:
                     if git_cfg_bak.is_symlink() or git_cfg_bak.exists():
                         git_cfg_bak.unlink()
@@ -2302,7 +2663,8 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             for s_dst, s_bak in reversed(swapped_files):
                 try:
                     if s_bak is not None:
-                        os.replace(s_bak, s_dst)
+                        if s_bak.is_symlink() or s_bak.exists():
+                            os.replace(s_bak, s_dst)
                     elif s_dst.is_symlink() or s_dst.exists():
                         s_dst.unlink()
                 except OSError as rb_err:
@@ -2315,7 +2677,8 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                     pass
             for cd in reversed(created_dirs):
                 try:
-                    cd.rmdir()
+                    if not cd.is_symlink() and cd.is_dir():
+                        cd.rmdir()
                 except OSError:
                     pass
             if rollback_errors:

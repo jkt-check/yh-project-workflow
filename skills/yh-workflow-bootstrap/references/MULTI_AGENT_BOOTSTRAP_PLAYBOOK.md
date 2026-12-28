@@ -1627,9 +1627,17 @@ run_deterministic_preflight() {
     echo "[Preflight] 未配置 LOCAL_VERIFY_CMD，跳过本地预检。"
     return 0
   fi
+  if [[ -z "${VERIFY_CMD//[[:space:]]/}" ]]; then
+    echo "ERROR: LOCAL_VERIFY_CMD / DEFAULT_VERIFY_CMD 不能仅包含空白字符！" >&2
+    exit 1
+  fi
   echo "[Preflight] 先跑本地确定性门禁（零 Token 消耗拦截编译/类型/单测错误）: $VERIFY_CMD"
   local pre_rc=0
-  ( CI="${CI:-true}" eval "$VERIFY_CMD" < /dev/null ) || pre_rc=$?
+  if CI="${CI:-true}" bash -e -o pipefail -c "$VERIFY_CMD" < /dev/null; then
+    pre_rc=0
+  else
+    pre_rc=$?
+  fi
   if (( pre_rc != 0 )); then
     echo "ERROR: 本地确定性预检未通过 (exit=${pre_rc})！请先修复编译/类型/单测错误并提交后再发起本地封账评审（本轮未消耗评审轮次）。" >&2
     exit 1
@@ -4245,6 +4253,40 @@ if [[ "$SUBCMD" != "help" && "$SUBCMD" != "-h" && "$SUBCMD" != "--help" ]]; then
   validate_reviewer_settings || exit 1
 fi
 
+compute_qa_matrix_seal() {
+  local qa_d="$1"
+  python3 -c '
+import hashlib, os, sys
+qd = sys.argv[1]
+h = hashlib.sha256()
+for fn in ("scope.json", "build.json", "matrix.json"):
+    p = os.path.join(qd, fn)
+    if os.path.isfile(p) and not os.path.islink(p):
+        with open(p, "rb") as fh:
+            h.update(fn.encode("utf-8") + b"\0" + fh.read() + b"\0")
+ev_d = os.path.join(qd, "evidence")
+if os.path.isdir(ev_d) and not os.path.islink(ev_d):
+    for fn in sorted(os.listdir(ev_d)):
+        ep = os.path.join(ev_d, fn)
+        if os.path.isfile(ep) and not os.path.islink(ep):
+            with open(ep, "rb") as ef:
+                h.update(b"ev:" + fn.encode("utf-8") + b"\0" + ef.read() + b"\0")
+print(h.hexdigest())
+' "$qa_d"
+}
+
+qa_approved_is_fresh() {
+  local qa_d="$1"
+  local expected_sha="$2"
+  [[ -f "${qa_d}/QA_APPROVED" && ! -L "${qa_d}/QA_APPROVED" ]] || return 1
+  [[ "$(cat "${qa_d}/QA_APPROVED")" == "$expected_sha" ]] || return 1
+  if [[ -e "${qa_d}/QA_APPROVED_SEAL" || -L "${qa_d}/QA_APPROVED_SEAL" ]]; then
+    [[ -f "${qa_d}/QA_APPROVED_SEAL" && ! -L "${qa_d}/QA_APPROVED_SEAL" ]] || return 1
+    [[ "$(cat "${qa_d}/QA_APPROVED_SEAL")" == "$(compute_qa_matrix_seal "$qa_d")" ]] || return 1
+  fi
+  return 0
+}
+
 case "$SUBCMD" in
   init-matrix)
     TAG="${2:?用法: scripts/release-preflight.sh init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha]}"
@@ -4535,7 +4577,7 @@ last_tag = diff_base_tag
 if diff_base_tag:
     # Diff refs/tags/<diff_base_tag>^{commit}..head_sha on release/vX.Y.Z: immune to same-named branch ambiguity while excluding concurrent commits on origin/main
     diff_files = subprocess.check_output(
-        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMRD", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
         text=True,
     ).splitlines()
 else:
@@ -4546,7 +4588,7 @@ else:
 
 if last_stable_tag and last_stable_tag != diff_base_tag:
     stable_cycle_diff = subprocess.check_output(
-        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMRD", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
         text=True,
     ).splitlines()
 else:
@@ -4655,11 +4697,11 @@ if target_key[3] == 4 and last_stable_tag and not is_stage_promotion:
             sys.stderr.write("ERROR: 自上个正式标签 %s 以来无任何新增实质代码提交（快照 %s），禁止空发重复版本！\n" % (last_stable_tag, effective_freeze[:7]))
             sys.exit(1)
 
-stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB)")
+stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB|\bunimplemented!\s*\()")
 exposed_stubs = []
 for rel in full_cycle_prod:
     ab = os.path.join(repo_root, rel)
-    if os.path.isfile(ab):
+    if not os.path.islink(ab) and os.path.isfile(ab):
         try:
             with open(ab, "r", encoding="utf-8", errors="ignore") as fh:
                 for idx, line in enumerate(fh, 1):
@@ -4672,12 +4714,27 @@ if exposed_stubs:
     sys.stderr.write("ERROR [R2 半截工程拦截]: 生产代码中检测到未拔除的 Wave-1 临时桩标记: %s\n" % ", ".join(exposed_stubs[:10]))
     sys.exit(1)
 
+def _select_entrypoint_files(prod_list):
+    ep_rx = re.compile(
+        r"((^|/)(main|index|app|server|cli|mod|lib|routes?|router|page|layout)\.[A-Za-z0-9]+$|^src/[^/]+\.[A-Za-z0-9]+$|^src-tauri/src/[^/]+\.rs$|^cmd/[^/]+/[^/]+\.go$|^bin/[^/]+$)",
+        re.I,
+    )
+    matched = [f for f in prod_list if ep_rx.search(f)]
+    if matched:
+        return sorted(matched)
+    if not prod_list:
+        return []
+    min_d = min(f.count("/") for f in prod_list)
+    return sorted([f for f in prod_list if f.count("/") == min_d])[:10]
+
+entrypoint_files = []
 if baseline_mode == "initial_release" and len(changed_prod) > 25:
     baseline_mode = "initial_golden_plus_entrypoints"
+    entrypoint_files = _select_entrypoint_files(changed_prod)
 
 golden_path = os.path.join(repo_root, "docs", "GOLDEN_JOURNEYS.md")
 golden_ids = []
-if os.path.isfile(golden_path):
+if not os.path.islink(golden_path) and os.path.isfile(golden_path):
     with open(golden_path, "r", encoding="utf-8") as gf:
         for line in gf:
             m = re.match(r"^(?:###\s+|[-*]\s+\*\*)(S\d{2,})\b", line.strip())
@@ -4686,9 +4743,10 @@ if os.path.isfile(golden_path):
 
 def discover_tauri_version_confs():
     found = []
+    esc_root = glob.escape(repo_root)
     for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
-        for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
-            if not os.path.isfile(ab):
+        for ab in sorted(glob.glob(os.path.join(esc_root, pat))):
+            if os.path.islink(ab) or not os.path.isfile(ab):
                 continue
             rel = os.path.relpath(ab, repo_root).replace("\\", "/")
             if rel in found:
@@ -4762,14 +4820,14 @@ def _parse_cargo_raw_im(raw_txt):
                 has_p = True
             continue
         if cs == "package":
-            mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
             if mn and not p_nm:
                 p_nm = mn.group(2)
-            mv = re.match(r"""^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            mv = re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
             if mv and p_v is None:
                 p_v = mv.group(2)
         elif cs == "workspace.package":
-            mv = re.match(r"""^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            mv = re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
             if mv and w_v is None:
                 w_v = mv.group(2)
         mls = _step_toml_ml_im(ln, mls)
@@ -4807,9 +4865,9 @@ def _lock_has_local_pkg(lock_rel, pkg_nm):
             cur_nm, has_src = "", False
             continue
         if in_pkg:
-            if re.match(r"^\s*source\s*=", ln):
+            if re.match(r"""^\s*(?:source|"source"|'source')\s*=""", ln):
                 has_src = True
-            mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", ln)
+            mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*["']([^"']+)["']""", ln)
             if mn and not cur_nm:
                 cur_nm = mn.group(1)
     return in_pkg and cur_nm == pkg_nm and not has_src
@@ -4856,9 +4914,17 @@ if os.path.isfile(os.path.join(repo_root, "pyproject.toml")):
 
 tag_policy = os.environ.get("RELEASE_TAG_POLICY", "").strip()
 ci_creates_release = False
-wf_files = sorted(glob.glob(os.path.join(repo_root, ".github", "workflows", "*.yml")) + glob.glob(os.path.join(repo_root, ".github", "workflows", "*.yaml")))
+wf_dir_p = os.path.join(repo_root, ".github", "workflows")
+wf_files = []
+if not os.path.islink(wf_dir_p) and os.path.isdir(wf_dir_p):
+    try:
+        for _wfn in sorted(os.listdir(wf_dir_p)):
+            if not _wfn.startswith(".") and (_wfn.endswith(".yml") or _wfn.endswith(".yaml")):
+                wf_files.append(os.path.join(wf_dir_p, _wfn))
+    except OSError:
+        wf_files = []
 has_controlled_tag_gate = any(
-    os.path.isfile(os.path.join(repo_root, sp))
+    not os.path.islink(os.path.join(repo_root, sp)) and os.path.isfile(os.path.join(repo_root, sp))
     for sp in ("scripts/verify-release-ci.mjs", "scripts/verify-release-ci.js", "scripts/verify-release-ci.sh", "scripts/verify-release-ci.py")
 )
 def _strip_yaml_line_comment(raw_line):
@@ -5023,9 +5089,10 @@ def _consume_balanced_yaml_flow(lines, start_idx, first_rest, open_ch, close_ch)
         idx += 1
     return None, n
 
-def _parse_flow_map_tag_filters(flow_inner):
+def _parse_flow_map_push_filters(flow_inner):
     saw_tags = False
     saw_ignore = False
+    saw_branches = False
     tag_pats = []
     ignore_pats = []
     for entry in _split_yaml_top_level(flow_inner, ","):
@@ -5034,9 +5101,12 @@ def _parse_flow_map_tag_filters(flow_inner):
             continue
         m = re.match(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""", s, re.S)
         if not m:
-            continue
+            return False, False, False, False, [], []
         key = m.group(1) or m.group(2) or m.group(3) or ""
         val_raw = m.group(4).strip()
+        if key in ("branches", "branches-ignore"):
+            saw_branches = True
+            continue
         if key not in ("tags", "tags-ignore"):
             continue
         if key == "tags":
@@ -5048,15 +5118,40 @@ def _parse_flow_map_tag_filters(flow_inner):
         if val_raw.startswith("["):
             inner_seq, _ = _consume_balanced_yaml_flow([val_raw], 0, val_raw, "[", "]")
             if inner_seq is None:
-                return False, False, [], [], False
+                return False, False, False, False, [], []
             dest.extend(_split_yaml_flow(inner_seq))
-        elif val_raw:
+        elif val_raw and val_raw not in ("~", "null"):
             tok = _strip_yaml_val(val_raw)
             if tok:
                 dest.append(tok)
-    return saw_tags, saw_ignore, tag_pats, ignore_pats, True
+    if saw_tags and saw_ignore:
+        return False, False, False, False, [], []
+    if saw_tags or saw_ignore:
+        return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+    if saw_branches:
+        return False, False, False, False, [], []
+    return True, True, False, False, [], []
+def _parse_on_flow_map(on_inner):
+    for entry in _split_yaml_top_level(on_inner, ","):
+        es = entry.strip()
+        if not es:
+            continue
+        mp = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", es, re.S)
+        if mp:
+            p_val = mp.group(1).strip()
+            if p_val in ("", "~", "null"):
+                return True, True, False, False, [], []
+            if p_val.startswith("{"):
+                p_inner, _ = _consume_balanced_yaml_flow([p_val], 0, p_val, "{", "}")
+                if p_inner is None:
+                    return False, False, False, False, [], []
+                return _parse_flow_map_push_filters(p_inner)
+            return False, False, False, False, [], []
+    return False, False, False, False, [], []
 
 def _extract_on_push_tag_filters(clean_lines):
+    no_match = (False, False, False, False, [], [])
+    unrestricted = (True, True, False, False, [], [])
     n = len(clean_lines)
     idx = 0
     while idx < n:
@@ -5064,71 +5159,100 @@ def _extract_on_push_tag_filters(clean_lines):
         if not ln.strip():
             idx += 1
             continue
-        ind = len(ln[: len(ln) - len(ln.lstrip())].expandtabs(2))
+        ind = len(ln[:len(ln) - len(ln.lstrip())].expandtabs(2))
         if ind == 0:
             m_on = re.match(r"""^(?:on|'on'|"on")\s*:(.*)$""", ln.strip())
             if m_on:
                 on_rest = m_on.group(1).strip()
                 if on_rest.startswith("{"):
                     on_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, on_rest, "{", "}")
-                    if on_inner is None:
-                        return False, False, [], []
-                    for entry in _split_yaml_top_level(on_inner, ","):
-                        mp = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", entry.strip(), re.S)
-                        if mp:
-                            p_val = mp.group(1).strip()
-                            if p_val.startswith("{"):
-                                p_inner, _ = _consume_balanced_yaml_flow([p_val], 0, p_val, "{", "}")
-                                if p_inner is None:
-                                    return False, False, [], []
-                                st, si, tp, ip, ok = _parse_flow_map_tag_filters(p_inner)
-                                return (st, si, tp, ip) if ok else (False, False, [], [])
-                    return False, False, [], []
+                    return _parse_on_flow_map(on_inner) if on_inner is not None else no_match
+                if on_rest.startswith("["):
+                    seq_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, on_rest, "[", "]")
+                    if seq_inner is None:
+                        return no_match
+                    return unrestricted if "push" in _split_yaml_flow(seq_inner) else no_match
                 if on_rest:
-                    return False, False, [], []
+                    return unrestricted if _strip_yaml_val(on_rest) == "push" else no_match
                 idx += 1
+                on_child_ind = None
                 while idx < n:
                     sub = clean_lines[idx]
                     if not sub.strip():
                         idx += 1
                         continue
-                    sub_ind = len(sub[: len(sub) - len(sub.lstrip())].expandtabs(2))
+                    sub_ind = len(sub[:len(sub) - len(sub.lstrip())].expandtabs(2))
                     if sub_ind == 0:
                         break
-                    m_push = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", sub.strip())
+                    sub_str = sub.strip()
+                    if on_child_ind is None:
+                        if sub_str.startswith("{"):
+                            on_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, sub_str, "{", "}")
+                            return _parse_on_flow_map(on_inner) if on_inner is not None else no_match
+                        if sub_str.startswith("["):
+                            seq_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, sub_str, "[", "]")
+                            if seq_inner is None:
+                                return no_match
+                            return unrestricted if "push" in _split_yaml_flow(seq_inner) else no_match
+                        on_child_ind = sub_ind
+                    if sub_ind > on_child_ind:
+                        idx += 1
+                        continue
+                    if sub_ind < on_child_ind:
+                        break
+                    if sub_str == "-" or sub_str.startswith(("- ", "-\t")):
+                        if _strip_yaml_val(sub_str[1:].strip()) == "push":
+                            return unrestricted
+                        idx += 1
+                        continue
+                    m_push = re.match(r"""^(?:push|'push'|"push")\s*:(.*)$""", sub_str)
                     if m_push:
                         push_ind = sub_ind
                         push_rest = m_push.group(1).strip()
+                        if push_rest in ("~", "null"):
+                            return unrestricted
                         if push_rest.startswith("{"):
                             p_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, push_rest, "{", "}")
-                            if p_inner is None:
-                                return False, False, [], []
-                            st, si, tp, ip, ok = _parse_flow_map_tag_filters(p_inner)
-                            return (st, si, tp, ip) if ok else (False, False, [], [])
+                            return _parse_flow_map_push_filters(p_inner) if p_inner is not None else no_match
                         if push_rest:
-                            return False, False, [], []
+                            return no_match
                         saw_tags = False
                         saw_ignore = False
+                        saw_branches = False
                         tag_pats = []
                         ignore_pats = []
+                        push_child_ind = None
                         idx += 1
                         while idx < n:
                             pln = clean_lines[idx]
                             if not pln.strip():
                                 idx += 1
                                 continue
-                            p_ind = len(pln[: len(pln) - len(pln.lstrip())].expandtabs(2))
+                            p_ind = len(pln[:len(pln) - len(pln.lstrip())].expandtabs(2))
                             if p_ind <= push_ind:
                                 break
-                            mk = re.match(
-                                r"""^(?:'(tags(?:-ignore)?)'|"(tags(?:-ignore)?)"|(tags(?:-ignore)?))\s*:(.*)$""",
-                                pln.strip(),
-                            )
+                            p_str = pln.strip()
+                            if push_child_ind is None:
+                                if p_str.startswith("{"):
+                                    p_inner, _ = _consume_balanced_yaml_flow(clean_lines, idx, p_str, "{", "}")
+                                    return _parse_flow_map_push_filters(p_inner) if p_inner is not None else no_match
+                                push_child_ind = p_ind
+                            if p_ind != push_child_ind:
+                                idx += 1
+                                continue
+                            mk = re.match(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""", p_str)
                             if not mk:
                                 idx += 1
                                 continue
                             key = mk.group(1) or mk.group(2) or mk.group(3) or ""
                             k_rest = mk.group(4).strip()
+                            if key in ("branches", "branches-ignore"):
+                                saw_branches = True
+                                idx += 1
+                                continue
+                            if key not in ("tags", "tags-ignore"):
+                                idx += 1
+                                continue
                             if key == "tags":
                                 saw_tags = True
                                 dest = tag_pats
@@ -5138,22 +5262,37 @@ def _extract_on_push_tag_filters(clean_lines):
                             if k_rest.startswith("["):
                                 seq_inner, next_i = _consume_balanced_yaml_flow(clean_lines, idx, k_rest, "[", "]")
                                 if seq_inner is None:
-                                    return False, False, [], []
+                                    return no_match
                                 dest.extend(_split_yaml_flow(seq_inner))
                                 idx = next_i
                             elif k_rest:
-                                v = _strip_yaml_val(k_rest)
-                                if v:
-                                    dest.append(v)
+                                if k_rest not in ("~", "null"):
+                                    v = _strip_yaml_val(k_rest)
+                                    if v:
+                                        dest.append(v)
                                 idx += 1
                             else:
                                 idx += 1
+                                peek_i = idx
+                                while peek_i < n and not clean_lines[peek_i].strip():
+                                    peek_i += 1
+                                if peek_i < n:
+                                    pk_ln = clean_lines[peek_i]
+                                    pk_ind = len(pk_ln[:len(pk_ln) - len(pk_ln.lstrip())].expandtabs(2))
+                                    pk_str = pk_ln.strip()
+                                    if pk_ind > p_ind and pk_str.startswith("["):
+                                        seq_inner, next_i = _consume_balanced_yaml_flow(clean_lines, peek_i, pk_str, "[", "]")
+                                        if seq_inner is None:
+                                            return no_match
+                                        dest.extend(_split_yaml_flow(seq_inner))
+                                        idx = next_i
+                                        continue
                                 while idx < n:
                                     sln = clean_lines[idx]
                                     if not sln.strip():
                                         idx += 1
                                         continue
-                                    s_ind = len(sln[: len(sln) - len(sln.lstrip())].expandtabs(2))
+                                    s_ind = len(sln[:len(sln) - len(sln.lstrip())].expandtabs(2))
                                     s_str = sln.strip()
                                     if s_ind < p_ind or (s_ind == p_ind and not (s_str == "-" or s_str.startswith(("- ", "-\t")))):
                                         break
@@ -5164,11 +5303,17 @@ def _extract_on_push_tag_filters(clean_lines):
                                         idx += 1
                                     else:
                                         break
-                        return saw_tags, saw_ignore, tag_pats, ignore_pats
+                        if saw_tags and saw_ignore:
+                            return no_match
+                        if saw_tags or saw_ignore:
+                            return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+                        if saw_branches:
+                            return no_match
+                        return unrestricted
                     idx += 1
-                return False, False, [], []
+                return no_match
         idx += 1
-    return False, False, [], []
+    return no_match
 
 def _gh_ref_pattern_match(tag_val, pat):
     atoms = []
@@ -5195,7 +5340,7 @@ def _gh_ref_pattern_match(tag_val, pat):
         elif pat[i] in ("?", "+"):
             if atoms and quantifiable[-1]:
                 atoms[-1] = atoms[-1] + pat[i]
-                quantifiable[-1] = False
+                quantifiable.append(False)
             else:
                 atoms.append("[^/]?" if pat[i] == "?" else re.escape("+"))
                 quantifiable.append(False)
@@ -5235,48 +5380,173 @@ def _gh_ref_pattern_match(tag_val, pat):
             i += 1
     return re.match("^" + "".join(atoms) + "$", tag_val) is not None
 
-def _wf_has_release_creator(wclean):
-    if re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b)", wclean):
+def _flow_map_has_nonempty_key(flow_inner, target_key):
+    for entry in _split_yaml_top_level(flow_inner, ","):
+        s = entry.strip()
+        if not s:
+            continue
+        m = re.match(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_-]+))\s*:(.*)$""", s, re.S)
+        if not m:
+            continue
+        k = m.group(1) or m.group(2) or m.group(3) or ""
+        if k == target_key:
+            raw_v = m.group(4).strip()
+            if raw_v in ("", "~", "null"):
+                return False
+            val = _strip_yaml_val(raw_v)
+            return bool(val and val not in ("~", "null"))
+    return False
+
+def _wf_has_release_creator(clean_lines, wclean):
+    if re.search(
+        r"""(?:^|[\s,{])(?:-\s*)?(?:uses|'uses'|"uses")\s*:\s*['"]?[^'"\s,#}]*(?:softprops/action-gh-release|ncipollo/release-action)\b""",
+        wclean,
+        re.M,
+    ):
         return True
-    if "tauri-apps/tauri-action" in wclean and re.search(r"\b(?:tagName|releaseName|releaseId)\s*:", wclean):
-        return True
+    n = len(clean_lines)
+    idx = 0
+    while idx < n:
+        ln = clean_lines[idx]
+        s = ln.strip()
+        if not s:
+            idx += 1
+            continue
+        ind = len(ln[:len(ln) - len(ln.lstrip())].expandtabs(2))
+        m_run = re.match(r"""^(-[ \t]+)?(?:run|'run'|"run")\s*:(.*)$""", s)
+        if m_run:
+            key_ind = ind + (len(m_run.group(1).expandtabs(2)) if m_run.group(1) else 0)
+            run_rest = m_run.group(2).strip()
+            if run_rest not in ("", "|", "|-", "|+", ">", ">-", ">+") and re.search(r"\bgh\s+release\s+create\b", run_rest):
+                return True
+            j = idx + 1
+            while j < n:
+                rln = clean_lines[j]
+                if not rln.strip():
+                    j += 1
+                    continue
+                r_ind = len(rln[:len(rln) - len(rln.lstrip())].expandtabs(2))
+                if r_ind <= key_ind:
+                    break
+                if re.search(r"\bgh\s+release\s+create\b", rln):
+                    return True
+                j += 1
+        idx += 1
+    if "tauri-apps/tauri-action" in wclean:
+        for fm in re.finditer(r"\{[^{}]*tauri-apps/tauri-action[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", wclean, re.S):
+            wm = re.search(r"(?:with|'with'|\"with\")\s*:\s*\{([^{}]*)\}", fm.group(0), re.S)
+            if wm and _flow_map_has_nonempty_key(wm.group(1), "releaseName"):
+                return True
+        idx = 0
+        while idx < n:
+            ln = clean_lines[idx]
+            if not ln.strip():
+                idx += 1
+                continue
+            ind = len(ln[:len(ln) - len(ln.lstrip())].expandtabs(2))
+            stripped = ln.lstrip()
+            if stripped == "-" or stripped.startswith(("- ", "-\t")):
+                step_lines = []
+                first_after = stripped[1:]
+                first_pad = len(first_after) - len(first_after.lstrip())
+                first_txt = first_after.lstrip()
+                if first_txt:
+                    step_lines.append((ind + 1 + len(first_after[:first_pad].expandtabs(2)), first_txt))
+                j = idx + 1
+                while j < n:
+                    sln = clean_lines[j]
+                    if not sln.strip():
+                        j += 1
+                        continue
+                    s_ind = len(sln[:len(sln) - len(sln.lstrip())].expandtabs(2))
+                    if s_ind <= ind:
+                        break
+                    step_lines.append((s_ind, sln.strip()))
+                    j += 1
+                if step_lines:
+                    key_ind = step_lines[0][0]
+                    is_tauri = False
+                    has_rel_name = False
+                    k = 0
+                    while k < len(step_lines):
+                        k_ind, k_txt = step_lines[k]
+                        if k_ind == key_ind:
+                            mu = re.match(r"""^(?:uses|'uses'|"uses")\s*:(.*)$""", k_txt)
+                            if mu and "tauri-apps/tauri-action" in mu.group(1):
+                                is_tauri = True
+                            mw = re.match(r"""^(?:with|'with'|"with")\s*:(.*)$""", k_txt)
+                            if mw:
+                                w_rest = mw.group(1).strip()
+                                if w_rest.startswith("{"):
+                                    raw_w = [w_rest] + [x[1] for x in step_lines[k + 1:] if x[0] > key_ind]
+                                    w_inner, _ = _consume_balanced_yaml_flow(raw_w, 0, w_rest, "{", "}")
+                                    if w_inner is not None and _flow_map_has_nonempty_key(w_inner, "releaseName"):
+                                        has_rel_name = True
+                                elif not w_rest:
+                                    w_child_ind = None
+                                    wk = k + 1
+                                    while wk < len(step_lines) and step_lines[wk][0] > key_ind:
+                                        wc_ind, wc_txt = step_lines[wk]
+                                        if w_child_ind is None:
+                                            if wc_txt.startswith("{"):
+                                                raw_w2 = [x[1] for x in step_lines[wk:] if x[0] > key_ind]
+                                                w_in2, _ = _consume_balanced_yaml_flow(raw_w2, 0, wc_txt, "{", "}")
+                                                if w_in2 is not None and _flow_map_has_nonempty_key(w_in2, "releaseName"):
+                                                    has_rel_name = True
+                                                break
+                                            w_child_ind = wc_ind
+                                        if wc_ind == w_child_ind:
+                                            mrn = re.match(r"""^(?:releaseName|'releaseName'|"releaseName")\s*:(.*)$""", wc_txt)
+                                            if mrn:
+                                                rn_rest = mrn.group(1).strip()
+                                                if rn_rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                                                    if wk + 1 < len(step_lines) and step_lines[wk + 1][0] > w_child_ind:
+                                                        has_rel_name = True
+                                                elif rn_rest not in ("", "~", "null"):
+                                                    rn_v = _strip_yaml_val(rn_rest)
+                                                    if rn_v and rn_v not in ("~", "null"):
+                                                        has_rel_name = True
+                                        wk += 1
+                        k += 1
+                    if is_tauri and has_rel_name:
+                        return True
+                idx = j
+                continue
+            idx += 1
     return False
 
 def _wf_creates_release_for_tag(clean_lines, wclean, target_tag):
-    if not _wf_has_release_creator(wclean):
+    if not _wf_has_release_creator(clean_lines, wclean):
         return False
-    if not re.search(r"\btags(?:-ignore)?\s*:", wclean):
+    can_run, unrestricted, saw_tags, saw_ignore, tag_pats, ignore_pats = _extract_on_push_tag_filters(clean_lines)
+    if not can_run:
         return False
-    saw_tags, saw_ignore, tag_pats, ignore_pats = _extract_on_push_tag_filters(clean_lines)
+    if unrestricted:
+        return True
     if not saw_tags and not saw_ignore:
         return False
     norm_t = target_tag[10:] if target_tag.startswith("refs/tags/") else target_tag
     if saw_tags:
         if not tag_pats:
-            matched = True
+            matched = False
         else:
             matched = False
             for raw_p in tag_pats:
                 neg = raw_p.startswith("!")
                 pat = raw_p[1:] if neg else raw_p
-                if pat.startswith("refs/tags/"):
-                    pat = pat[10:]
                 if pat and _gh_ref_pattern_match(norm_t, pat):
                     matched = not neg
     else:
         matched = True
     if matched:
         for ig in ignore_pats:
-            ig_p = ig.lstrip("!")
-            if ig_p.startswith("refs/tags/"):
-                ig_p = ig_p[10:]
-            if ig_p and _gh_ref_pattern_match(norm_t, ig_p):
+            if ig and _gh_ref_pattern_match(norm_t, ig):
                 matched = False
                 break
     return matched
 
 for wf in wf_files:
-    if os.path.islink(wf) or not os.path.isfile(wf):
+    if os.path.basename(wf) == "agent-pr-gate.yml" or os.path.islink(wf) or not os.path.isfile(wf):
         continue
     try:
         wtxt = open(wf, "r", encoding="utf-8", errors="ignore").read()
@@ -5316,7 +5586,8 @@ local_asset_upload_allowed = (asset_publisher == "local-explicit")
 
 doc_coverage_script = ""
 for dc_cand in ("scripts/release-doc-coverage.mjs", "scripts/release-doc-coverage.js", "scripts/release-doc-coverage.ts", "scripts/release-doc-coverage.py"):
-    if os.path.isfile(os.path.join(repo_root, dc_cand)):
+    dc_ab = os.path.join(repo_root, dc_cand)
+    if not os.path.islink(dc_ab) and os.path.isfile(dc_ab):
         doc_coverage_script = dc_cand
         break
 
@@ -5330,6 +5601,7 @@ scope_data = {
     "freeze_sha": effective_freeze,
     "init_head_sha": head_sha,
     "baseline_mode": baseline_mode,
+    "entrypoint_files": entrypoint_files,
     "sticky_full_since_stable": (force_full_stable == "1"),
     "tag_policy": tag_policy,
     "ci_creates_release": ci_creates_release,
@@ -5349,8 +5621,109 @@ with open(scope_tmp, "w", encoding="utf-8") as sf:
     json.dump(scope_data, sf, indent=2, ensure_ascii=False)
 os.replace(scope_tmp, scope_file)
 stale_plan_p = os.path.join(qa_dir, "publish-plan.json")
-if os.path.isfile(stale_plan_p):
+if os.path.lexists(stale_plan_p):
     os.unlink(stale_plan_p)
+
+def _im_sync_existing_ledgers():
+    import hashlib as _im_hl
+    dmg_lp = os.path.join(qa_dir, "dmg-verified.json")
+    nd_lp = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
+    dist_sp = os.path.join(qa_dir, "SHA256SUMS.txt")
+    dmg_qa_items = []
+    nd_items = []
+    ledgers_valid = True
+    for lp_chk in (dmg_lp, nd_lp):
+        if os.path.islink(lp_chk):
+            ledgers_valid = False
+    if ledgers_valid and os.path.isfile(dmg_lp):
+        try:
+            d_obj = json.load(open(dmg_lp, "r", encoding="utf-8"))
+            if isinstance(d_obj, dict) and d_obj.get("verified_sha") == head_sha:
+                d_dirty = (d_obj.get("asset_publisher") != asset_publisher)
+                d_obj["asset_publisher"] = asset_publisher
+                raw_dl = d_obj.get("local_qa_artifacts") if isinstance(d_obj.get("local_qa_artifacts"), list) else (d_obj.get("artifacts") if isinstance(d_obj.get("artifacts"), list) else [])
+                for dx in raw_dl:
+                    if isinstance(dx, dict) and dx.get("dmg_filename") and dx.get("sha256"):
+                        nd_flag = bool(asset_publisher == "local-explicit" and dx.get("mounted_ok") is True and dx.get("codesign") == "verified_strict")
+                        if dx.get("distributable") is not nd_flag:
+                            dx["distributable"] = nd_flag
+                            d_dirty = True
+                        dmg_qa_items.append(dx)
+                new_dd = [x for x in dmg_qa_items if x.get("distributable") is True]
+                if d_obj.get("distributable_artifacts") != new_dd:
+                    d_obj["distributable_artifacts"] = new_dd
+                    d_dirty = True
+                if d_obj.get("artifact_role", "local_qa") == "local_qa" and d_obj.get("dmg_filename"):
+                    td_flag = bool(asset_publisher == "local-explicit" and d_obj.get("mounted_ok") is True and d_obj.get("codesign") == "verified_strict")
+                    if d_obj.get("distributable") is not td_flag:
+                        d_obj["distributable"] = td_flag
+                        d_dirty = True
+                if d_dirty:
+                    dtmp = "%s.tmp.%d" % (dmg_lp, os.getpid())
+                    with open(dtmp, "w", encoding="utf-8") as dfh:
+                        json.dump(d_obj, dfh, indent=2)
+                    os.replace(dtmp, dmg_lp)
+            else:
+                ledgers_valid = False
+        except Exception:
+            ledgers_valid = False
+    if ledgers_valid and os.path.isfile(nd_lp):
+        try:
+            n_obj = json.load(open(nd_lp, "r", encoding="utf-8"))
+            if isinstance(n_obj, dict) and n_obj.get("verified_sha") == head_sha and isinstance(n_obj.get("artifacts"), list):
+                n_dirty = (n_obj.get("asset_publisher") != asset_publisher)
+                n_obj["asset_publisher"] = asset_publisher
+                for nx in n_obj["artifacts"]:
+                    if isinstance(nx, dict) and nx.get("filename") and nx.get("sha256"):
+                        nn_flag = bool(asset_publisher == "local-explicit")
+                        if nx.get("distributable") is not nn_flag:
+                            nx["distributable"] = nn_flag
+                            n_dirty = True
+                        nd_items.append(nx)
+                if n_dirty:
+                    ntmp = "%s.tmp.%d" % (nd_lp, os.getpid())
+                    with open(ntmp, "w", encoding="utf-8") as nfh:
+                        json.dump(n_obj, nfh, indent=2)
+                    os.replace(ntmp, nd_lp)
+            else:
+                ledgers_valid = False
+        except Exception:
+            ledgers_valid = False
+    has_uns_dmg = any(not (x.get("mounted_ok") is True and x.get("codesign") == "verified_strict") for x in dmg_qa_items)
+    if ledgers_valid and asset_publisher == "local-explicit" and not has_uns_dmg and (dmg_qa_items or nd_items):
+        pairs = []
+        disk_ok = True
+        for dx in dmg_qa_items:
+            dp = str(dx.get("dmg_path", ""))
+            if not dp or os.path.islink(dp) or not os.path.isfile(dp):
+                disk_ok = False
+                break
+            hh = _im_hl.sha256(open(dp, "rb").read()).hexdigest()
+            if hh.lower() != str(dx.get("sha256", "")).lower():
+                disk_ok = False
+                break
+            pairs.append((dx["sha256"], dx["dmg_filename"]))
+        if disk_ok:
+            for nx in nd_items:
+                np = str(nx.get("path", ""))
+                if not np or os.path.islink(np) or not os.path.isfile(np):
+                    disk_ok = False
+                    break
+                hh = _im_hl.sha256(open(np, "rb").read()).hexdigest()
+                if hh.lower() != str(nx.get("sha256", "")).lower():
+                    disk_ok = False
+                    break
+                pairs.append((nx["sha256"], nx["filename"]))
+        if disk_ok and pairs:
+            with open(dist_sp, "w", encoding="utf-8") as sfh:
+                for sh_v, fn_v in pairs:
+                    sfh.write("%s  %s\n" % (sh_v, fn_v))
+        elif os.path.lexists(dist_sp):
+            os.unlink(dist_sp)
+    elif os.path.lexists(dist_sp):
+        os.unlink(dist_sp)
+
+_im_sync_existing_ledgers()
 
 matrix_file = os.path.join(qa_dir, "matrix.json")
 if not os.path.isfile(matrix_file):
@@ -5401,21 +5774,42 @@ import subprocess
 import sys
 
 repo_root, ver, qa_dir = sys.argv[1:4]
+real_repo_root = os.path.realpath(repo_root)
 updated = []
 staged_writes = {}
+
+def _check_manifest_path_safe(rel_p):
+    norm_rel = rel_p.replace("\\", "/").strip("/")
+    cur = repo_root
+    for part in norm_rel.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise ValueError("Refusing parent traversal in manifest path: %s" % rel_p)
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise ValueError("Refusing to traverse or modify symlinked manifest path: %s" % rel_p)
+    rp = os.path.realpath(cur)
+    if os.path.commonpath([real_repo_root, rp]) != real_repo_root:
+        raise ValueError("Manifest path escapes repository root: %s" % rel_p)
+    return cur
+
+def _is_safe_manifest_file(rel_p):
+    p = os.path.join(repo_root, rel_p)
+    if not os.path.lexists(p):
+        return False
+    _check_manifest_path_safe(rel_p)
+    return os.path.isfile(p)
 
 def _read_manifest_text(rel_p, newline=None):
     if rel_p in staged_writes:
         return staged_writes[rel_p]
-    p = os.path.join(repo_root, rel_p)
-    if os.path.islink(p):
-        raise ValueError("Refusing to modify symlinked manifest: %s" % rel_p)
+    p = _check_manifest_path_safe(rel_p)
     with open(p, "r", encoding="utf-8", newline=newline) as fh:
         return fh.read()
 
 for pkg_rel in ("package.json",):
-    p = os.path.join(repo_root, pkg_rel)
-    if os.path.isfile(p):
+    if _is_safe_manifest_file(pkg_rel):
         raw = _read_manifest_text(pkg_rel)
         data = json.loads(raw)
         if isinstance(data, dict) and "version" in data:
@@ -5436,8 +5830,7 @@ for pkg_rel in ("package.json",):
             updated.append(pkg_rel)
 
 lock_rel = "package-lock.json"
-lock_p = os.path.join(repo_root, lock_rel)
-if "package.json" in updated and os.path.isfile(lock_p):
+if "package.json" in updated and _is_safe_manifest_file(lock_rel):
     ldata = json.loads(_read_manifest_text(lock_rel))
     lchanged = False
     has_lver = False
@@ -5459,16 +5852,15 @@ if "package.json" in updated and os.path.isfile(lock_p):
         updated.append(lock_rel)
 
 tauri_cands = []
+esc_root = glob.escape(repo_root)
 for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
-    for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
-        if os.path.isfile(ab):
-            rel = os.path.relpath(ab, repo_root).replace("\\", "/")
-            if rel not in tauri_cands:
-                tauri_cands.append(rel)
+    for ab in sorted(glob.glob(os.path.join(esc_root, pat))):
+        rel = os.path.relpath(ab, repo_root).replace("\\", "/")
+        if _is_safe_manifest_file(rel) and rel not in tauri_cands:
+            tauri_cands.append(rel)
 
 for tauri_rel in tauri_cands:
-    p = os.path.join(repo_root, tauri_rel)
-    if os.path.isfile(p):
+    if _is_safe_manifest_file(tauri_rel):
         data = json.loads(_read_manifest_text(tauri_rel))
         if not isinstance(data, dict):
             continue
@@ -5535,8 +5927,7 @@ def _parse_toml_sec(raw_line):
     return ("[[" + norm + "]]") if len(m.group(1)) == 2 else norm
 
 def bump_toml_section(path_rel, target_sections):
-    p = os.path.join(repo_root, path_rel)
-    if not os.path.isfile(p):
+    if not _is_safe_manifest_file(path_rel):
         return
     lines = _read_manifest_text(path_rel, newline="").splitlines(True)
     cur_sec = ""
@@ -5556,7 +5947,7 @@ def bump_toml_section(path_rel, target_sections):
             out.append(line)
             continue
         if cur_sec in target_sections and cur_sec not in seen_in_sec:
-            m_ver = re.match(r"""^(\s*version\s*=\s*["'])(?!["'])([^"']+)(["'].*)$""", line.rstrip("\r\n"))
+            m_ver = re.match(r"""^(\s*(?:version|"version"|'version')\s*=\s*["'])(?!["'])([^"']+)(["'].*)$""", line.rstrip("\r\n"))
             if m_ver:
                 seen_in_sec.add(cur_sec)
                 found = True
@@ -5571,13 +5962,13 @@ def bump_toml_section(path_rel, target_sections):
             staged_writes[path_rel] = "".join(out)
         updated.append(path_rel)
 
-_WS_VER_RE = re.compile(r"^\s*version(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})")
+_WS_VER_RE = re.compile(r"""^\s*(?:version|"version"|'version')(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})""")
 _SKIP_CARGO_DIRS = {".git", "target", "node_modules", ".wt-meta", ".wt-target"}
 
 def extract_bumped_cargo_pkg_names(cargo_rel):
-    p = os.path.join(repo_root, cargo_rel)
-    if not os.path.isfile(p):
+    if not _is_safe_manifest_file(cargo_rel):
         return set()
+    p = os.path.join(repo_root, cargo_rel)
     names = set()
     has_ws_ver = False
     cur_s = ""
@@ -5594,25 +5985,25 @@ def extract_bumped_cargo_pkg_names(cargo_rel):
             cur_s = sec_hdr
             continue
         if cur_s == "package":
-            mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+            mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
             if mn and not pkg_name:
                 pkg_name = mn.group(2)
-            if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _WS_VER_RE.match(ln):
+            if re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _WS_VER_RE.match(ln):
                 pkg_has_ver = True
         elif cur_s == "workspace.package":
-            if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
+            if re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
                 has_ws_ver = True
         ml_s = _step_toml_ml(ln, ml_s)
     if pkg_name and pkg_has_ver:
         names.add(pkg_name)
     if has_ws_ver:
         base_d = os.path.dirname(p) or repo_root
-        for wroot, wdirs, wfiles in os.walk(base_d):
-            wdirs[:] = sorted(d for d in wdirs if d not in _SKIP_CARGO_DIRS)
+        for wroot, wdirs, wfiles in os.walk(base_d, followlinks=False):
+            wdirs[:] = sorted(d for d in wdirs if d not in _SKIP_CARGO_DIRS and not os.path.islink(os.path.join(wroot, d)))
             if "Cargo.toml" not in wfiles:
                 continue
             mp = os.path.join(wroot, "Cargo.toml")
-            if os.path.abspath(mp) == os.path.abspath(p):
+            if os.path.islink(mp) or os.path.abspath(mp) == os.path.abspath(p):
                 continue
             cs = ""
             mml = ""
@@ -5629,7 +6020,7 @@ def extract_bumped_cargo_pkg_names(cargo_rel):
                     cs = msec
                     continue
                 if cs == "package":
-                    mmn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
+                    mmn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
                     if mmn and not mn_val:
                         mn_val = mmn.group(2)
                     if _WS_VER_RE.match(mln):
@@ -5640,8 +6031,7 @@ def extract_bumped_cargo_pkg_names(cargo_rel):
     return names
 
 def sync_cargo_lock(lock_rel, pkg_names):
-    lp = os.path.join(repo_root, lock_rel)
-    if not pkg_names or not os.path.isfile(lp):
+    if not pkg_names or not _is_safe_manifest_file(lock_rel):
         return
     raw_lines = _read_manifest_text(lock_rel, newline="").splitlines(True)
     blocks = []
@@ -5659,18 +6049,18 @@ def sync_cargo_lock(lock_rel, pkg_names):
     for blk in blocks:
         if _parse_toml_sec(blk[0]) != "[[package]]":
             continue
-        has_source = any(re.match(r"^\s*source\s*=", bln) for bln in blk[1:])
+        has_source = any(re.match(r"""^\s*(?:source|"source"|'source')\s*=""", bln) for bln in blk[1:])
         if has_source:
             continue
         b_name = ""
         for bln in blk[1:]:
-            mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", bln)
+            mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*["']([^"']+)["']""", bln)
             if mn:
                 b_name = mn.group(1)
                 break
         if b_name in pkg_names:
             for i in range(1, len(blk)):
-                mv = re.match(r"""^(\s*version\s*=\s*["'])([^"']+)(["'].*)$""", blk[i].rstrip("\r\n"))
+                mv = re.match(r"""^(\s*(?:version|"version"|'version')\s*=\s*["'])([^"']+)(["'].*)$""", blk[i].rstrip("\r\n"))
                 if mv:
                     matched_any = True
                     if mv.group(2) != ver:
@@ -5702,7 +6092,7 @@ def _inspect_cargo_text(raw_text):
             if cs == "package":
                 has_pkg = True
             continue
-        mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
+        mv = re.match(r'''^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
         if cs == "package" and mv and pkg_explicit_ver is None:
             pkg_explicit_ver = mv.group(2)
         elif cs == "workspace.package" and mv and ws_ver is None:
@@ -5711,11 +6101,9 @@ def _inspect_cargo_text(raw_text):
     return has_pkg, pkg_explicit_ver, ws_ver
 
 def _inspect_cargo_manifest(rel_p):
-    ab = os.path.join(repo_root, rel_p)
-    if not os.path.isfile(ab):
+    if not _is_safe_manifest_file(rel_p):
         return False, None, None
-    with open(ab, "r", encoding="utf-8", errors="ignore") as _cf:
-        return _inspect_cargo_text(_cf.read())
+    return _inspect_cargo_text(_read_manifest_text(rel_p))
 
 def _git_show_cargo(gref, rel_p):
     try:
@@ -5784,42 +6172,57 @@ bump_toml_section("pyproject.toml", {"project", "tool.poetry"})
 
 if staged_writes:
     pid_tag = os.getpid()
+    tmp_paths = []
     tmp_pairs = []
     swapped_baks = []
     try:
         for idx, (rel_p, new_txt) in enumerate(staged_writes.items()):
-            abs_p = os.path.join(repo_root, rel_p)
-            if os.path.islink(abs_p):
-                raise ValueError("Refusing to overwrite symlinked manifest: %s" % rel_p)
-            orig_mode = stat.S_IMODE(os.stat(abs_p).st_mode)
+            abs_p = _check_manifest_path_safe(rel_p)
+            orig_mode = stat.S_IMODE(os.lstat(abs_p).st_mode)
             tmp_p = os.path.join(os.path.dirname(abs_p), ".sync-ver-new-%d-%d-%s" % (pid_tag, idx, os.path.basename(abs_p)))
-            with open(tmp_p, "w", encoding="utf-8", newline="") as tfh:
-                tfh.write(new_txt)
-            os.chmod(tmp_p, orig_mode)
-            tmp_pairs.append((abs_p, tmp_p, idx))
-        for abs_p, tmp_p, idx in tmp_pairs:
+            if os.path.lexists(tmp_p):
+                os.unlink(tmp_p)
+            tmp_paths.append(tmp_p)
+            new_bytes = new_txt.encode("utf-8")
+            tfd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, orig_mode)
+            try:
+                os.fchmod(tfd, orig_mode)
+                mv = memoryview(new_bytes)
+                w_off = 0
+                while w_off < len(mv):
+                    w_off += os.write(tfd, mv[w_off:])
+            finally:
+                os.close(tfd)
+            tmp_pairs.append((rel_p, abs_p, tmp_p, idx))
+        for rel_p, abs_p, tmp_p, idx in tmp_pairs:
+            _check_manifest_path_safe(rel_p)
             bak_p = os.path.join(os.path.dirname(abs_p), ".sync-ver-bak-%d-%d-%s" % (pid_tag, idx, os.path.basename(abs_p)))
-            os.replace(abs_p, bak_p)
+            if os.path.lexists(bak_p):
+                os.unlink(bak_p)
             swapped_baks.append((abs_p, bak_p))
+            os.replace(abs_p, bak_p)
             os.replace(tmp_p, abs_p)
-    except BaseException:
+    except BaseException as exc:
+        rb_errs = []
         for abs_p, bak_p in reversed(swapped_baks):
             try:
-                if os.path.exists(bak_p):
+                if os.path.lexists(bak_p):
                     os.replace(bak_p, abs_p)
-            except OSError:
-                pass
-        for _, tmp_p, _ in tmp_pairs:
+            except OSError as rb_e:
+                rb_errs.append("%s (%s)" % (abs_p, rb_e))
+        for tp in tmp_paths:
             try:
-                if os.path.exists(tmp_p):
-                    os.unlink(tmp_p)
+                if os.path.lexists(tp):
+                    os.unlink(tp)
             except OSError:
                 pass
+        if rb_errs:
+            raise RuntimeError("sync-version failed (%s) and rollback encountered errors: %s" % (exc, "; ".join(rb_errs)))
         raise
     else:
         for _, bak_p in swapped_baks:
             try:
-                if os.path.exists(bak_p):
+                if os.path.lexists(bak_p):
                     os.unlink(bak_p)
             except OSError:
                 pass
@@ -5846,15 +6249,22 @@ PY
       exit 1
     fi
 
-    if [[ -z "$BUILD_CMD" ]] || [[ "$BUILD_CMD" == "<"* ]]; then
-      echo "ERROR: 未配置全量生产构建命令 (RELEASE_BUILD_CMD)！发版前严禁仅依赖差量检查，必须传入全量测试与生产构建命令。" >&2
+    if [[ -z "${BUILD_CMD//[[:space:]]/}" ]] || [[ "$BUILD_CMD" == "<"* ]]; then
+      echo "ERROR: 未配置有效的全量生产构建命令 (RELEASE_BUILD_CMD 不能为空、纯空白或未替换占位符)！发版前严禁仅依赖差量检查，必须传入全量测试与生产构建命令。" >&2
       exit 1
     fi
+
+    rm -f "${QA_DIR}/build.json" "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/EVIDENCE_SEAL" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/LOCAL_DIST_ARTIFACTS.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
+    rm -rf "${QA_DIR}/staged-app"
 
     BUILD_EPOCH="$(python3 -c 'import time; print("%.3f" % time.time())')"
     echo "=== [Gate R4 · 全量测试与生产级打包预演] 执行: ${BUILD_CMD} ==="
     BUILD_RC=0
-    ( CI="${CI:-true}" eval "$BUILD_CMD" < /dev/null ) || BUILD_RC=$?
+    if CI="${CI:-true}" bash -e -o pipefail -c "$BUILD_CMD" < /dev/null; then
+      BUILD_RC=0
+    else
+      BUILD_RC=$?
+    fi
     if (( BUILD_RC != 0 )); then
       echo "ERROR: 全量生产构建或回归测试失败 (exit=${BUILD_RC})！请修复后再继续发版验收。" >&2
       exit 1
@@ -6016,19 +6426,25 @@ PY
         exit 1
       fi
       APP_BUNDLE_NAME="$(basename "$FOUND_APP")"
-      PLIST_PATH="${FOUND_APP}/Contents/Info.plist"
-      if [[ -f "$PLIST_PATH" ]] && [[ -x "/usr/libexec/PlistBuddy" ]]; then
-        BUNDLE_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH" 2>/dev/null || true)"
-        if [[ -n "$BUNDLE_VER" ]] && [[ "$BUNDLE_VER" != "$RAW_VER" ]] && [[ "$BUNDLE_VER" != "${RAW_VER%%-*}" ]]; then
-          echo "ERROR: 应用包 Info.plist 版本号 (${BUNDLE_VER}) 与目标发版号 (${RAW_VER}) 不一致！请先运行 sync-version 再重新打包。" >&2
-          exit 1
-        fi
-      fi
-      # Gate R6: 生产包零测试后门污染阻断（流式扫描 Contents/MacOS 与 Frameworks，禁止将 --features isolated-test 编入正式 .dmg）
-      if [[ "${ALLOW_WEBDRIVER_IN_DMG:-0}" != "1" ]]; then
-        python3 - "$FOUND_APP" <<'PY'
-import os, sys
-app_root = sys.argv[1]
+      # Gate R3b + R6: Info.plist 版本强核验（缺失/软链/空版本/不匹配一律阻断）与生产包零测试后门污染阻断
+      python3 - "$FOUND_APP" "$RAW_VER" "${ALLOW_WEBDRIVER_IN_DMG:-0}" <<'PY'
+import os, plistlib, sys
+app_root, raw_ver, allow_wd = sys.argv[1:4]
+plist_p = os.path.join(app_root, "Contents", "Info.plist")
+if os.path.islink(plist_p) or not os.path.isfile(plist_p):
+    sys.stderr.write("ERROR: 应用包缺少有效的 Contents/Info.plist（或为非法符号链接）: %s\n" % plist_p)
+    sys.exit(1)
+try:
+    with open(plist_p, "rb") as pfh:
+        pl_data = plistlib.load(pfh)
+except Exception as exc:
+    sys.stderr.write("ERROR: 解析 Contents/Info.plist 失败 (%s): %s\n" % (plist_p, exc))
+    sys.exit(1)
+b_ver = str(pl_data.get("CFBundleShortVersionString", "")).strip() if isinstance(pl_data, dict) else ""
+base_ver = raw_ver.split("-", 1)[0]
+if not b_ver or (b_ver != raw_ver and b_ver != base_ver):
+    sys.stderr.write("ERROR: 应用包 Info.plist CFBundleShortVersionString (%r) 与目标发版号 (%s) 不一致或缺失！请先运行 sync-version 再重新打包。\n" % (b_ver, raw_ver))
+    sys.exit(1)
 NEEDLES = (b"TAURI_WEBDRIVER_PORT", b"tauri_plugin_wdio_webdriver")
 max_n = max(len(n) for n in NEEDLES)
 
@@ -6047,21 +6463,21 @@ def scan_file(fp, rel_label):
             tail = buf[-max_n:]
 
 macos_dir = os.path.join(app_root, "Contents", "MacOS")
-if os.path.isdir(macos_dir):
+if allow_wd != "1" and os.path.isdir(macos_dir):
     for name in sorted(os.listdir(macos_dir)):
         fp = os.path.join(macos_dir, name)
         if os.path.isfile(fp) and not os.path.islink(fp):
             scan_file(fp, "Contents/MacOS/" + name)
 
 fw_dir = os.path.join(app_root, "Contents", "Frameworks")
-if os.path.isdir(fw_dir):
-    for root, _, files in os.walk(fw_dir):
-        for name in sorted(files):
-            fp = os.path.join(root, name)
-            if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
-                scan_file(fp, os.path.relpath(fp, app_root))
+if allow_wd != "1":
+    if os.path.isdir(fw_dir):
+        for root, _, files in os.walk(fw_dir):
+            for name in sorted(files):
+                fp = os.path.join(root, name)
+                if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
+                    scan_file(fp, os.path.relpath(fp, app_root))
 PY
-      fi
       DEV_ID_REQ='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]'
       if (( MOUNTED_OK == 1 )) && codesign --verify --deep --strict -R="$DEV_ID_REQ" "$FOUND_APP" >/dev/null 2>&1; then
         CODESIGN_STATE="verified_strict"
@@ -6081,10 +6497,24 @@ PY
     elif [[ -n "$FALLBACK_APP" ]] && [[ -d "$FALLBACK_APP" ]]; then
       FOUND_APP="$FALLBACK_APP"
       APP_BUNDLE_NAME="$(basename "$FOUND_APP")"
-      if [[ "${ALLOW_WEBDRIVER_IN_DMG:-0}" != "1" ]]; then
-        python3 - "$FOUND_APP" <<'PY'
-import os, sys
-app_root = sys.argv[1]
+      python3 - "$FOUND_APP" "$RAW_VER" "${ALLOW_WEBDRIVER_IN_DMG:-0}" <<'PY'
+import os, plistlib, sys
+app_root, raw_ver, allow_wd = sys.argv[1:4]
+plist_p = os.path.join(app_root, "Contents", "Info.plist")
+if os.path.islink(plist_p) or not os.path.isfile(plist_p):
+    sys.stderr.write("ERROR: 应用包缺少有效的 Contents/Info.plist（或为非法符号链接）: %s\n" % plist_p)
+    sys.exit(1)
+try:
+    with open(plist_p, "rb") as pfh:
+        pl_data = plistlib.load(pfh)
+except Exception as exc:
+    sys.stderr.write("ERROR: 解析 Contents/Info.plist 失败 (%s): %s\n" % (plist_p, exc))
+    sys.exit(1)
+b_ver = str(pl_data.get("CFBundleShortVersionString", "")).strip() if isinstance(pl_data, dict) else ""
+base_ver = raw_ver.split("-", 1)[0]
+if not b_ver or (b_ver != raw_ver and b_ver != base_ver):
+    sys.stderr.write("ERROR: 应用包 Info.plist CFBundleShortVersionString (%r) 与目标发版号 (%s) 不一致或缺失！请先运行 sync-version 再重新打包。\n" % (b_ver, raw_ver))
+    sys.exit(1)
 NEEDLES = (b"TAURI_WEBDRIVER_PORT", b"tauri_plugin_wdio_webdriver")
 max_n = max(len(n) for n in NEEDLES)
 
@@ -6103,21 +6533,21 @@ def scan_file(fp, rel_label):
             tail = buf[-max_n:]
 
 macos_dir = os.path.join(app_root, "Contents", "MacOS")
-if os.path.isdir(macos_dir):
+if allow_wd != "1" and os.path.isdir(macos_dir):
     for name in sorted(os.listdir(macos_dir)):
         fp = os.path.join(macos_dir, name)
         if os.path.isfile(fp) and not os.path.islink(fp):
             scan_file(fp, "Contents/MacOS/" + name)
 
 fw_dir = os.path.join(app_root, "Contents", "Frameworks")
-if os.path.isdir(fw_dir):
-    for root, _, files in os.walk(fw_dir):
-        for name in sorted(files):
-            fp = os.path.join(root, name)
-            if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
-                scan_file(fp, os.path.relpath(fp, app_root))
+if allow_wd != "1":
+    if os.path.isdir(fw_dir):
+        for root, _, files in os.walk(fw_dir):
+            for name in sorted(files):
+                fp = os.path.join(root, name)
+                if (name.endswith(".dylib") or ".framework/" in fp.replace("\\", "/")) and os.path.isfile(fp) and not os.path.islink(fp):
+                    scan_file(fp, os.path.relpath(fp, app_root))
 PY
-      fi
       if [[ "${REQUIRE_STRICT_CODESIGN:-0}" == "1" ]]; then
         echo "ERROR: 非 macOS 宿主机无法执行 codesign 严格签名核验 (REQUIRE_STRICT_CODESIGN=1)，请切回本地 macOS 主机执行 verify-dmg！" >&2
         exit 1
@@ -6150,19 +6580,23 @@ eff_pub = env_pub.strip() or cfg_pub.strip() or ("ci-workflow" if ci_creates els
 mounted_ok = (mounted_ok_raw == "1")
 is_distributable = bool(role == "local_qa" and eff_pub == "local-explicit" and mounted_ok and cs == "verified_strict")
 
-fname = os.path.basename(dmg_p)
+import hashlib
+abs_dmg_p = os.path.abspath(dmg_p)
+fname = os.path.basename(abs_dmg_p)
 _reserved_manifests = {"sha256sums.txt", "sha256sums", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt"}
 if (
     not fname
     or fname != fname.strip()
     or fname.startswith("-")
+    or "#" in fname
+    or "#" in abs_dmg_p
     or "/" in fname
     or "\\" in fname
     or ".." in fname
     or fname.lower() in _reserved_manifests
     or any(ord(c) < 32 or ord(c) == 127 for c in fname)
 ):
-    sys.stderr.write("ERROR: .dmg 产物文件名非法或与保留校验清单名冲突: %r\n" % fname)
+    sys.stderr.write("ERROR: .dmg 产物文件名或路径非法（禁止包含 '#'、首尾空白、前导连字符、控制字符或保留校验清单名）: %r\n" % dmg_p)
     sys.exit(1)
 entry = {
     "dmg_path": os.path.abspath(dmg_p),
@@ -6178,10 +6612,15 @@ entry = {
 local_qa = []
 remote_off = []
 prev_top = None
-if os.path.isfile(out_p):
+if os.path.lexists(out_p):
+    if os.path.islink(out_p):
+        sys.stderr.write("ERROR: dmg-verified.json 为非法符号链接！\n")
+        sys.exit(1)
     try:
         prev = json.load(open(out_p, "r", encoding="utf-8"))
-        if isinstance(prev, dict) and prev.get("verified_sha") == v_sha:
+        if not isinstance(prev, dict):
+            raise ValueError("root must be object")
+        if prev.get("verified_sha") == v_sha:
             prev_top = prev
             if isinstance(prev.get("local_qa_artifacts"), list):
                 local_qa = [x for x in prev["local_qa_artifacts"] if isinstance(x, dict)]
@@ -6189,9 +6628,9 @@ if os.path.isfile(out_p):
                 local_qa = [x for x in prev["artifacts"] if isinstance(x, dict)]
             if isinstance(prev.get("remote_official_artifacts"), list):
                 remote_off = [x for x in prev["remote_official_artifacts"] if isinstance(x, dict)]
-    except Exception:
-        local_qa = []
-        remote_off = []
+    except Exception as exc:
+        sys.stderr.write("ERROR: 现有 dmg-verified.json 已损坏 (%s)，请先重跑 record-build 重置构建台账！\n" % exc)
+        sys.exit(1)
 
 if role == "remote_official":
     remote_off = [x for x in remote_off if x.get("dmg_filename") != fname]
@@ -6243,27 +6682,45 @@ non_dmg_qa = []
 non_dmg_dist = []
 non_dmg_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
 ndm_to_sync = None
-if os.path.isfile(non_dmg_p):
+if os.path.lexists(non_dmg_p):
+    if os.path.islink(non_dmg_p):
+        sys.stderr.write("ERROR: LOCAL_DIST_ARTIFACTS.json 为非法符号链接！\n")
+        sys.exit(1)
     try:
         ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
-        if isinstance(ndm, dict) and ndm.get("verified_sha") == v_sha and isinstance(ndm.get("artifacts"), list):
+        if not isinstance(ndm, dict) or not isinstance(ndm.get("artifacts"), list):
+            raise ValueError("invalid LOCAL_DIST_ARTIFACTS.json schema")
+        if ndm.get("verified_sha") == v_sha:
             ndm_dirty = (ndm.get("asset_publisher") != eff_pub)
             ndm["asset_publisher"] = eff_pub
             for it in ndm["artifacts"]:
-                if isinstance(it, dict) and it.get("sha256") and it.get("filename"):
-                    new_it_dist = bool(eff_pub == "local-explicit" and (role == "local_qa" or it.get("distributable") is True))
-                    if it.get("distributable") is not new_it_dist:
-                        it["distributable"] = new_it_dist
-                        ndm_dirty = True
-                    non_dmg_qa.append(it)
-                    if new_it_dist:
-                        non_dmg_dist.append(it)
+                if not isinstance(it, dict) or not it.get("sha256") or not it.get("filename") or not it.get("path"):
+                    raise ValueError("corrupt artifact entry in LOCAL_DIST_ARTIFACTS.json")
+                it_p = str(it["path"])
+                if os.path.islink(it_p) or not os.path.isfile(it_p) or hashlib.sha256(open(it_p, "rb").read()).hexdigest().lower() != str(it["sha256"]).lower():
+                    sys.stderr.write("ERROR: LOCAL_DIST_ARTIFACTS.json 中记录的伴生产物已缺失或磁盘摘要发生篡改 (%s)，请重新执行 verify-artifacts！\n" % it_p)
+                    sys.exit(1)
+                new_it_dist = bool(eff_pub == "local-explicit" and (role == "local_qa" or it.get("distributable") is True))
+                if it.get("distributable") is not new_it_dist:
+                    it["distributable"] = new_it_dist
+                    ndm_dirty = True
+                non_dmg_qa.append(it)
+                if new_it_dist:
+                    non_dmg_dist.append(it)
             if ndm_dirty:
                 ndm_to_sync = ndm
-    except Exception:
-        non_dmg_qa = []
-        non_dmg_dist = []
-        ndm_to_sync = None
+    except SystemExit:
+        raise
+    except Exception as exc:
+        sys.stderr.write("ERROR: 读取伴生 LOCAL_DIST_ARTIFACTS.json 失败 (%s)，请重跑 record-build 或 verify-artifacts！\n" % exc)
+        sys.exit(1)
+
+for prev_d in local_qa:
+    if prev_d.get("dmg_filename") != fname:
+        p_dp = str(prev_d.get("dmg_path", ""))
+        if not p_dp or os.path.islink(p_dp) or not os.path.isfile(p_dp) or hashlib.sha256(open(p_dp, "rb").read()).hexdigest().lower() != str(prev_d.get("sha256", "")).lower():
+            sys.stderr.write("ERROR: dmg-verified.json 中记录的既有 DMG 产物已缺失或磁盘摘要变化 (%s)，请重跑 record-build 后重新验包！\n" % p_dp)
+            sys.exit(1)
 
 if role == "local_qa":
     dmg_names = set(item["dmg_filename"] for item in local_qa if item.get("dmg_filename"))
@@ -6318,7 +6775,7 @@ if os.path.isfile(plan_p):
     os.unlink(plan_p)
 PY
     # 若当前 HEAD 已获 judge 签发 QA_APPROVED，同步刷新内部 QA 报告 RELEASE_VERIFICATION.md（严格区分本地验收包与远端只读复验包，禁止混写且严禁贴入外部部署模式公开正文）
-    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]] && [[ -f "${QA_DIR}/matrix.json" ]] && [[ -f "${QA_DIR}/scope.json" ]]; then
+    if qa_approved_is_fresh "$QA_DIR" "$HEAD_SHA" && [[ -f "${QA_DIR}/matrix.json" ]] && [[ -f "${QA_DIR}/scope.json" ]]; then
       python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
 import json, os, sys
 qa_dir, tag, sha = sys.argv[1:4]
@@ -6454,12 +6911,14 @@ for raw_p in file_args:
         not fn
         or fn != fn.strip()
         or fn.startswith("-")
+        or "#" in fn
+        or "#" in abs_p
         or "/" in fn
         or "\\" in fn
         or ".." in fn
         or any(ord(c) < 32 or ord(c) == 127 for c in fn)
     ):
-        sys.stderr.write("ERROR: 产物文件名非法（禁止首尾空白、前导连字符、控制字符或路径分隔符）: %r\n" % fn)
+        sys.stderr.write("ERROR: 产物文件名或路径非法（禁止包含 '#'、首尾空白、前导连字符、控制字符或路径分隔符）: %r\n" % raw_p)
         sys.exit(1)
     if fn in seen_names:
         sys.stderr.write("ERROR: 产物文件名重复: %s\n" % fn)
@@ -6476,20 +6935,45 @@ for raw_p in file_args:
         "distributable": bool(eff_pub == "local-explicit"),
     })
 
+import re as _va_re
+def _va_is_meta_only(aname):
+    low = aname.strip().lower()
+    if low.endswith((".sha256", ".sha256.txt", ".sha256sum", ".sha512", ".sha512.txt", ".sha512sum", ".sha384", ".sha384.txt", ".sha384sum", ".sha1", ".sha1.txt", ".sha1sum", ".md5", ".md5.txt", ".md5sum", ".b2", ".asc", ".sig", ".minisig", ".gpg", ".pem", ".crt", ".cer", ".intoto.jsonl", ".spdx.json", ".sbom.json", ".cyclonedx.json", ".provenance.json")):
+        return True
+    if low in ("latest.json", "releases.json", "update.json") or _va_re.match(r"^(?:latest|alpha|beta|rc)(?:-[a-z0-9_]+)*\.(?:yml|yaml|json)$", low):
+        return True
+    if _va_re.search(r"(?:^|[_.-])(?:sha(?:1|256|384|512)?sums?|md5sums?|b2sums?|checksums?)(?:[_.-][a-z0-9._-]+)?(?:\.(?:txt|sum|sums|bsd))?$", low):
+        return True
+    return False
+
+if not any(not _va_is_meta_only(e["filename"]) for e in entries):
+    sys.stderr.write("ERROR: verify-artifacts 至少需要传入 1 个真实可交付构建产物（禁止仅传入校验和、签名或自动更新元数据文件）！\n")
+    sys.exit(1)
+
 dmg_local_qa = []
 dmg_remote_off = []
 dmeta_to_sync = None
 dmg_p = os.path.join(qa_dir, "dmg-verified.json")
-if os.path.isfile(dmg_p):
+if os.path.lexists(dmg_p):
+    if os.path.islink(dmg_p):
+        sys.stderr.write("ERROR: dmg-verified.json 为非法符号链接！\n")
+        sys.exit(1)
     try:
         dmeta = json.load(open(dmg_p, "r", encoding="utf-8"))
-        if isinstance(dmeta, dict) and dmeta.get("verified_sha") == head_sha:
+        if not isinstance(dmeta, dict):
+            raise ValueError("dmg-verified.json root must be object")
+        if dmeta.get("verified_sha") == head_sha:
             if isinstance(dmeta.get("local_qa_artifacts"), list):
                 dmg_local_qa = [x for x in dmeta["local_qa_artifacts"] if isinstance(x, dict) and x.get("sha256") and x.get("dmg_filename")]
             elif isinstance(dmeta.get("artifacts"), list):
                 dmg_local_qa = [x for x in dmeta["artifacts"] if isinstance(x, dict) and x.get("sha256") and x.get("dmg_filename")]
             elif dmeta.get("dmg_filename") and dmeta.get("sha256") and dmeta.get("artifact_role", "local_qa") == "local_qa":
                 dmg_local_qa = [dict(dmeta)]
+            for dx in dmg_local_qa:
+                dp_chk = str(dx.get("dmg_path", ""))
+                if not dp_chk or os.path.islink(dp_chk) or not os.path.isfile(dp_chk) or hashlib.sha256(open(dp_chk, "rb").read()).hexdigest().lower() != str(dx.get("sha256", "")).lower():
+                    sys.stderr.write("ERROR: dmg-verified.json 中记录的伴生 DMG 产物已缺失或磁盘摘要发生篡改 (%s)，请重新执行 verify-dmg！\n" % dp_chk)
+                    sys.exit(1)
             if isinstance(dmeta.get("remote_official_artifacts"), list):
                 dmg_remote_off = [x for x in dmeta["remote_official_artifacts"] if isinstance(x, dict) and x.get("dmg_filename")]
             dmeta_dirty = (dmeta.get("asset_publisher") != eff_pub)
@@ -6512,10 +6996,11 @@ if os.path.isfile(dmg_p):
                     dmeta_dirty = True
             if dmeta_dirty:
                 dmeta_to_sync = dmeta
-    except Exception:
-        dmg_local_qa = []
-        dmg_remote_off = []
-        dmeta_to_sync = None
+    except SystemExit:
+        raise
+    except Exception as exc:
+        sys.stderr.write("ERROR: 读取伴生 dmg-verified.json 失败 (%s)，请重跑 record-build 或 verify-dmg！\n" % exc)
+        sys.exit(1)
 
 dmg_names = set(x["dmg_filename"] for x in dmg_local_qa)
 overlap = sorted(seen_names & dmg_names)
@@ -6559,11 +7044,30 @@ if os.path.isfile(plan_p):
     os.unlink(plan_p)
 
 qa_app_p = os.path.join(qa_dir, "QA_APPROVED")
+qa_seal_p = os.path.join(qa_dir, "QA_APPROVED_SEAL")
 matrix_p = os.path.join(qa_dir, "matrix.json")
+def _va_seal_ok():
+    if not os.path.lexists(qa_seal_p):
+        return True
+    if os.path.islink(qa_seal_p) or not os.path.isfile(qa_seal_p):
+        return False
+    sh_h = hashlib.sha256()
+    for sfn in ("scope.json", "build.json", "matrix.json"):
+        sp = os.path.join(qa_dir, sfn)
+        if os.path.isfile(sp) and not os.path.islink(sp):
+            sh_h.update(sfn.encode("utf-8") + b"\0" + open(sp, "rb").read() + b"\0")
+    evd = os.path.join(qa_dir, "evidence")
+    if os.path.isdir(evd) and not os.path.islink(evd):
+        for efn in sorted(os.listdir(evd)):
+            ep = os.path.join(evd, efn)
+            if os.path.isfile(ep) and not os.path.islink(ep):
+                sh_h.update(b"ev:" + efn.encode("utf-8") + b"\0" + open(ep, "rb").read() + b"\0")
+    return open(qa_seal_p, "r", encoding="utf-8").read().strip() == sh_h.hexdigest()
 if (
     os.path.isfile(qa_app_p)
     and not os.path.islink(qa_app_p)
     and open(qa_app_p, "r", encoding="utf-8").read().strip() == head_sha
+    and _va_seal_ok()
     and os.path.isfile(matrix_p)
     and os.path.isfile(scope_p)
 ):
@@ -6606,8 +7110,25 @@ PY
     require_clean_tracked_tree
 
     HEAD_SHA="$(git rev-parse HEAD)"
+    ensure_safe_state_path "${QA_DIR}/EVIDENCE_VERIFIED"
+    ensure_safe_state_path "${QA_DIR}/EVIDENCE_SEAL"
+    ensure_safe_state_path "${QA_DIR}/QA_APPROVED"
+    ensure_safe_state_path "${QA_DIR}/QA_APPROVED_SEAL"
+    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/EVIDENCE_SEAL" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
 
-    python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
+    QA_STATE="${QA_DIR}/qa-state.env"
+    QA_ROUND=0
+    PRE_EV_ROUND=0
+    if [[ -f "$QA_STATE" || -L "$QA_STATE" ]]; then
+      safe_source_state_file "$QA_STATE"
+    fi
+    if (( QA_ROUND >= 3 )); then
+      echo "ERROR [发版 3 轮自愈硬熔断已触发]: ${TAG} 实机验收已连续自愈满 3 轮仍未收敛！严禁带病强发 Tag，请人类检视验收台账与截图证据裁决。" >&2
+      exit 42
+    fi
+
+    VE_RC=0
+    if python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
 import hashlib
 import json
 import os
@@ -6645,25 +7166,67 @@ if matrix.get("tested_sha") != head_sha:
 
 build_epoch = float(build.get("build_epoch", 0.0))
 
+def _ve_sha256(fp):
+    hh = hashlib.sha256()
+    with open(fp, "rb") as _fh:
+        for _ch in iter(lambda: _fh.read(1048576), b""):
+            hh.update(_ch)
+    return hh.hexdigest()
+
+if scope.get("tag") != tag or scope.get("init_head_sha") != head_sha:
+    errors.append("预检范围账本过期: scope.json 记录 (tag=%s, sha=%s) != 当前 (%s, %s)，请先在当前 HEAD 重跑 init-matrix！" % (scope.get("tag"), str(scope.get("init_head_sha", ""))[:7], tag, head_sha[:7]))
+
 dmg_meta_p = os.path.join(qa_dir, "dmg-verified.json")
-if os.path.isfile(dmg_meta_p):
-    try:
-        with open(dmg_meta_p, "r", encoding="utf-8") as _df:
-            dmg_meta = json.load(_df)
-        if not isinstance(dmg_meta, dict) or dmg_meta.get("verified_sha") != head_sha:
-            errors.append("DMG 验签记录过期: dmg-verified.json SHA (%s) != 当前 HEAD (%s)，重打包后必须重新执行 verify-dmg！" % (str(dmg_meta.get("verified_sha") if isinstance(dmg_meta, dict) else "")[:7], head_sha[:7]))
-    except Exception as exc:
-        errors.append("读取 dmg-verified.json 失败: %s" % exc)
+if os.path.lexists(dmg_meta_p):
+    if os.path.islink(dmg_meta_p):
+        errors.append("DMG 验签记录安全阻断: dmg-verified.json 严禁为符号链接！")
+    else:
+        try:
+            with open(dmg_meta_p, "r", encoding="utf-8") as _df:
+                dmg_meta = json.load(_df)
+            if not isinstance(dmg_meta, dict) or dmg_meta.get("verified_sha") != head_sha:
+                errors.append("DMG 验签记录过期: dmg-verified.json SHA (%s) != 当前 HEAD (%s)，重打包后必须重新执行 verify-dmg！" % (str(dmg_meta.get("verified_sha") if isinstance(dmg_meta, dict) else "")[:7], head_sha[:7]))
+            else:
+                raw_d_list = dmg_meta.get("local_qa_artifacts") if "local_qa_artifacts" in dmg_meta else dmg_meta.get("artifacts", [])
+                if not isinstance(raw_d_list, list):
+                    errors.append("dmg-verified.json 结构损坏: local_qa_artifacts 必须为数组！")
+                else:
+                    for _dx in raw_d_list:
+                        if not isinstance(_dx, dict):
+                            errors.append("dmg-verified.json 包含非对象条目！")
+                            continue
+                        _dp = str(_dx.get("dmg_path", ""))
+                        _dsha = str(_dx.get("sha256", "")).lower()
+                        if not _dp or os.path.islink(_dp) or not os.path.isfile(_dp):
+                            errors.append("DMG 产物文件缺失或为非法软链 (%s)，请重新执行 verify-dmg！" % _dp)
+                        elif _ve_sha256(_dp).lower() != _dsha:
+                            errors.append("DMG 产物磁盘 SHA-256 与 dmg-verified.json 不一致 (%s)，禁止验后替换产物！" % os.path.basename(_dp))
+        except Exception as exc:
+            errors.append("读取 dmg-verified.json 失败: %s" % exc)
 
 non_dmg_meta_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
-if os.path.isfile(non_dmg_meta_p):
-    try:
-        with open(non_dmg_meta_p, "r", encoding="utf-8") as _nf:
-            non_dmg_meta = json.load(_nf)
-        if not isinstance(non_dmg_meta, dict) or non_dmg_meta.get("verified_sha") != head_sha:
-            errors.append("非 DMG 产物校验记录过期: LOCAL_DIST_ARTIFACTS.json SHA (%s) != 当前 HEAD (%s)，重打包后必须重新执行 verify-artifacts！" % (str(non_dmg_meta.get("verified_sha") if isinstance(non_dmg_meta, dict) else "")[:7], head_sha[:7]))
-    except Exception as exc:
-        errors.append("读取 LOCAL_DIST_ARTIFACTS.json 失败: %s" % exc)
+if os.path.lexists(non_dmg_meta_p):
+    if os.path.islink(non_dmg_meta_p):
+        errors.append("非 DMG 产物记录安全阻断: LOCAL_DIST_ARTIFACTS.json 严禁为符号链接！")
+    else:
+        try:
+            with open(non_dmg_meta_p, "r", encoding="utf-8") as _nf:
+                non_dmg_meta = json.load(_nf)
+            if not isinstance(non_dmg_meta, dict) or non_dmg_meta.get("verified_sha") != head_sha or not isinstance(non_dmg_meta.get("artifacts"), list):
+                errors.append("非 DMG 产物校验记录过期或损坏: LOCAL_DIST_ARTIFACTS.json SHA (%s) != 当前 HEAD (%s)，重打包后必须重新执行 verify-artifacts！" % (str(non_dmg_meta.get("verified_sha") if isinstance(non_dmg_meta, dict) else "")[:7], head_sha[:7]))
+            else:
+                for _nx in non_dmg_meta["artifacts"]:
+                    if not isinstance(_nx, dict):
+                        errors.append("LOCAL_DIST_ARTIFACTS.json 包含非对象条目！")
+                        continue
+                    _np = str(_nx.get("path", ""))
+                    _nsha = str(_nx.get("sha256", "")).lower()
+                    if not _np or os.path.islink(_np) or not os.path.isfile(_np):
+                        errors.append("非 DMG 产物文件缺失或为非法软链 (%s)，请重新执行 verify-artifacts！" % _np)
+                    elif _ve_sha256(_np).lower() != _nsha:
+                        errors.append("非 DMG 产物磁盘 SHA-256 与 LOCAL_DIST_ARTIFACTS.json 不一致 (%s)，禁止验后替换产物！" % os.path.basename(_np))
+        except Exception as exc:
+            errors.append("读取 LOCAL_DIST_ARTIFACTS.json 失败: %s" % exc)
 
 # Gate R3: Multi-manifest version consistency verification (including package-lock.json & regional tauri.*.conf.json)
 def check_manifests():
@@ -6696,9 +7259,10 @@ def check_manifests():
             errors.append("解析 package-lock.json 失败: %s" % exc)
 
     tauri_cands = []
+    esc_root = glob.escape(repo_root)
     for pat in ("src-tauri/tauri.conf.json", "src-tauri/tauri.*.conf.json", "tauri.conf.json", "tauri.*.conf.json"):
-        for ab in sorted(glob.glob(os.path.join(repo_root, pat))):
-            if os.path.isfile(ab):
+        for ab in sorted(glob.glob(os.path.join(esc_root, pat))):
+            if not os.path.islink(ab) and os.path.isfile(ab):
                 rel = os.path.relpath(ab, repo_root).replace("\\", "/")
                 if rel not in tauri_cands:
                     tauri_cands.append(rel)
@@ -6782,14 +7346,14 @@ def check_manifests():
                     cur_sec = sec_hdr
                     continue
                 if cur_sec in sections and cur_sec not in seen_sec:
-                    mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', line)
+                    mv = re.match(r'''^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)([^"']+)\1''', line)
                     if mv:
                         seen_sec.add(cur_sec)
                         if mv.group(2) != expected_ver:
                             errors.append("清单版本不一致 (%s [%s]): 当前 '%s' != 目标 '%s'" % (rel_p, cur_sec, mv.group(2), expected_ver))
                 ml_st = _step_toml_ml(line, ml_st)
 
-    _ws_ver_re = re.compile(r"^\s*version(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})")
+    _ws_ver_re = re.compile(r"""^\s*(?:version|"version"|'version')(?:\.workspace\s*=\s*true|\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\})""")
     _skip_cargo_dirs = {".git", "target", "node_modules", ".wt-meta", ".wt-target"}
     checked_lock_pairs = set()
 
@@ -6812,24 +7376,24 @@ def check_manifests():
                 cs = sec_hdr
                 continue
             if cs == "package":
-                mn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
+                mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*(["'])(?!\1)([^"']+)\1""", ln)
                 if mn and not p_name:
                     p_name = mn.group(2)
-                if re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _ws_ver_re.match(ln):
+                if re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)[^"']+\1""", ln) or _ws_ver_re.match(ln):
                     p_ver = True
-            elif cs == "workspace.package" and re.match(r"""^\s*version\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
+            elif cs == "workspace.package" and re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)[^"']+\1""", ln):
                 has_ws_ver = True
             ml_s = _step_toml_ml(ln, ml_s)
         if p_name and p_ver:
             names.add(p_name)
         if has_ws_ver:
             bd = os.path.dirname(ab) or repo_root
-            for wroot, wdirs, wfiles in os.walk(bd):
-                wdirs[:] = sorted(d for d in wdirs if d not in _skip_cargo_dirs)
+            for wroot, wdirs, wfiles in os.walk(bd, followlinks=False):
+                wdirs[:] = sorted(d for d in wdirs if d not in _skip_cargo_dirs and not os.path.islink(os.path.join(wroot, d)))
                 if "Cargo.toml" not in wfiles:
                     continue
                 mp = os.path.join(wroot, "Cargo.toml")
-                if os.path.abspath(mp) == os.path.abspath(ab):
+                if os.path.islink(mp) or os.path.abspath(mp) == os.path.abspath(ab):
                     continue
                 mcs = ""
                 mml = ""
@@ -6844,7 +7408,7 @@ def check_manifests():
                         mcs = msec
                         continue
                     if mcs == "package":
-                        mmn = re.match(r"""^\s*name\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
+                        mmn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*(["'])(?!\1)([^"']+)\1""", mln)
                         if mmn and not mn_v:
                             mn_v = mmn.group(2)
                         if _ws_ver_re.match(mln):
@@ -6871,15 +7435,15 @@ def check_manifests():
         for blk in blocks:
             if _parse_toml_sec(blk[0]) != "[[package]]":
                 continue
-            if any(re.match(r"^\s*source\s*=", bln) for bln in blk[1:]):
+            if any(re.match(r"""^\s*(?:source|"source"|'source')\s*=""", bln) for bln in blk[1:]):
                 continue
             b_name = ""
             b_ver = None
             for bln in blk[1:]:
-                mn = re.match(r"""^\s*name\s*=\s*["']([^"']+)["']""", bln)
+                mn = re.match(r"""^\s*(?:name|"name"|'name')\s*=\s*["']([^"']+)["']""", bln)
                 if mn:
                     b_name = mn.group(1)
-                mv = re.match(r"""^\s*version\s*=\s*["']([^"']+)["']""", bln)
+                mv = re.match(r"""^\s*(?:version|"version"|'version')\s*=\s*["']([^"']+)["']""", bln)
                 if mv and b_ver is None:
                     b_ver = mv.group(1)
             if b_name in pkg_names and (lock_rel, b_name) not in checked_lock_pairs:
@@ -6905,7 +7469,7 @@ def check_manifests():
                 if cs == "package":
                     has_pkg = True
                 continue
-            mv = re.match(r'''^\s*version\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
+            mv = re.match(r'''^\s*(?:version|"version"|'version')\s*=\s*(["'])(?!\1)([^"']+)\1''', ln)
             if cs == "package" and mv and pkg_v is None:
                 pkg_v = mv.group(2)
             elif cs == "workspace.package" and mv and ws_v is None:
@@ -7033,9 +7597,12 @@ def register_item_png_hash(iid, label, abs_path):
     with open(abs_path, "rb") as _pf:
         sh = hashlib.sha256(_pf.read()).hexdigest()
     prev = cross_item_png_hashes.get(sh)
-    if prev and prev[0] != iid:
-        errors.append("[%s] 检测到跨用例复制重命名假图 (%s)！与 [%s] (%s) 的 PNG SHA-256 完全雷同 (%s)" % (iid, label, prev[0], prev[1], sh[:12]))
-    elif not prev:
+    if prev:
+        if prev[0] == iid:
+            errors.append("[%s] 检测到同用例内复制重命名假图 (%s 与 %s 的 PNG SHA-256 完全雷同: %s)，必须刷新/回读后独立采集！" % (iid, label, prev[1], sh[:12]))
+        else:
+            errors.append("[%s] 检测到跨用例复制重命名假图 (%s)！与 [%s] (%s) 的 PNG SHA-256 完全雷同 (%s)" % (iid, label, prev[0], prev[1], sh[:12]))
+    else:
         cross_item_png_hashes[sh] = (iid, label)
 
 real_qa_dir = os.path.realpath(os.path.join(qa_dir, "evidence"))
@@ -7110,7 +7677,11 @@ for idx, it in enumerate(items):
                     errors.append("[%s] 持久化证据时间戳早于本次打包时间: %s" % (iid, pers))
                 if prim and os.path.samefile(pers, prim):
                     errors.append("[%s] 持久化证据不能与主截图指向同一个文件，必须刷新/回读后独立采集！" % iid)
-                if pers.lower().endswith(".png"):
+                elif prim and _ve_sha256(pers) == _ve_sha256(prim):
+                    errors.append("[%s] 持久化证据内容与主证据字节完全雷同 (SHA-256=%s)，严禁直接复制主证据伪造持久化回读！" % (iid, _ve_sha256(pers)[:12]))
+                if kind in ("web_ui", "desktop_gui") and not pers.lower().endswith(".png"):
+                    errors.append("[%s] UI 功能 (%s) 持久化证据必须为硬刷新/应用重启后的真实 .png 截图: %s" % (iid, kind, pers))
+                elif pers.lower().endswith(".png"):
                     p_err = inspect_png(pers)
                     if p_err:
                         errors.append("[%s] 持久化截图无效: %s" % (iid, p_err))
@@ -7239,7 +7810,7 @@ def is_non_prod(p, base_ref=None):
 
 if diff_base_tag and b_mode in DELTA_MODES:
     live_diff = subprocess.check_output(
-        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMRD", "--name-only", tag_commit_ref(diff_base_tag), head_sha],
         text=True,
     ).splitlines()
     live_prod_files = sorted({f for f in live_diff if f and not is_non_prod(f, base_ref=diff_base_tag)})
@@ -7253,16 +7824,16 @@ else:
 stub_scan_files = set(live_prod_files)
 if b_mode == "rc_promoted_delta" and last_stable_tag and last_stable_tag != diff_base_tag:
     cycle_diff = subprocess.check_output(
-        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMR", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
+        ["git", "-C", repo_root, "-c", "core.quotepath=false", "diff", "--no-renames", "--diff-filter=ACMRD", "--name-only", tag_commit_ref(last_stable_tag), head_sha],
         text=True,
     ).splitlines()
     stub_scan_files.update(f for f in cycle_diff if f and not is_non_prod(f, base_ref=last_stable_tag))
 
-stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB)")
+stub_pattern = re.compile(r"(TODO\(stub\)|FIXME\(stub\)|NOT_IMPLEMENTED_STUB|\bunimplemented!\s*\()")
 live_stubs = []
 for rel in sorted(stub_scan_files):
     ab = os.path.join(repo_root, rel)
-    if os.path.isfile(ab):
+    if not os.path.islink(ab) and os.path.isfile(ab):
         try:
             with open(ab, "r", encoding="utf-8", errors="ignore") as fh:
                 for lno, line in enumerate(fh, 1):
@@ -7277,6 +7848,22 @@ if b_mode in DELTA_MODES + ("initial_release",):
     orphans = [f for f in live_prod_files if f not in covered_files]
     if orphans:
         errors.append("横向双向追溯失败 — 发现 %d 个未映射到任何一图一测用例的孤儿生产改动文件: %s" % (len(orphans), ", ".join(orphans[:15])))
+elif b_mode == "initial_golden_plus_entrypoints":
+    ep_rx = re.compile(
+        r"((^|/)(main|index|app|server|cli|mod|lib|routes?|router|page|layout)\.[A-Za-z0-9]+$|^src/[^/]+\.[A-Za-z0-9]+$|^src-tauri/src/[^/]+\.rs$|^cmd/[^/]+/[^/]+\.go$|^bin/[^/]+$)",
+        re.I,
+    )
+    req_eps = sorted([f for f in live_prod_files if ep_rx.search(f)])
+    if not req_eps and live_prod_files:
+        min_d = min(f.count("/") for f in live_prod_files)
+        req_eps = sorted([f for f in live_prod_files if f.count("/") == min_d])[:10]
+    scope_eps = [f for f in (scope.get("entrypoint_files") or []) if isinstance(f, str) and f in live_prod_files]
+    for se in scope_eps:
+        if se not in req_eps:
+            req_eps.append(se)
+    missing_eps = [f for f in req_eps if f not in covered_files]
+    if missing_eps:
+        errors.append("横向核心入口覆盖失败 (initial_golden_plus_entrypoints) — 发现 %d 个核心入口文件未映射到任何一图一测用例: %s" % (len(missing_eps), ", ".join(missing_eps[:15])))
 
 if errors:
     sys.stderr.write("=== [一图一测四维完备性门禁未通过 (%d 项阻断)] ===\n" % len(errors))
@@ -7288,6 +7875,27 @@ with open(os.path.join(qa_dir, "EVIDENCE_VERIFIED"), "w", encoding="utf-8") as v
     vf.write(head_sha + "\n")
 print("[四维完备性硬校验通过] 共核验 %d 项功能/黄金链路（清单版本一致、零孤儿改动文件、持久化齐全、PNG 像素熵合规、遥测零报错）。" % len(items))
 PY
+    then
+      VE_RC=0
+    else
+      VE_RC=$?
+    fi
+    if (( VE_RC != 0 )); then
+      if [[ "${LAST_SHA:-}" != "$HEAD_SHA" ]]; then
+        PRE_EV_VAL="$QA_ROUND"
+        NEXT_EV_ROUND=$(( QA_ROUND + 1 ))
+        printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "$NEXT_EV_ROUND" "EVIDENCE_FAILED" "$HEAD_SHA" "$PRE_EV_VAL" > "$QA_STATE"
+        if (( NEXT_EV_ROUND >= 3 )); then
+          echo "ERROR [发版 3 轮自愈硬熔断触发]: 连续 3 轮候选修复提交均未通过 verify-evidence 四维完备性硬门禁！立即停止打 Tag 并交人类裁决。" >&2
+          exit 42
+        fi
+      fi
+      exit "$VE_RC"
+    fi
+    compute_qa_matrix_seal "$QA_DIR" > "${QA_DIR}/EVIDENCE_SEAL"
+    if [[ "${LAST_VERDICT:-}" == "EVIDENCE_FAILED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]]; then
+      printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "${PRE_EV_ROUND:-0}" "EVIDENCE_VERIFIED" "$HEAD_SHA" "${PRE_EV_ROUND:-0}" > "$QA_STATE"
+    fi
     ;;
 
   judge)
@@ -7298,16 +7906,27 @@ PY
 
     HEAD_SHA="$(git rev-parse HEAD)"
     ensure_safe_state_path "${QA_DIR}/EVIDENCE_VERIFIED"
+    ensure_safe_state_path "${QA_DIR}/EVIDENCE_SEAL"
     ensure_safe_state_path "${QA_DIR}/QA_APPROVED"
+    ensure_safe_state_path "${QA_DIR}/QA_APPROVED_SEAL"
     if [[ ! -f "${QA_DIR}/EVIDENCE_VERIFIED" ]] || [[ "$(cat "${QA_DIR}/EVIDENCE_VERIFIED")" != "$HEAD_SHA" ]]; then
       echo "ERROR: 当前 HEAD (${HEAD_SHA:0:7}) 尚未通过确定性完备性校验，请先运行: scripts/release-preflight.sh verify-evidence ${TAG}" >&2
       exit 1
     fi
+    if [[ -f "${QA_DIR}/EVIDENCE_SEAL" ]]; then
+      CUR_MATRIX_SEAL="$(compute_qa_matrix_seal "$QA_DIR")"
+      if [[ "$(cat "${QA_DIR}/EVIDENCE_SEAL")" != "$CUR_MATRIX_SEAL" ]]; then
+        rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/EVIDENCE_SEAL" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md"
+        echo "ERROR: matrix.json、scope.json 或 evidence/ 实机证据在 verify-evidence 之后已被修改，请先重新运行: scripts/release-preflight.sh verify-evidence ${TAG}" >&2
+        exit 1
+      fi
+    fi
 
-    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]]; then
+    if qa_approved_is_fresh "$QA_DIR" "$HEAD_SHA"; then
       echo "[Info] 当前 HEAD (${HEAD_SHA:0:7}) 已获得独立多模态验图 APPROVED 通行证。"
       exit 0
     fi
+    rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL"
 
     QA_STATE="${QA_DIR}/qa-state.env"
     QA_ROUND=0
@@ -7444,8 +8063,9 @@ PY
     fi
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
-      printf 'QA_ROUND=0\nLAST_VERDICT=%q\nLAST_SHA=%q\n' "$VERDICT" "$HEAD_SHA" > "$QA_STATE"
+      printf 'QA_ROUND=0\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=0\n' "$VERDICT" "$HEAD_SHA" > "$QA_STATE"
       echo "$HEAD_SHA" > "${QA_DIR}/QA_APPROVED"
+      compute_qa_matrix_seal "$QA_DIR" > "${QA_DIR}/QA_APPROVED_SEAL"
       python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" <<'PY'
 import json, os, sys
 qa_dir, tag, sha = sys.argv[1:4]
@@ -7493,8 +8113,8 @@ PY
       exit 0
     else
       NEXT_ROUND=$(( QA_ROUND + 1 ))
-      printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\n' "$NEXT_ROUND" "$VERDICT" "$HEAD_SHA" > "$QA_STATE"
-      rm -f "${QA_DIR}/QA_APPROVED"
+      printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "$NEXT_ROUND" "$VERDICT" "$HEAD_SHA" "$NEXT_ROUND" > "$QA_STATE"
+      rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL"
       if (( NEXT_ROUND >= 3 )); then
         echo "ERROR [发版 3 轮自愈硬熔断触发]: 第 3 轮独立多模态验图仍未通过（详见 ${JUDGE_OUT}）！立即停止打 Tag 并交人类裁决。" >&2
         exit 42
@@ -7510,6 +8130,27 @@ PY
     REMOTE_RUN_STATUS="unknown"
     OFFLINE_PLAN="0"
     shift
+    # Pre-invalidate stale publish-plan.json as soon as candidate TAG is identifiable, before any option or env validation can exit early
+    _pp_prev_opt=""
+    for _pp_arg in "$@"; do
+      if [[ -n "$_pp_prev_opt" ]]; then
+        _pp_prev_opt=""
+        continue
+      fi
+      case "$_pp_arg" in
+        --remote-release-json|--remote-run-status) _pp_prev_opt="$_pp_arg" ;;
+        -*) ;;
+        *)
+          if [[ "$_pp_arg" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(rc|alpha|beta)\.(0|[1-9][0-9]*))?$ ]]; then
+            _cand_qa="${REPO_ROOT}/.wt-meta/release-qa/${_pp_arg}"
+            if [[ ! -L "${REPO_ROOT}/.wt-meta" && ! -L "${REPO_ROOT}/.wt-meta/release-qa" && ! -L "$_cand_qa" && ! -L "${_cand_qa}/publish-plan.json" ]]; then
+              rm -f "${_cand_qa}/publish-plan.json" 2>/dev/null || true
+            fi
+          fi
+          break
+          ;;
+      esac
+    done
     while (( $# > 0 )); do
       case "$1" in
         --remote-release-json)
@@ -7543,6 +8184,9 @@ PY
       echo "用法: scripts/release-preflight.sh publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <unknown|pending|failed|succeeded>] [--offline]" >&2
       exit 1
     fi
+    validate_tag_and_qa_dir "$TAG"
+    ensure_safe_state_path "${QA_DIR}/publish-plan.json"
+    rm -f "${QA_DIR}/publish-plan.json"
     case "$REMOTE_RUN_STATUS" in
       unknown|pending|failed|succeeded) ;;
       *)
@@ -7551,10 +8195,8 @@ PY
         ;;
     esac
     validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
-    validate_tag_and_qa_dir "$TAG"
-    rm -f "${QA_DIR}/publish-plan.json"
-    if [[ ! -f "${QA_DIR}/scope.json" ]]; then
-      echo "ERROR: 缺少 ${QA_DIR}/scope.json，请先执行 init-matrix ${TAG}！" >&2
+    if [[ ! -f "${QA_DIR}/scope.json" || -L "${QA_DIR}/scope.json" ]]; then
+      echo "ERROR: 缺少有效的 ${QA_DIR}/scope.json，请先执行 init-matrix ${TAG}！" >&2
       exit 1
     fi
     HEAD_SHA="$(git rev-parse HEAD)"
@@ -7562,6 +8204,7 @@ PY
     TMP_REM_ERR=""
     TMP_RUN_JSON=""
     REMOTE_PROBE_STATUS="unverified_offline"
+    RUN_PROBE_STATE="not_run"
     cleanup_plan_tmp() {
       [[ -n "$TMP_REM_JSON" ]] && rm -f "$TMP_REM_JSON" >/dev/null 2>&1 || true
       [[ -n "$TMP_REM_ERR" ]] && rm -f "$TMP_REM_ERR" >/dev/null 2>&1 || true
@@ -7569,8 +8212,8 @@ PY
     }
     trap cleanup_plan_tmp EXIT
     if [[ -n "$REMOTE_RELEASE_JSON" ]]; then
-      if [[ ! -f "$REMOTE_RELEASE_JSON" ]]; then
-        echo "ERROR: 找不到 --remote-release-json 文件: ${REMOTE_RELEASE_JSON}" >&2
+      if [[ ! -f "$REMOTE_RELEASE_JSON" || -L "$REMOTE_RELEASE_JSON" ]]; then
+        echo "ERROR: 找不到有效的 --remote-release-json 文件: ${REMOTE_RELEASE_JSON}" >&2
         exit 1
       fi
       REMOTE_PROBE_STATUS="from_file"
@@ -7588,36 +8231,71 @@ PY
       fi
       REMOTE_RELEASE_JSON="$TMP_REM_JSON"
       if [[ "$REMOTE_RUN_STATUS" == "unknown" ]] && [[ "$REMOTE_PROBE_STATUS" != "probe_error" ]]; then
+        TAG_COMMIT_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" 2>/dev/null || printf '%s' "$HEAD_SHA")"
         TMP_RUN_JSON="$(mktemp /tmp/rel-runs.XXXXXX)"
-        if ! gh run list --event push --branch "$TAG" --limit 20 --json status,conclusion > "$TMP_RUN_JSON" 2>/dev/null; then
+        if gh run list --event push --commit "$TAG_COMMIT_SHA" --limit 20 --json status,conclusion,headBranch > "$TMP_RUN_JSON" 2>/dev/null; then
+          RUN_PROBE_STATE="ok"
+        else
+          RUN_PROBE_STATE="probe_error"
           rm -f "$TMP_RUN_JSON" >/dev/null 2>&1 || true
           TMP_RUN_JSON=""
         fi
       fi
     fi
 
-    python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" "${REMOTE_RELEASE_JSON:-}" "$REMOTE_RUN_STATUS" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "$REMOTE_PROBE_STATUS" "${ALLOW_LOCAL_ASSET_CLOBBER:-0}" "${TMP_RUN_JSON:-}" <<'PY'
+    python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" "${REMOTE_RELEASE_JSON:-}" "$REMOTE_RUN_STATUS" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "$REMOTE_PROBE_STATUS" "${ALLOW_LOCAL_ASSET_CLOBBER:-0}" "${TMP_RUN_JSON:-}" "$RUN_PROBE_STATE" <<'PY'
 import hashlib, json, os, pathlib, re, sys
 
-qa_dir, tag, head_sha, rem_json_path, rem_run_status, env_pub, cfg_pub, probe_status, allow_clobber, rem_runs_json_path = sys.argv[1:11]
-if rem_run_status == "unknown" and rem_runs_json_path and os.path.isfile(rem_runs_json_path):
-    try:
-        runs_list = json.load(open(rem_runs_json_path, "r", encoding="utf-8"))
-        if isinstance(runs_list, list) and runs_list:
-            valid_runs = [r for r in runs_list if isinstance(r, dict)]
-            if valid_runs:
-                if any(str(r.get("status") or "").strip().lower() != "completed" for r in valid_runs):
+qa_dir, tag, head_sha, rem_json_path, rem_run_status, env_pub, cfg_pub, probe_status, allow_clobber, rem_runs_json_path, run_probe_state = sys.argv[1:12]
+try:
+    scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
+except Exception as exc:
+    sys.stderr.write("ERROR: 读取 scope.json 失败 (%s)，请先执行 init-matrix %s！\n" % (exc, tag))
+    sys.exit(1)
+if not isinstance(scope, dict) or scope.get("tag") != tag or scope.get("init_head_sha") != head_sha:
+    sys.stderr.write(
+        "ERROR: scope.json 已过期或与当前候选版本不一致 (scope.tag=%r, scope.init_head_sha=%s != HEAD %s)，请先在当前 HEAD 重新运行 init-matrix %s！\n"
+        % (scope.get("tag") if isinstance(scope, dict) else None, str(scope.get("init_head_sha", "") if isinstance(scope, dict) else "")[:7], head_sha[:7], tag)
+    )
+    sys.exit(1)
+
+if rem_run_status == "unknown":
+    if run_probe_state == "probe_error":
+        probe_status = "probe_error"
+    elif run_probe_state == "ok":
+        try:
+            if not rem_runs_json_path or not os.path.isfile(rem_runs_json_path):
+                raise ValueError("missing runs json")
+            runs_list = json.load(open(rem_runs_json_path, "r", encoding="utf-8"))
+            if not isinstance(runs_list, list) or any(not isinstance(r, dict) for r in runs_list):
+                raise ValueError("runs payload must be list of objects")
+            tag_runs = []
+            for r in runs_list:
+                hb = r.get("headBranch")
+                if hb is not None and not isinstance(hb, str):
+                    raise ValueError("invalid headBranch")
+                if hb is None or not hb.strip() or hb.strip() == tag:
+                    st_raw = r.get("status")
+                    if not isinstance(st_raw, str) or not st_raw.strip():
+                        raise ValueError("missing run status")
+                    tag_runs.append(r)
+            if tag_runs:
+                if any(str(r["status"]).strip().lower() != "completed" for r in tag_runs):
                     rem_run_status = "pending"
-                elif any(
-                    str(r.get("conclusion") or "").strip().lower() not in ("success", "neutral", "skipped")
-                    for r in valid_runs
-                ):
-                    rem_run_status = "failed"
-                elif any(str(r.get("conclusion") or "").strip().lower() == "success" for r in valid_runs):
-                    rem_run_status = "succeeded"
-    except Exception:
-        pass
-scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
+                else:
+                    concs = []
+                    for r in tag_runs:
+                        c_raw = r.get("conclusion")
+                        if not isinstance(c_raw, str) or not c_raw.strip():
+                            raise ValueError("completed run missing conclusion")
+                        concs.append(c_raw.strip().lower())
+                    if any(c not in ("success", "neutral", "skipped") for c in concs):
+                        rem_run_status = "failed"
+                    elif any(c == "success" for c in concs):
+                        rem_run_status = "succeeded"
+        except Exception:
+            probe_status = "probe_error"
+
 ci_creates = bool(scope.get("ci_creates_release", False))
 
 allowed_pubs = ("external-deploy", "ci-workflow", "local-explicit", "source-only")
@@ -7644,7 +8322,7 @@ else:
 
 local_upload_allowed = (asset_publisher == "local-explicit")
 is_prerelease_tag = ("-" in tag)
-
+expected_prerelease = bool(is_prerelease_tag)
 rem_exists = False
 rem_is_draft = False
 rem_is_prerelease = False
@@ -7656,34 +8334,48 @@ if rem_json_path and os.path.isfile(rem_json_path):
         if not isinstance(rdata, dict):
             probe_status = "probe_error"
         else:
-            if "tagName" in rdata and rdata.get("exists") is not False:
-                raw_tn = rdata.get("tagName")
-                if not isinstance(raw_tn, str) or not raw_tn.strip():
+            if "exists" in rdata and not isinstance(rdata.get("exists"), bool):
+                probe_status = "probe_error"
+            if "probe_status" in rdata:
+                if rdata.get("probe_status") not in ("ok", "not_found", "probe_error", "unverified_offline"):
                     probe_status = "probe_error"
-                elif raw_tn != tag:
-                    rem_tag_mismatch = raw_tn
-            if not rem_tag_mismatch and probe_status != "probe_error":
-                if "probe_status" in rdata:
-                    if rdata.get("probe_status") in ("ok", "not_found", "probe_error", "unverified_offline"):
-                        probe_status = str(rdata["probe_status"])
+                elif probe_status != "probe_error":
+                    probe_status = str(rdata["probe_status"])
+            if probe_status != "probe_error":
+                if rdata.get("exists") is True and probe_status in ("not_found", "probe_error", "unverified_offline"):
+                    probe_status = "probe_error"
+                elif rdata.get("exists") is False and probe_status == "ok":
+                    probe_status = "probe_error"
+            if probe_status != "probe_error":
+                is_neg_snap = (rdata.get("exists") is False) or (probe_status == "not_found")
+                if is_neg_snap:
+                    has_contradiction = (
+                        ("tagName" in rdata and rdata.get("tagName") not in (None, ""))
+                        or ("isDraft" in rdata and rdata.get("isDraft") not in (None, False))
+                        or ("isPrerelease" in rdata and rdata.get("isPrerelease") not in (None, False))
+                        or ("assets" in rdata and (not isinstance(rdata.get("assets"), list) or len(rdata.get("assets")) > 0))
+                    )
+                    if has_contradiction:
+                        probe_status = "probe_error"
                     else:
-                        probe_status = "probe_error"
-                if probe_status != "probe_error":
-                    if "exists" in rdata:
-                        if not isinstance(rdata.get("exists"), bool):
-                            probe_status = "probe_error"
-                        else:
-                            rem_exists = rdata["exists"]
-                            if probe_status == "from_file":
-                                probe_status = "ok" if rem_exists else "not_found"
-                    elif "tagName" in rdata:
-                        rem_exists = True
+                        rem_exists = False
                         if probe_status == "from_file":
-                            probe_status = "ok"
-                    elif probe_status in ("from_file", "ok"):
-                        probe_status = "probe_error"
-                if probe_status != "probe_error":
-                    if rem_exists:
+                            probe_status = "not_found"
+                else:
+                    if "tagName" in rdata:
+                        raw_tn = rdata.get("tagName")
+                        if not isinstance(raw_tn, str) or not raw_tn.strip():
+                            probe_status = "probe_error"
+                        elif raw_tn != tag:
+                            rem_tag_mismatch = raw_tn
+                    if not rem_tag_mismatch and probe_status != "probe_error":
+                        if rdata.get("exists") is True or "tagName" in rdata:
+                            rem_exists = True
+                            if probe_status == "from_file":
+                                probe_status = "ok"
+                        elif probe_status in ("from_file", "ok"):
+                            probe_status = "probe_error"
+                    if not rem_tag_mismatch and probe_status != "probe_error" and rem_exists:
                         raw_assets = rdata.get("assets")
                         schema_ok = (
                             isinstance(rdata.get("tagName"), str)
@@ -7695,7 +8387,10 @@ if rem_json_path and os.path.isfile(rem_json_path):
                                 isinstance(a, dict)
                                 and isinstance(a.get("name"), str)
                                 and bool(a.get("name").strip())
-                                and ("size" not in a or a.get("size") is None or (isinstance(a.get("size"), int) and not isinstance(a.get("size"), bool) and a.get("size") >= 0))
+                                and ("state" not in a or a.get("state") is None or (isinstance(a.get("state"), str) and bool(a.get("state").strip())))
+                                and isinstance(a.get("size"), int)
+                                and not isinstance(a.get("size"), bool)
+                                and a.get("size") >= 0
                                 for a in raw_assets
                             )
                         )
@@ -7707,8 +8402,6 @@ if rem_json_path and os.path.isfile(rem_json_path):
                             rem_is_draft = rdata["isDraft"]
                             rem_is_prerelease = rdata["isPrerelease"]
                             rem_assets = list(raw_assets)
-                    elif "assets" in rdata and not isinstance(rdata.get("assets"), list):
-                        probe_status = "probe_error"
     except Exception as exc:
         sys.stderr.write("ERROR: 解析远端 Release JSON 失败: %s\n" % exc)
         sys.exit(1)
@@ -7746,7 +8439,12 @@ def _is_checksum_meta_asset(aname):
         "shasums512.txt",
         "local_qa_sha256sums.txt",
         "remote_verified_sha256sums.txt",
+        "latest.json",
+        "releases.json",
+        "update.json",
     ):
+        return True
+    if re.match(r"^(?:latest|alpha|beta|rc)(?:-[a-z0-9_]+)*\.(?:yml|yaml|json)$", low):
         return True
     if low.endswith((
         ".sha256",
@@ -7780,25 +8478,30 @@ def _is_checksum_meta_asset(aname):
     )):
         return True
     if re.search(
-        r"(?:^|[_.-])(?:sha(?:1|256|384|512)?sums?|md5sums?|b2sums?|checksums?)(?:[_.-](?:txt|bsd|gnu|gpg|asc|sig))?(?:\.(?:txt|sum|sums|bsd))?$",
+        r"(?:^|[_.-])(?:sha(?:1|256|384|512)?sums?|md5sums?|b2sums?|checksums?)(?:[_.-][a-z0-9._-]+)?(?:\.(?:txt|sum|sums|bsd))?$",
         low,
     ):
         return True
     return False
 
-def _asset_size_valid_nonzero(a):
-    if "size" not in a or a.get("size") is None:
+def _asset_state_uploaded(a):
+    if "state" not in a or a.get("state") is None:
         return True
+    st = a.get("state")
+    return isinstance(st, str) and st.strip().lower() == "uploaded"
+
+def _asset_size_valid_nonzero(a):
     sz = a.get("size")
     return isinstance(sz, int) and not isinstance(sz, bool) and sz > 0
 
 all_assets_uploaded = all(
-    (not a.get("state") or str(a.get("state")).lower() == "uploaded") and _asset_size_valid_nonzero(a)
+    _asset_state_uploaded(a) and _asset_size_valid_nonzero(a)
     for a in rem_assets
 )
 has_deliverable_remote_asset = any(
     bool(str(a.get("name", "")).strip())
     and not _is_checksum_meta_asset(str(a.get("name", "")))
+    and _asset_state_uploaded(a)
     and _asset_size_valid_nonzero(a)
     for a in rem_assets
 )
@@ -7818,7 +8521,8 @@ elif has_remote_assets and not rem_is_draft:
 else:
     rem_asset_state = "absent_or_pending"
 
-prerelease_fix_required = bool(remote_verified and is_prerelease_tag and rem_exists and not rem_is_prerelease)
+prerelease_fix_required = bool(remote_verified and rem_exists and (bool(rem_is_prerelease) != expected_prerelease))
+exp_pre_str = "true" if expected_prerelease else "false"
 
 def _sha256_file(path):
     h = hashlib.sha256()
@@ -7845,6 +8549,7 @@ def _parse_checksum_manifest(path):
                     not fn_entry
                     or fn_entry != fn_entry.strip()
                     or fn_entry.startswith("-")
+                    or "#" in fn_entry
                     or "/" in fn_entry
                     or "\\" in fn_entry
                     or ".." in fn_entry
@@ -7858,44 +8563,58 @@ def _parse_checksum_manifest(path):
 
 local_qa = []
 local_dmg_stale = False
+local_ledger_corrupt = False
 dmg_p = os.path.join(qa_dir, "dmg-verified.json")
-has_dmg_meta = os.path.isfile(dmg_p)
-if has_dmg_meta:
-    try:
-        dmeta = json.load(open(dmg_p, "r", encoding="utf-8"))
-        if isinstance(dmeta, dict):
-            if dmeta.get("verified_sha") == head_sha:
-                if isinstance(dmeta.get("local_qa_artifacts"), list):
-                    local_qa = [x for x in dmeta["local_qa_artifacts"] if isinstance(x, dict)]
-                elif isinstance(dmeta.get("artifacts"), list):
-                    local_qa = [x for x in dmeta["artifacts"] if isinstance(x, dict)]
-                elif dmeta.get("dmg_filename") and dmeta.get("artifact_role", "local_qa") == "local_qa":
+if os.path.lexists(dmg_p):
+    if os.path.islink(dmg_p):
+        local_ledger_corrupt = True
+    else:
+        try:
+            dmeta = json.load(open(dmg_p, "r", encoding="utf-8"))
+            if not isinstance(dmeta, dict) or not isinstance(dmeta.get("verified_sha"), str):
+                local_ledger_corrupt = True
+            elif dmeta.get("verified_sha") == head_sha:
+                if "local_qa_artifacts" in dmeta:
+                    if not isinstance(dmeta.get("local_qa_artifacts"), list) or any(not isinstance(x, dict) for x in dmeta["local_qa_artifacts"]):
+                        local_ledger_corrupt = True
+                    else:
+                        local_qa = list(dmeta["local_qa_artifacts"])
+                elif "artifacts" in dmeta:
+                    if not isinstance(dmeta.get("artifacts"), list) or any(not isinstance(x, dict) for x in dmeta["artifacts"]):
+                        local_ledger_corrupt = True
+                    else:
+                        local_qa = list(dmeta["artifacts"])
+                elif dmeta.get("dmg_filename") and dmeta.get("sha256") and dmeta.get("artifact_role", "local_qa") == "local_qa":
                     local_qa = [dmeta]
             else:
                 local_dmg_stale = True
-    except Exception:
-        local_qa = []
-        local_dmg_stale = True
+        except Exception:
+            local_ledger_corrupt = True
 
 non_dmg_artifacts = []
 non_dmg_stale = False
 non_dmg_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
-if not local_dmg_stale and os.path.isfile(non_dmg_p):
-    try:
-        ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
-        if isinstance(ndm, dict) and ndm.get("verified_sha") == head_sha and isinstance(ndm.get("artifacts"), list):
-            non_dmg_artifacts = [x for x in ndm["artifacts"] if isinstance(x, dict)]
-        else:
-            non_dmg_stale = True
-    except Exception:
-        non_dmg_stale = True
+if not local_dmg_stale and not local_ledger_corrupt and os.path.lexists(non_dmg_p):
+    if os.path.islink(non_dmg_p):
+        local_ledger_corrupt = True
+    else:
+        try:
+            ndm = json.load(open(non_dmg_p, "r", encoding="utf-8"))
+            if not isinstance(ndm, dict) or not isinstance(ndm.get("verified_sha"), str) or not isinstance(ndm.get("artifacts"), list) or any(not isinstance(x, dict) for x in ndm["artifacts"]):
+                local_ledger_corrupt = True
+            elif ndm.get("verified_sha") == head_sha:
+                non_dmg_artifacts = list(ndm["artifacts"])
+            else:
+                non_dmg_stale = True
+        except Exception:
+            local_ledger_corrupt = True
 
 local_dmg_unsigned = any((x.get("codesign") != "verified_strict" or x.get("mounted_ok") is not True) for x in local_qa)
 local_integrity_ok = False
 local_distributable = []
 _reserved_manifests = {"sha256sums.txt", "sha256sums", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt"}
 _blocked_apple_exts = (".dmg", ".app", ".pkg", ".mpkg")
-if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local_qa or non_dmg_artifacts) and not local_dmg_unsigned:
+if local_upload_allowed and not local_ledger_corrupt and not local_dmg_stale and not non_dmg_stale and (local_qa or non_dmg_artifacts) and not local_dmg_unsigned:
     sums_pairs = _parse_checksum_manifest(os.path.join(qa_dir, "SHA256SUMS.txt"))
     expected_pairs = []
     seen_fn = set()
@@ -7906,6 +8625,7 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
         fn = str(x.get("dmg_filename", ""))
         if (
             not ap
+            or "#" in ap
             or os.path.islink(ap)
             or not os.path.isfile(ap)
             or len(rec_sha) != 64
@@ -7913,6 +8633,7 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
             or not fn
             or fn != fn.strip()
             or fn.startswith("-")
+            or "#" in fn
             or fn.lower() in _reserved_manifests
             or "/" in fn
             or "\\" in fn
@@ -7934,6 +8655,7 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
             real_ap = os.path.realpath(ap) if ap else ""
             if (
                 not ap
+                or "#" in ap
                 or os.path.islink(ap)
                 or not os.path.isfile(ap)
                 or len(rec_sha) != 64
@@ -7941,6 +8663,7 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
                 or not fn
                 or fn != fn.strip()
                 or fn.startswith("-")
+                or "#" in fn
                 or fn.lower() in _reserved_manifests
                 or "/" in fn
                 or "\\" in fn
@@ -7955,7 +8678,8 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
                 break
             seen_fn.add(fn)
             expected_pairs.append((rec_sha, fn))
-    if all_match and expected_pairs and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
+    has_deliverable_local = any(not _is_checksum_meta_asset(fn_chk) for _, fn_chk in expected_pairs)
+    if all_match and expected_pairs and has_deliverable_local and sums_pairs is not None and sorted(sums_pairs) == sorted(expected_pairs):
         local_integrity_ok = True
         local_distributable = list(local_qa) + list(non_dmg_artifacts)
 
@@ -7968,7 +8692,7 @@ allow_text_or_draft = False
 
 if not remote_verified:
     dist_status = "blocked_remote_state_unverified"
-    guidance = "无法确认远端 GitHub Release 状态（离线或 gh 查询失败，probe_status=%s），按安全默认禁止任何 Release 写入、草稿创建、上传或转正。" % probe_status
+    guidance = "无法确认远端 GitHub Release 或工作流状态（离线、gh 查询失败或快照自相矛盾，probe_status=%s），按安全默认禁止任何 Release 写入、草稿创建、上传或转正。" % probe_status
 elif asset_publisher == "external-deploy":
     allow_text_or_draft = (not ci_creates) and (not rem_exists)
     if rem_asset_state == "present":
@@ -8008,7 +8732,7 @@ elif asset_publisher == "source-only":
             guidance = "等待本仓 Tag CI 完成纯源码 Release 创建与公开；完成后重跑 publish-plan 校验预发布标记（本机不上传任何附件）。"
         else:
             dist_status = "ci_source_only_published"
-            guidance = "纯源码 Release 已由本仓 Tag CI 正式公开；若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=true。"
+            guidance = "纯源码 Release 已由本仓 Tag CI 正式公开；若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=%s。" % exp_pre_str
     elif rem_run_status == "failed":
         dist_status = "blocked_remote_run_failed"
         guidance = "远端标签关联工作流执行失败，禁止自动继续公开 source-only Release；请先排查远端流水线状态。"
@@ -8017,13 +8741,13 @@ elif asset_publisher == "source-only":
         guidance = "远端标签关联工作流仍在运行中，暂缓公开 source-only Release，待流水线完成后重跑 publish-plan。"
     elif rem_exists and not rem_is_draft:
         dist_status = "source_only_already_published"
-        guidance = "纯源码无附件 Release 已公开，无需重复创建（若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=true 并重跑 publish-plan 确认清零）。"
+        guidance = "纯源码无附件 Release 已公开，无需重复创建（若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=%s 并重跑 publish-plan 确认清零）。" % exp_pre_str
     else:
         allow_text_or_draft = not rem_exists
         allow_local_publish = True
         dist_status = "ready_for_source_only_release"
         if rem_exists and rem_is_draft:
-            guidance = "纯源码/仅文本发布模式（远端已存在无附件草稿）：无需重复 gh release create，核对发布说明与预发布标记后执行 gh release edit --draft=false 公开（禁止上传二进制或贴 QA 报告）。"
+            guidance = "纯源码/仅文本发布模式（远端已存在无附件草稿）：无需重复 gh release create，核对发布说明与预发布标记（--prerelease=%s）后执行 gh release edit --draft=false 公开（禁止上传二进制或贴 QA 报告）。" % exp_pre_str
         else:
             guidance = "纯源码/仅文本发布模式：允许使用仓库发布说明创建并公开无附件 Release（预发布标签须传 --prerelease，禁止上传二进制或把 QA 报告写入公开正文）。"
 else:
@@ -8042,6 +8766,10 @@ else:
     elif rem_run_status == "pending":
         dist_status = "blocked_remote_run_pending"
         guidance = "远端标签关联工作流仍在执行中，禁止在本机抢跑上传或转正 Release；请待远端流水线结束后重跑 publish-plan。"
+    elif local_ledger_corrupt:
+        allow_text_or_draft = not rem_exists
+        dist_status = "blocked_artifact_integrity_mismatch"
+        guidance = "本地产物校验台账损坏或包含非法符号链接，禁止上传；请重跑 record-build 并重新执行 verify-dmg 或 verify-artifacts。"
     elif local_dmg_stale or non_dmg_stale:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_stale_dmg_verification"
@@ -8057,7 +8785,7 @@ else:
     elif not local_integrity_ok:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_artifact_integrity_mismatch"
-        guidance = "本地产物文件缺失、软链/类型违规（如经 LOCAL_DIST_ARTIFACTS.json 夹带 .dmg/.app/.pkg）、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 或 verify-artifacts 校验当前产物。"
+        guidance = "本地产物文件缺失、路径含 '#' / 软链 / 类型违规（如经 LOCAL_DIST_ARTIFACTS.json 夹带 .dmg/.app/.pkg 或仅含校验元数据）、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 或 verify-artifacts 校验当前产物。"
     else:
         allow_asset_write = True
         allow_supp_checksum = True
@@ -8068,9 +8796,9 @@ else:
         if not rem_exists:
             guidance = "项目已显式授权本地受控分发且本地产物磁盘摘要与签名核验一致：允许使用仓库发布说明建 --draft（预发布传 --prerelease，严禁贴 QA 报告），上传已验签产物与干净 SHA256SUMS.txt 后执行 gh release edit --draft=false 转正公开。"
         elif rem_is_draft:
-            guidance = "项目已显式授权本地受控分发且远端已存在草稿 Release：跳过 gh release create，直接向现有草稿上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=true），核实后执行 gh release edit --draft=false 转正公开。"
+            guidance = "项目已显式授权本地受控分发且远端已存在草稿 Release：跳过 gh release create，直接向现有草稿上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=%s），核实后执行 gh release edit --draft=false 转正公开。" % exp_pre_str
         else:
-            guidance = "项目已显式授权本地受控分发且已显式开启 ALLOW_LOCAL_ASSET_CLOBBER=1：跳过建单与转正，直接向现有 Release 上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=true）。"
+            guidance = "项目已显式授权本地受控分发且已显式开启 ALLOW_LOCAL_ASSET_CLOBBER=1：跳过建单与转正，直接向现有 Release 上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=%s）。" % exp_pre_str
 
 plan = {
     "tag": tag,
@@ -8080,6 +8808,7 @@ plan = {
     "asset_publisher_source": pub_source,
     "local_asset_upload_allowed": local_upload_allowed,
     "is_prerelease_tag": is_prerelease_tag,
+    "expected_prerelease": expected_prerelease,
     "remote_probe_status": probe_status,
     "remote_run_status": rem_run_status,
     "remote_release_exists": rem_exists,
@@ -8114,6 +8843,7 @@ print("ASSET_PUBLISHER=%s" % asset_publisher)
 print("ASSET_PUBLISHER_SOURCE=%s" % pub_source)
 print("LOCAL_ASSET_UPLOAD_ALLOWED=%s" % _b(local_upload_allowed))
 print("IS_PRERELEASE_TAG=%s" % _b(is_prerelease_tag))
+print("EXPECTED_PRERELEASE=%s" % _b(expected_prerelease))
 print("REMOTE_PROBE_STATUS=%s" % probe_status)
 print("REMOTE_RELEASE_EXISTS=%s" % _b(rem_exists))
 print("REMOTE_RELEASE_IS_DRAFT=%s" % _b(rem_is_draft))
@@ -8141,10 +8871,11 @@ PY
     validate_tag_and_qa_dir "$TAG"
     ensure_safe_state_path "${QA_DIR}/qa-state.env"
     ensure_safe_state_path "${QA_DIR}/QA_APPROVED"
+    ensure_safe_state_path "${QA_DIR}/QA_APPROVED_SEAL"
     HEAD_NOW="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "发版标签: ${TAG} | 当前分支: $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) | HEAD: ${HEAD_NOW:0:7} | ASSET_PUBLISHER_CFG: ${RELEASE_ASSET_PUBLISHER:-${DEFAULT_RELEASE_ASSET_PUBLISHER:-default_fail_closed}}"
     [[ -f "${QA_DIR}/qa-state.env" ]] && cat "${QA_DIR}/qa-state.env" || echo "QA_ROUND=0"
-    if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_NOW" ]]; then
+    if qa_approved_is_fresh "$QA_DIR" "$HEAD_NOW"; then
       echo "RELEASE_QA_STATUS=APPROVED (${HEAD_NOW:0:7})"
     else
       echo "RELEASE_QA_STATUS=PENDING"
@@ -8156,13 +8887,21 @@ PY
     validate_tag_and_qa_dir "$TAG"
     rm -rf "$QA_DIR"
     if [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && command -v gh >/dev/null 2>&1; then
-      CUR_FREEZE_VAR="$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)"
-      if [[ "$CUR_FREEZE_VAR" == "$TAG" ]]; then
-        if gh variable delete RELEASE_FREEZE_TAG >/dev/null 2>&1; then
-          echo "已同步解除远端主干封版软锁 (RELEASE_FREEZE_TAG=${TAG})。"
-        else
-          echo "WARNING: 未能自动删除远端主干封版软锁 RELEASE_FREEZE_TAG=${TAG}（请检查网络或 gh 权限后手动执行: gh variable delete RELEASE_FREEZE_TAG）。" >&2
+      FREEZE_ERR_TMP="$(mktemp /tmp/rel-freeze-err.XXXXXX)"
+      if CUR_FREEZE_VAR="$(gh variable get RELEASE_FREEZE_TAG 2>"$FREEZE_ERR_TMP")"; then
+        rm -f "$FREEZE_ERR_TMP" >/dev/null 2>&1 || true
+        if [[ "$CUR_FREEZE_VAR" == "$TAG" ]]; then
+          if gh variable delete RELEASE_FREEZE_TAG >/dev/null 2>&1; then
+            echo "已同步解除远端主干封版软锁 (RELEASE_FREEZE_TAG=${TAG})。"
+          else
+            echo "WARNING: 未能自动删除远端主干封版软锁 RELEASE_FREEZE_TAG=${TAG}（请检查网络或 gh 权限后手动执行: gh variable delete RELEASE_FREEZE_TAG）。" >&2
+          fi
         fi
+      else
+        if ! grep -Eqi "not found|HTTP 404|no variable" "$FREEZE_ERR_TMP" 2>/dev/null; then
+          echo "WARNING: 查询远端主干封版软锁 RELEASE_FREEZE_TAG 失败（$(sed -n '1p' "$FREEZE_ERR_TMP" | cut -c1-160)）；若曾启用 --freeze-main 请人工核查: gh variable get RELEASE_FREEZE_TAG" >&2
+        fi
+        rm -f "$FREEZE_ERR_TMP" >/dev/null 2>&1 || true
       fi
     fi
     echo "已重置 ${TAG} 的本地发版预检与实机验收状态。"
@@ -8268,7 +9007,7 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
 
 1. **瞬态 `release/vX.Y.Z` 远端最新快照隔离校验（T0 强校验 `origin/<主干>`，防过期本地主干漏提交）**：
    - 加载 `source .wt-meta/env.sh`（若存在）。核对当前分支必须为 `release/vX.Y.Z`（若当前仍在 `main`/`master`，立即停止并按客户端指引**先 `git fetch origin` 再显式基于最新 `origin/<主干>`** 创建外部瞬态 Worktree：`git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> --no-cd -x cursor -- .` 或 `git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> -x agy`，Antigravity 桌面端运行 `git fetch origin && wt switch -c release/vX.Y.Z --base origin/<主干> --no-cd` 后从 Projects 打开该目录运行 `/ship-release vX.Y.Z`，杜绝基于落后的本地 `main`/`master` 切出发版分支）。
-   - **可选主干软封锁**：仅当用户显式传入 `--freeze-main` 时，执行 `gh variable set RELEASE_FREEZE_TAG --body "vX.Y.Z"`（并在第 6 步结束或熔断时执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁）；默认绝不锁 `main`，允许其他 Worktree 照常合入下一版新功能。
+   - **可选主干软封锁**：仅当用户显式传入 `--freeze-main` 时，执行 `gh variable set RELEASE_FREEZE_TAG --body "vX.Y.Z"`（并在第 6 步结束或熔断时校验归属后解锁 `[[ "$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)" == "vX.Y.Z" ]] && gh variable delete RELEASE_FREEZE_TAG`）；默认绝不锁 `main`，允许其他 Worktree 照常合入下一版新功能。
 
 2. **预检建账（SemVer 分层增量基线 + `refs/tags/` 消歧）、黄金主干冷启动与版本/发版文档对齐**：
    - 运行 `scripts/release-preflight.sh init-matrix vX.Y.Z`（首次执行自动校验 `FREEZE_SHA` 未落后于最新 `origin/<主干>`——若触发「发版基线过期阻断」且用户未指定锁定历史快照，立即自动执行 `git fetch origin && git rebase "origin/<主干>"` 对齐最新远端主干后重跑 `init-matrix`；所有标签对比强制走完整引用 `refs/tags/<tag>` 防同名分支歧义）：
@@ -8276,7 +9015,7 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
      - **跨 RC 晋升正式版（`vX.Y.Z` 且存在同序列 `vX.Y.Z-rc.N`）**：自动启用 `rc_promoted_delta`，实机增量矩阵锚定最近 `vX.Y.Z-rc.N`（支持零业务代码改动的纯净 RC 转正，同时仍对 `LAST_STABLE_TAG..HEAD` 全周期扫描 `Gate R2` 残桩与迁移告警，并将 `NOTES_START_TAG` 锚定上一正式版 `LAST_STABLE_TAG`；若需强制全量重测可传 `--full-since-stable` 或 `--base-tag <tag>`）；
      - 同时读取输出的 `TAG_POLICY`（`adaptive` 或 `trunk-first`）、`CI_CREATES_RELEASE`、`ASSET_PUBLISHER`、`LOCAL_ASSET_UPLOAD_ALLOWED` 与 `DOC_COVERAGE_SCRIPT`。
    - 若输出提示 `GOLDEN_STATUS=MISSING_NEEDS_INIT`（首次发版尚无 `docs/GOLDEN_JOURNEYS.md`），立即扫描应用顶层路由、桌面窗口入口或 CLI 核心子命令，创建 `docs/GOLDEN_JOURNEYS.md`（使用 `### S01: <核心链路名>` 标题格式固化 3–5 条黄金冒烟主链路：冷启动、核心鉴权/主页加载、核心创建保存与持久化回读、关键配置导出）。
-   - **打包前同步版本号与项目专属发版文档门禁（严禁触碰受保护根 `AGENTS.md`）**：运行 `scripts/release-preflight.sh sync-version vX.Y.Z`；若仓库存在项目级发版文档覆盖脚本或发版附属清单（如 `DOC_COVERAGE_SCRIPT=scripts/release-doc-coverage.mjs` 或 `.claude/skills/release/SKILL.md`），立即以 `--base "$NOTES_START_TAG"` 生成覆盖清单并补齐 `CHANGELOG.md`、`RELEASE_NOTES*.md`、`docs/` 等要求文件（**严禁修改受 `Gate 1` 保护的根 `AGENTS.md` / `REVIEW.md` / `.github/**`**），并在本地跑通该文档覆盖校验脚本确保零漏项。若产生了清单或发版文档变更，立即 `git add && git commit -m "chore(release): prepare vX.Y.Z"` 并重跑一次 `scripts/release-preflight.sh init-matrix vX.Y.Z` 刷新基线。
+   - **打包前同步版本号与项目专属发版文档门禁（严禁触碰受保护根 `AGENTS.md`）**：运行 `scripts/release-preflight.sh sync-version vX.Y.Z`；若仓库存在项目级发版文档覆盖脚本或发版附属清单（如 `DOC_COVERAGE_SCRIPT=scripts/release-doc-coverage.mjs` 或 `.claude/skills/release/SKILL.md`），立即以 `--base "$NOTES_START_TAG"` 生成覆盖清单并补齐 `CHANGELOG.md`、`RELEASE_NOTES*.md`、`docs/` 等要求文件（**严禁修改受 `Gate 1` 保护的根 `AGENTS.md` / `REVIEW.md` / `.github/**`**），并在本地跑通该文档覆盖校验脚本确保零漏项。若产生了清单或发版文档变更，立即精确暂存对应路径 `git add -- <变更的清单与发版文档路径> && git commit -m "chore(release): prepare vX.Y.Z"` 并重跑一次 `scripts/release-preflight.sh init-matrix vX.Y.Z` 刷新基线。
 
 3. **全量生产构建与零 Mock 真实产物拉起（严禁用 `dev` 模式或 Mock 顶替）**：
    - 执行 `scripts/release-preflight.sh record-build vX.Y.Z`（跑通 `AGENTS.md` 中的 `RELEASE_BUILD_CMD` 全量测试与生产打包，生成构建时间戳印章）；若项目配置为非 DMG 本地受控分发（`ASSET_PUBLISHER == local-explicit`，产出 CLI 二进制、tarball、wheel、Linux 或 Windows 安装包），构建完成后立即执行 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <产物1> [产物2 ...]` 落盘当前 `HEAD` 的 `LOCAL_DIST_ARTIFACTS.json` 与 `SHA256SUMS.txt`（`verify-artifacts` 拒绝 `.dmg` / `.app` / `.pkg` / `.mpkg`；独立 `.app` / `.pkg` 不支持直接走 `verify-artifacts`，macOS 桌面产物须封装为 `.dmg` 走下方 `verify-dmg`，或由 CI / `external-deploy` 签名分发）。
@@ -8297,28 +9036,28 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
    - 若实机测试、`verify-evidence` 或 `judge` 发现缺陷（且未触发退出码 `42`）：
      1. 定位根因，在 `release/vX.Y.Z` 分支编写修复代码并**强制补写一条覆盖该缺陷的自动化回归测试**（若本次封版捕获了非平凡疑难缺陷需沉淀经验，须在 `git commit` 提审 `r1` 前调用 `/ce-compound mode:headless` 并执行根受保护文件防污守卫，严禁触碰 `AGENTS.md` / `CONCEPTS.md`），`git commit` 提交；
      2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：确认受测应用与临时验证服务已停止后，立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
-     3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（macOS `.dmg` 重跑 `verify-dmg`，非 DMG `local-explicit` 产物重跑 `verify-artifacts`）重打最新真包，更新 `tested_sha` 并重采 `matrix.json` 中**全部验收项**（含本次修复新增涉及的生产文件与全部黄金主干，确保每份证据时间戳均晚于最新 `build.json` 的 `build_epoch`）的实机截图/回执证据，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
+     3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（macOS `.dmg` 重跑 `verify-dmg`，非 DMG `local-explicit` 产物重跑 `verify-artifacts`）重打最新真包，更新 `tested_sha` 并重采 `matrix.json` 中**全部验收项**（含本次修复新增涉及的生产文件与全部黄金主干，确保每份证据时间戳均晚于最新 `build.json` 的 `build_epoch`）的实机截图/回执证据，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先核对归属后执行 `[[ "$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)" == "vX.Y.Z" ]] && gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
 
 6. **受控分支感知打标（`trunk-first` vs `adaptive`）、按分发策略协同发布（建单与资产发布解耦）与发完即焚清理**：
    - **6A · 锁定 `TAG_TARGET_SHA`（自动适配 `TAG_POLICY=trunk-first` 受控主干打标门禁与常规双路径）**：
      执行 `git fetch origin --tags` 读取最新远端主干 `LATEST_TRUNK_SHA="$(git rev-parse origin/<主干>)"`、`CANDIDATE_SHA="$(git rev-parse HEAD)"`，以及 `scope.json` 中的 `FREEZE_SHA`、`NOTES_START_TAG`、`TAG_POLICY`、`CI_CREATES_RELEASE`、`ASSET_PUBLISHER` 与 `LOCAL_ASSET_UPLOAD_ALLOWED`：
      - **发版 PR 标签安全自检**：提交发版 PR 前核查 `git diff --name-only "$FREEZE_SHA" "$CANDIDATE_SHA"` 原则上不得包含 `Gate 1` 受保护路径；仅当尚未解耦的存量仓库被既有单测强制要求同步根 `AGENTS.md` 内的纯版本号行（经 `git diff "$FREEZE_SHA" "$CANDIDATE_SHA" -- AGENTS.md` 确认仅改动版本号字面量）时，方可同时附加 `--label "allow-governance-edit"`。
-     - **路径 A0（无清单仓库且零代码修改，`CANDIDATE_SHA == FREEZE_SHA`）**：无需提 PR，令 `TAG_TARGET_SHA="$FREEZE_SHA"`、`NEED_FORWARD_SYNC=0`。
+     - **路径 A0（无清单仓库且零代码修改，`CANDIDATE_SHA == FREEZE_SHA`）**：无需提 PR（若 `TAG_POLICY == trunk-first`，先确认 `"$FREEZE_SHA"` 上的 `ci.yml` push 工作流已跑绿），令 `TAG_TARGET_SHA="$FREEZE_SHA"`、`NEED_FORWARD_SYNC=0`。
      - **路径 A1（`LATEST_TRUNK_SHA == FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`，或 `TAG_POLICY == trunk-first` 强制受控分支先合入再打标）**：
-       - **若 `TAG_POLICY == trunk-first`（仓库配有 `verify-release-ci.*` 等受控分支 CI 证据校验，严禁走路径 B 直接对 `release/vX.Y.Z` 推 Tag！）且期间主干已前进（`LATEST_TRUNK_SHA != FREEZE_SHA`）**：若主干新提交可纳入本版，先 `git rebase "origin/<主干>"` 并删除 `scope.json` 重跑第 2–4 步（重新 `init-matrix`、`record-build`、刷新新 `HEAD` 实机截图证据、`verify-evidence` 与 `judge`，确保截图时间戳与新 `HEAD` 构建印章严格自洽）；若主干已合入下个大版本不可混入的特性，则保持本地分支仍检出在 `release/vX.Y.Z` 不变，直接将候选提交推送/合入远端受控维护分支 `git push origin HEAD:refs/heads/release/X.Y`（满足 `^release/[0-9]+\.[0-9]+$`），等待该受控分支 `ci.yml` push 全绿后对其打标。
+       - **若 `TAG_POLICY == trunk-first`（仓库配有 `verify-release-ci.*` 等受控分支 CI 证据校验，严禁走路径 B 直接对 `release/vX.Y.Z` 推 Tag！）且期间主干已前进（`LATEST_TRUNK_SHA != FREEZE_SHA`）**：若主干新提交可纳入本版，先 `git rebase "origin/<主干>"` 并删除 `scope.json` 重跑第 2–4 步（重新 `init-matrix`、`record-build`、刷新新 `HEAD` 实机截图证据、`verify-evidence` 与 `judge`，确保截图时间戳与新 `HEAD` 构建印章严格自洽）；若主干已合入下个大版本不可混入的特性，则保持本地分支仍检出在 `release/vX.Y.Z` 不变，直接将候选提交推送/合入远端受控维护分支 `git push origin HEAD:refs/heads/release/X.Y`（满足 `^release/[0-9]+\.[0-9]+$`），等待该受控分支 `ci.yml` push 全绿后执行 `git fetch origin`、校验 `git diff --quiet HEAD "origin/release/X.Y"`，令 `TAG_TARGET_SHA="$(git rev-parse origin/release/X.Y)"`、`NEED_FORWARD_SYNC=1`（6C 再将修复与版本号回流主干），跳过下方主干 PR 步骤直接进入 6B 打标。
        - 推送 `git push -u origin release/vX.Y.Z`，创建正式 PR（标题 `chore(release): vX.Y.Z`，按 `git diff --name-only "origin/<主干>...HEAD"` 精确填妥 `Declared File Bounds`，添加标签 `release-train`，若仅含版本号与发版文档变更（无封版期代码修复）则加 `skip-release-notes`），待 `governance-and-verify` 及仓库全部必过 PR 检查（含发版文档覆盖检查）绿灯后执行 `gh pr merge <PR号> --squash` 并 `git push origin --delete release/vX.Y.Z 2>/dev/null || true`（保持当前 Worktree 本地 `HEAD` 不切回主干，切勿传 `--delete-branch`）；合并成功后 `git fetch origin`、校验 `git diff --quiet HEAD "origin/<主干>"` 确认字节树 100% 一致，**若 `TAG_POLICY == trunk-first` 还须轮询确认合入后 `origin/<主干>` 最新提交上的 `ci.yml` push 工作流跑绿**，随后令 `TAG_TARGET_SHA="$(git rev-parse origin/<主干>)"`、`NEED_FORWARD_SYNC=0`（仅在 `TAG_POLICY == adaptive` 且 `gh pr merge` 因最后一秒其他 Worktree 插队被拒止时，方可执行 `gh pr close <PR号> 2>/dev/null || true` 转入路径 B）。
      - **路径 B（仅限 `TAG_POLICY == adaptive` 且主干已有并行新功能合入，`LATEST_TRUNK_SHA != FREEZE_SHA` 且 `CANDIDATE_SHA != FREEZE_SHA`）**：**绝不先合入主干再打标，也绝不在挂包转正前切分支覆盖本地构建产物**！先 `git push -u origin release/vX.Y.Z` 将纯净候选提交锚定至远端，令 `TAG_TARGET_SHA="$CANDIDATE_SHA"`、`NEED_FORWARD_SYNC=1`，立即进入 6B 完成打标与挂包发布。
    - **6B · 单枚推送 Annotated Tag + 先判发布策略再执行 Release 协同（严格分离「谁创建 Release」与「谁发布资产」）**：
      1. 若 `vX.Y.Z` 含预发布后缀（`-rc.` / `-alpha.` / `-beta.`）则设 `PRERELEASE_FLAG="--prerelease"`，否则设为空；执行 `git tag -a vX.Y.Z "$TAG_TARGET_SHA" -m "Release vX.Y.Z"` 并单枚推送 `git push origin "refs/tags/vX.Y.Z"`（用本地认证身份唤醒远端 Tag 工作流）。
      2. **执行确定性发布决策门禁**：先运行 `scripts/release-preflight.sh publish-plan vX.Y.Z`，同时核对项目仓库文档/专属发版规范中的发布方声明（**优先尊重项目指定的发布方；凡 `LOCAL_ASSET_UPLOAD_ALLOWED != true` 或 `ALLOW_ASSET_WRITE != true` 时一律严禁上传、补传或覆盖任何资产！**；注意：以下任何“待分发 / 远端失败 / 阻塞”仅停止后续 Release 发布动作，**绝不中断 6C 的路径 B 主干回流与 `RELEASE_FREEZE_TAG` 解锁清理**）：
-        - **模式 A（`ASSET_PUBLISHER == external-deploy`，独立部署仓负责签名、公证、校验清单与分发）**：**无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓对 GitHub Release 资产的写操作恒为 0**——只提交源码/版本改动、实机验收、双语发布说明与 Tag；**严禁**上传本地产物、**严禁**补传 `SHA256SUMS.txt`、**严禁** `--clobber` 覆盖已有资产、**严禁**从本机执行 `gh release edit --draft=false` 转正二进制 Release、**严禁**把 `.wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md` 等内部 QA 报告写入公开 Release 正文！若 `CI_CREATES_RELEASE == true`，先盯紧本仓 Tag 建单工作流（`if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi`，未完成则为 `pending`）并显式带状态重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"`，若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease=true` 并再次运行 `publish-plan` 确认 `PRERELEASE_FIX_REQUIRED == false`；若 `CI_CREATES_RELEASE == false` 且远端尚无 Release，仅允许使用仓库自身的发布说明文案创建无附件草稿或纯文本说明（带 `--verify-tag ${PRERELEASE_FLAG}`，绝不挂本地包）；若远端已有预发布误标（`PRERELEASE_FIX_REQUIRED == true`），立即执行 `gh release edit vX.Y.Z --prerelease=true`；若远端正式资产尚未到达或外部构建失败，报告 `pending_external_distribution`（待外部部署方分发）并按项目交接规范输出固定版本 Tag 与完整提交 SHA，然后继续执行 6C（保留 `release/vX.Y.Z` 工作树供后续复验）；若远端正式资产已挂载，仅允许按需下载做只读复验（`scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg> --remote-official`），绝不回传或覆盖任何文件。
-        - **模式 B（`ASSET_PUBLISHER == ci-workflow`，本仓 Tag CI 工作流负责构建与上传正式资产）**：**严禁抢跑 `gh release create` 或从本机上传/补传本地产物与 `SHA256SUMS.txt`**！先通过 `gh run list` 与 `if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi` 盯紧本仓 Tag 工作流终态，再显式传参重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"` 核查结果与预发布保护（`PRERELEASE_FIX_REQUIRED == true` 时立即执行 `gh release edit vX.Y.Z --prerelease=true` 并重跑 `publish-plan` 确认清零）；若 CI 失败或资产尚未到位，报告 `ci_distribution_failed` / `pending_ci_distribution` 并停止后续发布动作（严禁回退上传本地未签名验收包），随后仍须完成 6C 的主干回流与 `RELEASE_FREEZE_TAG` 解锁（保留 `release/vX.Y.Z` 工作树便于排查重试）；待远端正式资产挂载齐备后，按需执行只读 `verify-dmg --remote-official` 核验即可，绝不补传校验文件。
+        - **模式 A（`ASSET_PUBLISHER == external-deploy`，独立部署仓负责签名、公证、校验清单与分发）**：**无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓对 GitHub Release 资产的写操作恒为 0**——只提交源码/版本改动、实机验收、双语发布说明与 Tag；**严禁**上传本地产物、**严禁**补传 `SHA256SUMS.txt`、**严禁** `--clobber` 覆盖已有资产、**严禁**从本机执行 `gh release edit --draft=false` 转正二进制 Release、**严禁**把 `.wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md` 等内部 QA 报告写入公开 Release 正文！若 `CI_CREATES_RELEASE == true`，先盯紧本仓 Tag 建单工作流（`if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi`，未完成则为 `pending`）并显式带状态重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"`，若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease="${EXPECTED_PRERELEASE}"` 并再次运行 `publish-plan` 确认 `PRERELEASE_FIX_REQUIRED == false`；若 `CI_CREATES_RELEASE == false` 且远端尚无 Release，仅允许使用仓库自身的发布说明文案创建无附件草稿或纯文本说明（带 `--verify-tag ${PRERELEASE_FLAG}`，绝不挂本地包）；若远端已有预发布误标（`PRERELEASE_FIX_REQUIRED == true`），立即执行 `gh release edit vX.Y.Z --prerelease="${EXPECTED_PRERELEASE}"`；若远端正式资产尚未到达或外部构建失败，报告 `pending_external_distribution`（待外部部署方分发）并按项目交接规范输出固定版本 Tag 与完整提交 SHA，然后继续执行 6C（保留 `release/vX.Y.Z` 工作树供后续复验）；若远端正式资产已挂载，仅允许按需下载做只读复验（`scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg> --remote-official`），绝不回传或覆盖任何文件。
+        - **模式 B（`ASSET_PUBLISHER == ci-workflow`，本仓 Tag CI 工作流负责构建与上传正式资产）**：**严禁抢跑 `gh release create` 或从本机上传/补传本地产物与 `SHA256SUMS.txt`**！先通过 `gh run list` 与 `if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi` 盯紧本仓 Tag 工作流终态，再显式传参重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"` 核查结果与预发布保护（`PRERELEASE_FIX_REQUIRED == true` 时立即执行 `gh release edit vX.Y.Z --prerelease="${EXPECTED_PRERELEASE}"` 并重跑 `publish-plan` 确认清零）；若 CI 失败或资产尚未到位，报告 `ci_distribution_failed` / `pending_ci_distribution` 并停止后续发布动作（严禁回退上传本地未签名验收包），随后仍须完成 6C 的主干回流与 `RELEASE_FREEZE_TAG` 解锁（保留 `release/vX.Y.Z` 工作树便于排查重试）；待远端正式资产挂载齐备后，按需执行只读 `verify-dmg --remote-official` 核验即可，绝不补传校验文件。
         - **模式 C（`ASSET_PUBLISHER == unspecified`，未明确声明允许本地分发——安全默认禁传）**：严禁上传本地产物或从本机转正含二进制的草稿，报告 `pending_distribution_policy_unspecified`，提示项目维护者通过 `DEFAULT_RELEASE_ASSET_PUBLISHER` 明确指定 `external-deploy`、`ci-workflow`、`source-only` 或 `local-explicit`（若 `CI_CREATES_RELEASE == false` 且远端无 Release，最多保留无附件发布说明草稿），并继续执行 6C 清理。
-        - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；若 `CI_CREATES_RELEASE == true`，先执行 `if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi` 盯紧本仓 Tag 工作流完成并带状态重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"`（若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease=true` 并重跑 `publish-plan` 确认 `PRERELEASE_FIX_REQUIRED == false`；若为 `pending_ci_source_only_release` / `ci_distribution_failed` / `blocked_source_only_has_remote_assets` 则停止发布并在 6C 保留发版分支）；若 `CI_CREATES_RELEASE == false` 且 `DISTRIBUTION_STATUS == source_only_already_published` 但 `PRERELEASE_FIX_REQUIRED == true`，同样先执行 `gh release edit vX.Y.Z --prerelease=true` 并重跑 `publish-plan` 确认清零；若 `CI_CREATES_RELEASE == false` 且 `publish-plan` 返回 `ALLOW_LOCAL_PUBLISH_RELEASE == true`（远端无二进制附件），当 `REMOTE_RELEASE_EXISTS == false` 时使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，带 `--verify-tag ${PRERELEASE_FLAG}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release，当 `REMOTE_RELEASE_EXISTS == true` 且为无附件草稿时直接修正预发布标记并执行 `gh release edit vX.Y.Z --draft=false` 公开。
-        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：若此前尚未在当前 `HEAD` 执行过产物核验，先对 macOS `.dmg` 执行 `verify-dmg` 或对非 DMG 产物执行 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <file...>`，**并在产物核验后立即重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z` 刷新发布计划**；仅当最新 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时：若 `REMOTE_RELEASE_EXISTS == false`，执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格校验的本地产物与干净 `SHA256SUMS.txt` 后执行 `gh release edit vX.Y.Z --draft=false`（预发布加 `--latest=false`）正式公开；若 `REMOTE_RELEASE_EXISTS == true` 且 `REMOTE_RELEASE_IS_DRAFT == true`（重试续传空草稿），跳过 `gh release create` 直接向现有草稿上传已严格校验的本地产物与干净 `SHA256SUMS.txt`（若 `PRERELEASE_FIX_REQUIRED == true` 同步加 `--prerelease=true`）并执行 `gh release edit vX.Y.Z --draft=false` 正式公开（默认禁止 `--clobber` 覆盖远端已有资产或改写已公开非草稿 Release）。
+        - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；若 `CI_CREATES_RELEASE == true`，先执行 `if gh run watch <run-id> --exit-status; then RUN_STATUS=succeeded; else RUN_STATUS=failed; fi` 盯紧本仓 Tag 工作流完成并带状态重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z --remote-run-status "$RUN_STATUS"`（若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease="${EXPECTED_PRERELEASE}"` 并重跑 `publish-plan` 确认 `PRERELEASE_FIX_REQUIRED == false`；若为 `pending_ci_source_only_release` / `ci_distribution_failed` / `blocked_source_only_has_remote_assets` 则停止发布并在 6C 保留发版分支）；若 `CI_CREATES_RELEASE == false` 且 `DISTRIBUTION_STATUS == source_only_already_published` 但 `PRERELEASE_FIX_REQUIRED == true`，同样先执行 `gh release edit vX.Y.Z --prerelease="${EXPECTED_PRERELEASE}"` 并重跑 `publish-plan` 确认清零；若 `CI_CREATES_RELEASE == false` 且 `publish-plan` 返回 `ALLOW_LOCAL_PUBLISH_RELEASE == true`（远端无二进制附件），当 `REMOTE_RELEASE_EXISTS == false` 时使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，带 `--verify-tag ${PRERELEASE_FLAG}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release，当 `REMOTE_RELEASE_EXISTS == true` 且为无附件草稿时直接修正预发布标记并执行 `gh release edit vX.Y.Z --draft=false` 公开。
+        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：若此前尚未在当前 `HEAD` 执行过产物核验，先对 macOS `.dmg` 执行 `verify-dmg` 或对非 DMG 产物执行 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <file...>`，**并在产物核验后立即重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z` 刷新发布计划**；仅当最新 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时：若 `REMOTE_RELEASE_EXISTS == false`，执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格校验的本地产物与干净 `SHA256SUMS.txt` 后执行 `gh release edit vX.Y.Z --draft=false`（预发布加 `--latest=false`）正式公开；若 `REMOTE_RELEASE_EXISTS == true` 且 `REMOTE_RELEASE_IS_DRAFT == true`（重试续传空草稿），跳过 `gh release create` 直接向现有草稿上传已严格校验的本地产物与干净 `SHA256SUMS.txt`（若 `PRERELEASE_FIX_REQUIRED == true` 同步加 `--prerelease="${EXPECTED_PRERELEASE}"`）并执行 `gh release edit vX.Y.Z --draft=false` 正式公开（默认禁止 `--clobber` 覆盖远端已有资产或改写已公开非草稿 Release）。
    - **6C · 路径 B 主干前向回流同步与按分发态收尾清理**：
      - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge <PR号> --squash` 合入主干（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。合入后按 6B 分发终态收尾远端分支：仅当 `PRERELEASE_FIX_REQUIRED == false` 已确认且正式分发已确凿完成（`distributed_by_external`、`distributed_by_ci`、`ci_source_only_published`、`source_only_already_published`，或 `ready_for_source_only_release` / `ready_for_local_distribution` 已成功转正公开）时，分两条独立命令执行 `git push origin --delete chore/sync-release-vX.Y.Z 2>/dev/null || true` 与 `git push origin --delete release/vX.Y.Z 2>/dev/null || true`（防止单个已删引用导致整条多引用 push 原子失败）；凡处于任何待分发 / 远端草稿未转正 / 远端失败 / 只读未授权 / 预发布误标未清零 / 阻塞状态（`pending_*` / `ci_distribution_failed` / `remote_assets_present_readonly` / `ci_creates_release_no_local_upload` / `blocked_*` 或 `PRERELEASE_FIX_REQUIRED == true`），仅执行 `git push origin --delete chore/sync-release-vX.Y.Z 2>/dev/null || true`（保留 `release/vX.Y.Z` 远端与本地分支），并立即 `git checkout release/vX.Y.Z` 切回发版分支，确保后续排查重试或 `verify-dmg --remote-official` 只读复验仍通过分支门禁。
-     - 若开启了 `--freeze-main` 则务必执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干。若 6B 正式分发已完成，输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）；若 6B 处于待分发 / 远端失败 / 阻塞状态，则**保留 `release/vX.Y.Z` 工作树不输出 `wt remove` 指令**，仅输出当前分发状态摘要、固定 Tag/SHA 交接信息与后续只读复验/重试指引。
+     - 若开启了 `--freeze-main` 则务必先核对归属再执行 `[[ "$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)" == "vX.Y.Z" ]] && gh variable delete RELEASE_FREEZE_TAG` 解锁主干。若 6B 正式分发已完成，输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）；若 6B 处于待分发 / 远端失败 / 阻塞状态，则**保留 `release/vX.Y.Z` 工作树不输出 `wt remove` 指令**，仅输出当前分发状态摘要、固定 Tag/SHA 交接信息与后续只读复验/重试指引。
 ~~~~
 
 #### 3.4 生成封账型评审宪章 `REVIEW.md`
