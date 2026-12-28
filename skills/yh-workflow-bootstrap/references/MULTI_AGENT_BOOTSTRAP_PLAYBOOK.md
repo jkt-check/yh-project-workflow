@@ -4305,6 +4305,7 @@ case "$SUBCMD" in
     validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
 
     python3 - "$REPO_ROOT" "$QA_DIR" "$TAG" "$TRUNK_REF" "$FREEZE_SHA" "$HEAD_SHA" "$OVERRIDE_BASE_TAG" "$FORCE_FULL_STABLE" "$RESET_DEFAULT_BASE" "$ALLOW_HIST_SHA" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" <<'PY'
+import fnmatch
 import glob
 import json
 import os
@@ -4860,15 +4861,149 @@ has_controlled_tag_gate = any(
     os.path.isfile(os.path.join(repo_root, sp))
     for sp in ("scripts/verify-release-ci.mjs", "scripts/verify-release-ci.js", "scripts/verify-release-ci.sh", "scripts/verify-release-ci.py")
 )
+def _strip_yaml_val(raw_v):
+    s = raw_v.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        i = 1
+        out = []
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s):
+                out.append(s[i + 1])
+                i += 2
+                continue
+            if s[i] == q:
+                if q == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out).strip()
+            out.append(s[i])
+            i += 1
+        return ""
+    return re.sub(r"[ \t]+#.*$", "", s).strip()
+
+def _split_yaml_flow(inner):
+    items = []
+    cur = []
+    q = ""
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if q:
+            if q == '"' and ch == "\\" and i + 1 < len(inner):
+                cur.append(ch)
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            cur.append(ch)
+        elif ch == ",":
+            tok = _strip_yaml_val("".join(cur))
+            if tok:
+                items.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tok = _strip_yaml_val("".join(cur))
+    if tok:
+        items.append(tok)
+    return items
+
+def _wf_creates_release_for_tag(clean_lines, wclean, target_tag):
+    if not re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)", wclean):
+        return False
+    if not re.search(r"\btags\s*:", wclean):
+        return False
+    tag_pats = []
+    ignore_pats = []
+    saw_tags = False
+    idx = 0
+    n = len(clean_lines)
+    while idx < n:
+        ln = clean_lines[idx]
+        m = re.match(r"^([ \t]*)(tags(?:-ignore)?)\s*:(.*)$", ln)
+        if not m:
+            idx += 1
+            continue
+        ind = len(m.group(1).expandtabs(2))
+        key = m.group(2)
+        rest = m.group(3).strip()
+        if rest.startswith("#"):
+            rest = ""
+        if key == "tags":
+            saw_tags = True
+        dest = tag_pats if key == "tags" else ignore_pats
+        if rest.startswith("["):
+            eb = rest.rfind("]")
+            if eb == -1:
+                return True
+            dest.extend(_split_yaml_flow(rest[1:eb]))
+            idx += 1
+        elif rest:
+            v = _strip_yaml_val(rest)
+            if v:
+                dest.append(v)
+            idx += 1
+        else:
+            idx += 1
+            while idx < n:
+                sub = clean_lines[idx]
+                if not sub.strip():
+                    idx += 1
+                    continue
+                sub_ind = len(sub[: len(sub) - len(sub.lstrip())].expandtabs(2))
+                sub_str = sub.strip()
+                if sub_ind < ind or (sub_ind == ind and not sub_str.startswith("-")):
+                    break
+                if sub_str.startswith("-"):
+                    v = _strip_yaml_val(sub_str[1:].strip())
+                    if v:
+                        dest.append(v)
+                    idx += 1
+                else:
+                    break
+    if not saw_tags:
+        return False
+    if not tag_pats:
+        return True
+    matched = False
+    for raw_p in tag_pats:
+        neg = raw_p.startswith("!")
+        pat = raw_p[1:] if neg else raw_p
+        if pat.startswith("refs/tags/"):
+            pat = pat[10:]
+        if pat and fnmatch.fnmatchcase(target_tag, pat):
+            matched = not neg
+    if matched:
+        for ig in ignore_pats:
+            ig_p = ig.lstrip("!")
+            if ig_p.startswith("refs/tags/"):
+                ig_p = ig_p[10:]
+            if ig_p and fnmatch.fnmatchcase(target_tag, ig_p):
+                matched = False
+                break
+    return matched
+
 for wf in wf_files:
     try:
         wtxt = open(wf, "r", encoding="utf-8", errors="ignore").read()
     except OSError:
         continue
-    wclean = "\n".join(ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#"))
+    clean_lns = [ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#")]
+    wclean = "\n".join(clean_lns)
     if "verify-release-ci" in wclean or "verify-master-ci" in wclean:
         has_controlled_tag_gate = True
-    if re.search(r"\btags\s*:", wclean) and re.search(r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)", wclean):
+    if _wf_creates_release_for_tag(clean_lns, wclean, tag):
         ci_creates_release = True
 if tag_policy not in ("trunk-first", "adaptive"):
     tag_policy = "trunk-first" if has_controlled_tag_gate else "adaptive"
@@ -5401,48 +5536,74 @@ out_p, tag, sha, ep, cmd = sys.argv[1:6]
 with open(out_p, "w", encoding="utf-8") as fh:
     json.dump({"tag": tag, "built_sha": sha, "build_epoch": float(ep), "build_cmd": cmd}, fh, indent=2)
 PY
-    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/LOCAL_DIST_ARTIFACTS.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
+    rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/dmg-verified.json" "${QA_DIR}/LOCAL_DIST_ARTIFACTS.json" "${QA_DIR}/SHA256SUMS.txt" "${QA_DIR}/LOCAL_QA_SHA256SUMS.txt" "${QA_DIR}/REMOTE_VERIFIED_SHA256SUMS.txt" "${QA_DIR}/publish-plan.json"
+    rm -rf "${QA_DIR}/staged-app"
     echo "[Gate R4/R5 通过] 已签发生产构建基线印章 (SHA=${BUILT_SHA:0:7}, epoch=${BUILD_EPOCH})。"
     ;;
 
   verify-dmg)
     VERIFY_DMG_ROLE="local_qa"
+    SEEN_DMG_ROLE_FLAG=""
+    END_DMG_OPTS=0
     TAG=""
     DMG_PATH=""
     FALLBACK_APP=""
     shift
     while (( $# > 0 )); do
-      case "$1" in
-        --remote-official)
-          VERIFY_DMG_ROLE="remote_official"
-          REQUIRE_STRICT_CODESIGN=1
-          shift
-          ;;
-        --local-qa)
-          VERIFY_DMG_ROLE="local_qa"
-          shift
-          ;;
-        -*)
-          echo "ERROR: verify-dmg 未知参数 '$1'（支持: --local-qa | --remote-official）" >&2
-          exit 1
-          ;;
-        *)
-          if [[ -z "$TAG" ]]; then
-            TAG="$1"
-          elif [[ -z "$DMG_PATH" ]]; then
-            DMG_PATH="$1"
-          elif [[ -z "$FALLBACK_APP" ]]; then
-            FALLBACK_APP="$1"
-          else
-            echo "ERROR: verify-dmg 多余参数 '$1'" >&2
+      if (( END_DMG_OPTS == 0 )); then
+        case "$1" in
+          --remote-official)
+            if [[ -n "$SEEN_DMG_ROLE_FLAG" && "$SEEN_DMG_ROLE_FLAG" != "remote_official" ]]; then
+              echo "ERROR: verify-dmg 参数 --local-qa 与 --remote-official 互斥，不能同时传入！" >&2
+              exit 1
+            fi
+            SEEN_DMG_ROLE_FLAG="remote_official"
+            VERIFY_DMG_ROLE="remote_official"
+            shift
+            continue
+            ;;
+          --local-qa)
+            if [[ -n "$SEEN_DMG_ROLE_FLAG" && "$SEEN_DMG_ROLE_FLAG" != "local_qa" ]]; then
+              echo "ERROR: verify-dmg 参数 --local-qa 与 --remote-official 互斥，不能同时传入！" >&2
+              exit 1
+            fi
+            SEEN_DMG_ROLE_FLAG="local_qa"
+            VERIFY_DMG_ROLE="local_qa"
+            shift
+            continue
+            ;;
+          --)
+            END_DMG_OPTS=1
+            shift
+            continue
+            ;;
+          -*)
+            echo "ERROR: verify-dmg 未知参数 '$1'（支持: --local-qa | --remote-official | --）" >&2
             exit 1
-          fi
-          shift
-          ;;
-      esac
+            ;;
+        esac
+      fi
+      if [[ -z "$TAG" ]]; then
+        TAG="$1"
+      elif [[ -z "$DMG_PATH" ]]; then
+        DMG_PATH="$1"
+      elif [[ -z "$FALLBACK_APP" ]]; then
+        FALLBACK_APP="$1"
+      else
+        echo "ERROR: verify-dmg 多余参数 '$1'" >&2
+        exit 1
+      fi
+      shift
     done
+    if [[ "$VERIFY_DMG_ROLE" == "remote_official" ]]; then
+      REQUIRE_STRICT_CODESIGN=1
+    fi
     if [[ -z "$TAG" ]] || [[ -z "$DMG_PATH" ]]; then
       echo "用法: scripts/release-preflight.sh verify-dmg <vX.Y.Z> <path/to/app.dmg> [fallback.app] [--remote-official]" >&2
+      exit 1
+    fi
+    if [[ -L "$DMG_PATH" ]]; then
+      echo "ERROR: verify-dmg 拒绝符号链接 .dmg 路径（请直接传入真实 .dmg 产物文件）: $DMG_PATH" >&2
       exit 1
     fi
     validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
@@ -5659,6 +5820,16 @@ mounted_ok = (mounted_ok_raw == "1")
 is_distributable = bool(role == "local_qa" and eff_pub == "local-explicit" and mounted_ok and cs == "verified_strict")
 
 fname = os.path.basename(dmg_p)
+_reserved_manifests = {"sha256sums.txt", "sha256sums", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt"}
+if (
+    not fname
+    or fname != fname.strip()
+    or fname.startswith("-")
+    or fname.lower() in _reserved_manifests
+    or any(ord(c) < 32 or ord(c) == 127 for c in fname)
+):
+    sys.stderr.write("ERROR: .dmg 产物文件名非法或与保留校验清单名冲突: %r\n" % fname)
+    sys.exit(1)
 entry = {
     "dmg_path": os.path.abspath(dmg_p),
     "dmg_filename": fname,
@@ -5711,7 +5882,7 @@ else:
             and item.get("codesign") == "verified_strict"
         )
 dist_list = [x for x in local_qa if x.get("distributable") is True]
-top_entry = entry if (role == "local_qa" or not prev_top) else {
+top_entry = entry if (role == "local_qa" or not prev_top or prev_top.get("artifact_role") != "local_qa") else {
     "dmg_path": prev_top.get("dmg_path", entry["dmg_path"]),
     "dmg_filename": prev_top.get("dmg_filename", entry["dmg_filename"]),
     "sha256": prev_top.get("sha256", entry["sha256"]),
@@ -5786,6 +5957,9 @@ if role == "local_qa":
         os.unlink(dist_sums_p)
 elif (eff_pub != "local-explicit" or has_unsigned_local_dmg or not combined_dist_pairs) and os.path.isfile(dist_sums_p):
     os.unlink(dist_sums_p)
+plan_p = os.path.join(qa_dir, "publish-plan.json")
+if os.path.isfile(plan_p):
+    os.unlink(plan_p)
 PY
     # 若当前 HEAD 已获 judge 签发 QA_APPROVED，同步刷新内部 QA 报告 RELEASE_VERIFICATION.md（严格区分本地验收包与远端只读复验包，禁止混写且严禁贴入外部部署模式公开正文）
     if [[ -f "${QA_DIR}/QA_APPROVED" ]] && [[ "$(cat "${QA_DIR}/QA_APPROVED")" == "$HEAD_SHA" ]] && [[ -f "${QA_DIR}/matrix.json" ]] && [[ -f "${QA_DIR}/scope.json" ]]; then
@@ -5816,6 +5990,13 @@ for art in local_list:
     lines.append("- Local QA Build (non-distributable=%s): `%s` (`SHA256: %s`, codesign: `%s`)" % (str(not bool(art.get("distributable", False))).lower(), art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
 for rart in remote_list:
     lines.append("- Remote Official Audited Artifact (read-only): `%s` (`SHA256: %s`, codesign: `%s`)" % (rart.get("dmg_filename"), rart.get("sha256"), rart.get("codesign")))
+nd_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
+if os.path.isfile(nd_p):
+    nd = json.load(open(nd_p, "r", encoding="utf-8"))
+    if isinstance(nd, dict) and nd.get("verified_sha") == sha and isinstance(nd.get("artifacts"), list):
+        for nart in nd["artifacts"]:
+            if isinstance(nart, dict) and nart.get("filename"):
+                lines.append("- Local Non-DMG Verified Artifact (distributable=%s): `%s` (`SHA256: %s`)" % (str(bool(nart.get("distributable", False))).lower(), nart.get("filename"), nart.get("sha256")))
 if scope.get("migration_files") or scope.get("env_templates_changed"):
     lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
 with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
@@ -5830,10 +6011,33 @@ PY
     ;;
 
   verify-artifacts)
-    TAG="${2:-}"
-    shift 2 2>/dev/null || true
-    if [[ -z "$TAG" ]] || (( $# == 0 )); then
-      echo "用法: scripts/release-preflight.sh verify-artifacts <vX.Y.Z> <file1> [file2 ...]" >&2
+    TAG=""
+    END_VA_OPTS=0
+    declare -a VA_FILES=()
+    shift
+    while (( $# > 0 )); do
+      if (( END_VA_OPTS == 0 )); then
+        case "$1" in
+          --)
+            END_VA_OPTS=1
+            shift
+            continue
+            ;;
+          -*)
+            echo "ERROR: verify-artifacts 未知选项 '$1'（用法: scripts/release-preflight.sh verify-artifacts <vX.Y.Z> [--] <file1> [file2 ...]）" >&2
+            exit 1
+            ;;
+        esac
+      fi
+      if [[ -z "$TAG" ]]; then
+        TAG="$1"
+      else
+        VA_FILES+=("$1")
+      fi
+      shift
+    done
+    if [[ -z "$TAG" ]] || (( ${#VA_FILES[@]} == 0 )); then
+      echo "用法: scripts/release-preflight.sh verify-artifacts <vX.Y.Z> [--] <file1> [file2 ...]" >&2
       exit 1
     fi
     validate_release_asset_publisher "${RELEASE_ASSET_PUBLISHER:-$DEFAULT_RELEASE_ASSET_PUBLISHER}" || exit 1
@@ -5844,8 +6048,8 @@ PY
       exit 1
     fi
     HEAD_SHA="$(git rev-parse HEAD)"
-    python3 - "$QA_DIR" "$HEAD_SHA" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "$@" <<'PY'
-import hashlib, json, os, sys
+    python3 - "$QA_DIR" "$HEAD_SHA" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "${VA_FILES[@]}" <<'PY'
+import hashlib, json, os, pathlib, sys
 qa_dir, head_sha, env_pub, cfg_pub = sys.argv[1:5]
 file_args = sys.argv[5:]
 bp = os.path.join(qa_dir, "build.json")
@@ -5865,14 +6069,19 @@ if os.path.isfile(scope_p):
         ci_creates = False
 eff_pub = env_pub.strip() or cfg_pub.strip() or ("ci-workflow" if ci_creates else "unspecified")
 
-BLOCKED_EXTS = (".dmg", ".app", ".pkg")
+BLOCKED_EXTS = (".dmg", ".app", ".pkg", ".mpkg")
+RESERVED_NAMES = {"sha256sums.txt", "sha256sums", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt"}
 seen_names = set()
 entries = []
 for raw_p in file_args:
-    abs_p = os.path.abspath(raw_p)
+    raw_norm = raw_p.rstrip("/\\") or raw_p
+    abs_p = os.path.abspath(raw_norm)
+    if os.path.islink(raw_norm) or os.path.islink(abs_p):
+        sys.stderr.write("ERROR: verify-artifacts 拒绝符号链接产物路径（请传入真实构建产物文件）: %s\n" % raw_p)
+        sys.exit(1)
+    real_p = os.path.realpath(abs_p)
     fn = os.path.basename(abs_p)
-    low_fn = fn.lower()
-    if any(low_fn.endswith(ext) for ext in BLOCKED_EXTS) or any(abs_p.lower().endswith(ext) for ext in BLOCKED_EXTS):
+    if any(part.lower().endswith(BLOCKED_EXTS) for p_chk in (abs_p, real_p) for part in pathlib.PurePath(p_chk).parts):
         sys.stderr.write("ERROR: verify-artifacts 仅适用于非 Apple 安装包产物（如 CLI/tarball/wheel/Linux/Windows 包）；macOS .dmg/.app/.pkg 必须走 verify-dmg 严格签名核验，拒绝: %s\n" % raw_p)
         sys.exit(1)
     if not os.path.isfile(abs_p) or os.path.getsize(abs_p) <= 0:
@@ -5881,8 +6090,19 @@ for raw_p in file_args:
     if os.path.getmtime(abs_p) + 1.0 < build_epoch:
         sys.stderr.write("ERROR: 产物文件修改时间早于本次 record-build 构建时间（严禁复用旧构建产物）: %s\n" % raw_p)
         sys.exit(1)
-    if not fn or "/" in fn or "\\" in fn or ".." in fn:
-        sys.stderr.write("ERROR: 产物文件名非法: %s\n" % fn)
+    if fn.lower() in RESERVED_NAMES:
+        sys.stderr.write("ERROR: 产物文件名与发版校验清单保留名冲突（禁止将 %s 本身作为构建产物传入）\n" % fn)
+        sys.exit(1)
+    if (
+        not fn
+        or fn != fn.strip()
+        or fn.startswith("-")
+        or "/" in fn
+        or "\\" in fn
+        or ".." in fn
+        or any(ord(c) < 32 or ord(c) == 127 for c in fn)
+    ):
+        sys.stderr.write("ERROR: 产物文件名非法（禁止首尾空白、前导连字符、控制字符或路径分隔符）: %r\n" % fn)
         sys.exit(1)
     if fn in seen_names:
         sys.stderr.write("ERROR: 产物文件名重复: %s\n" % fn)
@@ -5941,6 +6161,9 @@ if eff_pub == "local-explicit" and not dmg_has_unsigned:
             df.write("%s  %s\n" % (item["sha256"], item["filename"]))
 elif os.path.isfile(dist_sums_p):
     os.unlink(dist_sums_p)
+plan_p = os.path.join(qa_dir, "publish-plan.json")
+if os.path.isfile(plan_p):
+    os.unlink(plan_p)
 print("[非 DMG 产物校验通过] 已校验 %d 份产物并写入 %s (asset_publisher=%s)。" % (len(entries), out_p, eff_pub))
 PY
     ;;
@@ -6813,6 +7036,13 @@ if os.path.isfile(dmg_p):
         lines.append("- Local QA Build (non-distributable=%s): `%s` (`SHA256: %s`, codesign: `%s`)" % (str(not bool(art.get("distributable", False))).lower(), art.get("dmg_filename"), art.get("sha256"), art.get("codesign")))
     for rart in remote_list:
         lines.append("- Remote Official Audited Artifact (read-only): `%s` (`SHA256: %s`, codesign: `%s`)" % (rart.get("dmg_filename"), rart.get("sha256"), rart.get("codesign")))
+nd_p = os.path.join(qa_dir, "LOCAL_DIST_ARTIFACTS.json")
+if os.path.isfile(nd_p):
+    nd = json.load(open(nd_p, "r", encoding="utf-8"))
+    if isinstance(nd, dict) and nd.get("verified_sha") == sha and isinstance(nd.get("artifacts"), list):
+        for nart in nd["artifacts"]:
+            if isinstance(nart, dict) and nart.get("filename"):
+                lines.append("- Local Non-DMG Verified Artifact (distributable=%s): `%s` (`SHA256: %s`)" % (str(bool(nart.get("distributable", False))).lower(), nart.get("filename"), nart.get("sha256")))
 if scope.get("migration_files") or scope.get("env_templates_changed"):
     lines.append("- Migration / Env Notice: touched `%s`" % ", ".join(scope.get("migration_files", []) + scope.get("env_templates_changed", [])))
 with open(os.path.join(qa_dir, "RELEASE_VERIFICATION.md"), "w", encoding="utf-8") as out:
@@ -6914,7 +7144,7 @@ PY
     fi
 
     python3 - "$QA_DIR" "$TAG" "$HEAD_SHA" "${REMOTE_RELEASE_JSON:-}" "$REMOTE_RUN_STATUS" "${RELEASE_ASSET_PUBLISHER:-}" "${DEFAULT_RELEASE_ASSET_PUBLISHER:-}" "$REMOTE_PROBE_STATUS" "${ALLOW_LOCAL_ASSET_CLOBBER:-0}" <<'PY'
-import hashlib, json, os, sys
+import hashlib, json, os, pathlib, re, sys
 
 qa_dir, tag, head_sha, rem_json_path, rem_run_status, env_pub, cfg_pub, probe_status, allow_clobber = sys.argv[1:10]
 scope = json.load(open(os.path.join(qa_dir, "scope.json"), "r", encoding="utf-8"))
@@ -6949,6 +7179,7 @@ rem_exists = False
 rem_is_draft = False
 rem_is_prerelease = False
 rem_assets = []
+rem_tag_mismatch = ""
 if rem_json_path and os.path.isfile(rem_json_path):
     try:
         rdata = json.load(open(rem_json_path, "r", encoding="utf-8"))
@@ -6966,6 +7197,8 @@ if rem_json_path and os.path.isfile(rem_json_path):
             elif probe_status == "from_file":
                 probe_status = "probe_error"
             if rem_exists:
+                if "tagName" in rdata and str(rdata.get("tagName") or "") != tag:
+                    rem_tag_mismatch = str(rdata.get("tagName") or "")
                 rem_is_draft = bool(rdata.get("isDraft", False))
                 rem_is_prerelease = bool(rdata.get("isPrerelease", False))
                 if isinstance(rdata.get("assets"), list):
@@ -6974,14 +7207,37 @@ if rem_json_path and os.path.isfile(rem_json_path):
         sys.stderr.write("ERROR: 解析远端 Release JSON 失败: %s\n" % exc)
         sys.exit(1)
 
+if rem_tag_mismatch:
+    sys.stderr.write("ERROR: 远端 Release tagName (%s) 与当前请求标签 (%s) 不一致！\n" % (rem_tag_mismatch, tag))
+    sys.exit(1)
+
 remote_verified = probe_status in ("ok", "not_found")
 has_remote_assets = remote_verified and (len(rem_assets) > 0)
+
+def _is_checksum_meta_asset(aname):
+    low = aname.strip().lower()
+    return (
+        low in ("sha256sums.txt", "sha256sums", "checksums.txt", "shasums256.txt", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt")
+        or low.endswith((".sha256", ".sha256.txt", ".sha256sum", ".asc", ".sig"))
+    )
+
+all_assets_uploaded = all((not a.get("state") or str(a.get("state")).lower() == "uploaded") for a in rem_assets)
+has_deliverable_remote_asset = any(
+    bool(str(a.get("name", "")).strip()) and not _is_checksum_meta_asset(str(a.get("name", "")))
+    for a in rem_assets
+)
 
 if not remote_verified:
     rem_asset_state = "unverified"
 elif rem_run_status == "failed":
     rem_asset_state = "ci_failed"
-elif has_remote_assets:
+elif rem_run_status == "pending":
+    rem_asset_state = "workflow_pending"
+elif has_remote_assets and rem_is_draft:
+    rem_asset_state = "draft_pending"
+elif has_remote_assets and (not all_assets_uploaded or not has_deliverable_remote_asset):
+    rem_asset_state = "incomplete_assets"
+elif has_remote_assets and not rem_is_draft:
     rem_asset_state = "present"
 else:
     rem_asset_state = "absent_or_pending"
@@ -6996,19 +7252,30 @@ def _sha256_file(path):
     return h.hexdigest()
 
 def _parse_checksum_manifest(path):
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or os.path.islink(path):
         return None
     pairs = []
     try:
         with open(path, "r", encoding="utf-8") as fh:
             for raw_ln in fh:
-                ln = raw_ln.strip()
-                if not ln:
+                ln = raw_ln.rstrip("\r\n")
+                if not ln.strip():
                     continue
-                parts = ln.split(None, 1)
-                if len(parts) != 2:
+                m = re.match(r"^([0-9a-fA-F]{64}) [ *](.+)$", ln)
+                if not m:
                     return None
-                pairs.append((parts[0].lower(), parts[1].strip()))
+                fn_entry = m.group(2)
+                if (
+                    not fn_entry
+                    or fn_entry != fn_entry.strip()
+                    or fn_entry.startswith("-")
+                    or "/" in fn_entry
+                    or "\\" in fn_entry
+                    or ".." in fn_entry
+                    or any(ord(c) < 32 or ord(c) == 127 for c in fn_entry)
+                ):
+                    return None
+                pairs.append((m.group(1).lower(), fn_entry))
     except Exception:
         return None
     return pairs
@@ -7050,6 +7317,8 @@ if not local_dmg_stale and os.path.isfile(non_dmg_p):
 local_dmg_unsigned = any((x.get("codesign") != "verified_strict" or x.get("mounted_ok") is not True) for x in local_qa)
 local_integrity_ok = False
 local_distributable = []
+_reserved_manifests = {"sha256sums.txt", "sha256sums", "local_qa_sha256sums.txt", "remote_verified_sha256sums.txt"}
+_blocked_apple_exts = (".dmg", ".app", ".pkg", ".mpkg")
 if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local_qa or non_dmg_artifacts) and not local_dmg_unsigned:
     sums_pairs = _parse_checksum_manifest(os.path.join(qa_dir, "SHA256SUMS.txt"))
     expected_pairs = []
@@ -7061,13 +7330,18 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
         fn = str(x.get("dmg_filename", ""))
         if (
             not ap
+            or os.path.islink(ap)
             or not os.path.isfile(ap)
             or len(rec_sha) != 64
             or any(c not in "0123456789abcdef" for c in rec_sha)
             or not fn
+            or fn != fn.strip()
+            or fn.startswith("-")
+            or fn.lower() in _reserved_manifests
             or "/" in fn
             or "\\" in fn
             or ".." in fn
+            or any(ord(c) < 32 or ord(c) == 127 for c in fn)
             or os.path.basename(ap) != fn
             or fn in seen_fn
             or _sha256_file(ap).lower() != rec_sha
@@ -7081,20 +7355,24 @@ if local_upload_allowed and not local_dmg_stale and not non_dmg_stale and (local
             ap = str(x.get("path", ""))
             rec_sha = str(x.get("sha256", "")).lower()
             fn = str(x.get("filename", ""))
-            low_ap = ap.lower()
-            low_fn = fn.lower()
+            real_ap = os.path.realpath(ap) if ap else ""
             if (
                 not ap
+                or os.path.islink(ap)
                 or not os.path.isfile(ap)
                 or len(rec_sha) != 64
                 or any(c not in "0123456789abcdef" for c in rec_sha)
                 or not fn
+                or fn != fn.strip()
+                or fn.startswith("-")
+                or fn.lower() in _reserved_manifests
                 or "/" in fn
                 or "\\" in fn
                 or ".." in fn
+                or any(ord(c) < 32 or ord(c) == 127 for c in fn)
                 or os.path.basename(ap) != fn
                 or fn in seen_fn
-                or any(low_ap.endswith(ext) or low_fn.endswith(ext) for ext in (".dmg", ".app", ".pkg"))
+                or any(part.lower().endswith(_blocked_apple_exts) for p_chk in (ap, real_ap) for part in pathlib.PurePath(p_chk).parts)
                 or _sha256_file(ap).lower() != rec_sha
             ):
                 all_match = False
@@ -7135,34 +7413,47 @@ elif asset_publisher == "ci-workflow":
         guidance = "等待本仓 Tag CI 构建并发布正式资产；业务仓本机对附件写操作恒为 0。"
 elif asset_publisher == "unspecified":
     allow_text_or_draft = (not ci_creates) and (not rem_exists)
-    if rem_asset_state == "present":
+    if has_remote_assets:
         dist_status = "remote_assets_present_readonly"
         guidance = "远端已存在资产且项目未显式授权本地分发；保持只读，禁止上传、补传或覆盖。"
     else:
         dist_status = "pending_distribution_policy_unspecified"
         guidance = "项目未显式声明资产发布方（安全默认禁用本地上传）；请通过 DEFAULT_RELEASE_ASSET_PUBLISHER 指定 external-deploy / ci-workflow / source-only / local-explicit。"
 elif asset_publisher == "source-only":
-    if ci_creates:
-        dist_status = "ci_managed_source_only_release"
-        guidance = "纯源码 Release 由本仓 Tag CI 托管；本机不上传任何二进制附件。"
-    elif has_remote_assets:
+    if has_remote_assets:
         dist_status = "blocked_source_only_has_remote_assets"
-        guidance = "远端 Release 已挂载二进制附件，禁止以 source-only 模式直接转正公开，请人工核对后处理。"
+        guidance = "远端 Release 已挂载二进制或校验附件，禁止以 source-only 模式直接转正公开，请人工核对后处理。"
+    elif ci_creates:
+        if rem_run_status == "failed":
+            dist_status = "ci_distribution_failed"
+            guidance = "远端纯源码 Tag CI 发布工作流执行失败，请排查远端流水线后重试（本机不上传任何二进制附件）。"
+        elif rem_run_status == "pending" or not rem_exists or rem_is_draft:
+            dist_status = "pending_ci_source_only_release"
+            guidance = "等待本仓 Tag CI 完成纯源码 Release 创建与公开；完成后重跑 publish-plan 校验预发布标记（本机不上传任何附件）。"
+        else:
+            dist_status = "ci_source_only_published"
+            guidance = "纯源码 Release 已由本仓 Tag CI 正式公开；若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=true。"
     elif rem_exists and not rem_is_draft:
         dist_status = "source_only_already_published"
-        guidance = "纯源码无附件 Release 已公开，无需重复发布。"
+        guidance = "纯源码无附件 Release 已公开，无需重复创建（若 PRERELEASE_FIX_REQUIRED=true 请执行 gh release edit --prerelease=true）。"
     else:
         allow_text_or_draft = not rem_exists
         allow_local_publish = True
         dist_status = "ready_for_source_only_release"
-        guidance = "纯源码/仅文本发布模式：允许使用仓库发布说明创建并公开无附件 Release，禁止上传二进制或把 QA 报告写入公开正文。"
+        if rem_exists and rem_is_draft:
+            guidance = "纯源码/仅文本发布模式（远端已存在无附件草稿）：无需重复 gh release create，核对发布说明与预发布标记后执行 gh release edit --draft=false 公开（禁止上传二进制或贴 QA 报告）。"
+        else:
+            guidance = "纯源码/仅文本发布模式：允许使用仓库发布说明创建并公开无附件 Release（预发布标签须传 --prerelease，禁止上传二进制或把 QA 报告写入公开正文）。"
 else:
     if ci_creates:
         dist_status = "ci_creates_release_no_local_upload"
-        guidance = "仓库存在自动创建 Release 的 Tag CI 工作流；避免本机抢跑建单或覆盖远端资产。"
+        guidance = "仓库存在匹配当前版本标签的自动创建 Release Tag CI 工作流；避免本机抢跑建单或覆盖远端资产。"
     elif has_remote_assets and allow_clobber != "1":
         dist_status = "blocked_existing_remote_assets"
         guidance = "远端 Release 已存在正式资产，默认禁止 --clobber 覆盖（仅在人工明确确认并设置 ALLOW_LOCAL_ASSET_CLOBBER=1 时放行）。"
+    elif rem_exists and not rem_is_draft and allow_clobber != "1":
+        dist_status = "blocked_existing_published_release"
+        guidance = "远端 Release 已处于公开非草稿状态，默认禁止向已公开 Release 事后补挂或改写二进制资产（防撞 GitHub Immutable Releases；仅在未开启不可变发布且人工确认设置 ALLOW_LOCAL_ASSET_CLOBBER=1 时放行）。"
     elif rem_run_status == "failed":
         dist_status = "blocked_remote_run_failed"
         guidance = "远端发布工作流执行失败，禁止自动回退至本机上传；请先排查远端构建状态。"
@@ -7181,7 +7472,7 @@ else:
     elif not local_integrity_ok:
         allow_text_or_draft = not rem_exists
         dist_status = "blocked_artifact_integrity_mismatch"
-        guidance = "本地产物文件缺失、类型违规（如经 LOCAL_DIST_ARTIFACTS.json 夹带 .dmg/.app/.pkg）、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 或 verify-artifacts 校验当前产物。"
+        guidance = "本地产物文件缺失、软链/类型违规（如经 LOCAL_DIST_ARTIFACTS.json 夹带 .dmg/.app/.pkg）、磁盘 SHA-256 与校验记录不一致或缺少匹配的 SHA256SUMS.txt，禁止上传；请重新执行 verify-dmg 或 verify-artifacts 校验当前产物。"
     else:
         allow_asset_write = True
         allow_supp_checksum = True
@@ -7189,7 +7480,12 @@ else:
         allow_local_publish = True
         allow_text_or_draft = not rem_exists
         dist_status = "ready_for_local_distribution"
-        guidance = "项目已显式授权本地受控分发且本地产物磁盘摘要与签名核验一致：允许使用仓库发布说明建 --draft（不贴 QA 报告），上传已验签产物与干净 SHA256SUMS.txt 后转正公开。"
+        if not rem_exists:
+            guidance = "项目已显式授权本地受控分发且本地产物磁盘摘要与签名核验一致：允许使用仓库发布说明建 --draft（预发布传 --prerelease，严禁贴 QA 报告），上传已验签产物与干净 SHA256SUMS.txt 后执行 gh release edit --draft=false 转正公开。"
+        elif rem_is_draft:
+            guidance = "项目已显式授权本地受控分发且远端已存在草稿 Release：跳过 gh release create，直接向现有草稿上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=true），核实后执行 gh release edit --draft=false 转正公开。"
+        else:
+            guidance = "项目已显式授权本地受控分发且已显式开启 ALLOW_LOCAL_ASSET_CLOBBER=1：跳过建单与转正，直接向现有 Release 上传已验签产物与干净 SHA256SUMS.txt（若 PRERELEASE_FIX_REQUIRED=true 同步修正 --prerelease=true）。"
 
 plan = {
     "tag": tag,
@@ -7272,8 +7568,11 @@ PY
     if [[ "${RELEASE_OFFLINE:-0}" != "1" ]] && command -v gh >/dev/null 2>&1; then
       CUR_FREEZE_VAR="$(gh variable get RELEASE_FREEZE_TAG 2>/dev/null || true)"
       if [[ "$CUR_FREEZE_VAR" == "$TAG" ]]; then
-        gh variable delete RELEASE_FREEZE_TAG >/dev/null 2>&1 || true
-        echo "已同步解除远端主干封版软锁 (RELEASE_FREEZE_TAG=${TAG})。"
+        if gh variable delete RELEASE_FREEZE_TAG >/dev/null 2>&1; then
+          echo "已同步解除远端主干封版软锁 (RELEASE_FREEZE_TAG=${TAG})。"
+        else
+          echo "WARNING: 未能自动删除远端主干封版软锁 RELEASE_FREEZE_TAG=${TAG}（请检查网络或 gh 权限后手动执行: gh variable delete RELEASE_FREEZE_TAG）。" >&2
+        fi
       fi
     fi
     echo "已重置 ${TAG} 的本地发版预检与实机验收状态。"
@@ -7390,7 +7689,7 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
    - **打包前同步版本号与项目专属发版文档门禁（严禁触碰受保护根 `AGENTS.md`）**：运行 `scripts/release-preflight.sh sync-version vX.Y.Z`；若仓库存在项目级发版文档覆盖脚本或发版附属清单（如 `DOC_COVERAGE_SCRIPT=scripts/release-doc-coverage.mjs` 或 `.claude/skills/release/SKILL.md`），立即以 `--base "$NOTES_START_TAG"` 生成覆盖清单并补齐 `CHANGELOG.md`、`RELEASE_NOTES*.md`、`docs/` 等要求文件（**严禁修改受 `Gate 1` 保护的根 `AGENTS.md` / `REVIEW.md` / `.github/**`**），并在本地跑通该文档覆盖校验脚本确保零漏项。若产生了清单或发版文档变更，立即 `git add && git commit -m "chore(release): prepare vX.Y.Z"` 并重跑一次 `scripts/release-preflight.sh init-matrix vX.Y.Z` 刷新基线。
 
 3. **全量生产构建与零 Mock 真实产物拉起（严禁用 `dev` 模式或 Mock 顶替）**：
-   - 执行 `scripts/release-preflight.sh record-build vX.Y.Z`（跑通 `AGENTS.md` 中的 `RELEASE_BUILD_CMD` 全量测试与生产打包，生成构建时间戳印章）。
+   - 执行 `scripts/release-preflight.sh record-build vX.Y.Z`（跑通 `AGENTS.md` 中的 `RELEASE_BUILD_CMD` 全量测试与生产打包，生成构建时间戳印章）；若项目配置为非 DMG 本地受控分发（`ASSET_PUBLISHER == local-explicit`，产出 CLI 二进制、tarball、wheel、Linux 或 Windows 安装包），构建完成后立即执行 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <产物1> [产物2 ...]` 落盘当前 `HEAD` 的 `LOCAL_DIST_ARTIFACTS.json` 与 `SHA256SUMS.txt`（macOS `.dmg` / `.app` / `.pkg` 一律走下方 `verify-dmg`）。
    - 按项目真实交付形态拉起实机环境：
      - **macOS 桌面端（`.dmg` / Tauri 2 双轨零污染 / Electron / 原生）**：生产构建严禁开启测试插件；若本地产出 `.dmg`，执行 `scripts/release-preflight.sh verify-dmg vX.Y.Z <path/to/app.dmg>`（静默挂载核验 `Info.plist` 版本号、签名状态与 `Gate R6` 二进制零测试后门污染，并将 `.app` 提取至 `.wt-meta/release-qa/vX.Y.Z/staged-app/`；注意默认放行 `unsigned_or_adhoc_warning` 仅用于本地实机 QA，绝不证明该包具备 Developer ID 签名、Apple 公证、系统扩展或 Universal 双架构，也不会生成可对外分发的 `SHA256SUMS.txt`）。若为已接入 `isolated-test` + `tauri-plugin-wdio-webdriver` 的 **Tauri 2** 应用，按 `05-release-and-versioning.md` 第四节在构建受测二进制时通过 Tauri CLI 编译期 `--config '{"identifier":"<prod.id>.verify.<tag_slug>"}'`（或 `TAURI_CONFIG`）烘焙独立 Bundle ID（防 `tauri-plugin-single-instance` `/tmp/{id}_si.sock` 冲突秒退，切勿误把 `--config` 当作已编译二进制的运行时参数），再注入独立沙箱 `HOME`（`.wt-meta/release-qa/vX.Y.Z/isolated-home`）与动态 `127.0.0.1:0` `TAURI_WEBDRIVER_PORT` 拉起同一 `HEAD` SHA 的受测进程并轮询 `/status` 就绪；其余桌面应用直接拉起提取出的真实 `.app`。
      - **Web / 全栈应用**：以 Production 模式在 `.wt-meta/env.sh` 隔离端口 `$PORT` 启动生产产物与真实本地 DB/容器。
@@ -7408,7 +7707,7 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
    - 若实机测试、`verify-evidence` 或 `judge` 发现缺陷（且未触发退出码 `42`）：
      1. 定位根因，在 `release/vX.Y.Z` 分支编写修复代码并**强制补写一条覆盖该缺陷的自动化回归测试**（若本次封版捕获了非平凡疑难缺陷需沉淀经验，须在 `git commit` 提审 `r1` 前调用 `/ce-compound mode:headless` 并执行根受保护文件防污守卫，严禁触碰 `AGENTS.md` / `CONCEPTS.md`），`git commit` 提交；
      2. **封版修 Bug 严禁免审（遵循补测零请示收敛）**：确认受测应用与临时验证服务已停止后，立即运行 `scripts/local-peer-review.sh r1`（遇退出码 `1` 静默独立 commit 跑 `r2` 及收敛态 `r3`，严禁因补单测中途弹窗请示或擅自 `reset`；仅触发退出码 `42` 时停机交人类裁决）；
-     3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（及 `verify-dmg`）重打最新真包，更新受影响项（含本次修复新增涉及的生产文件）与黄金主干的实机截图，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
+     3. 代码获 `APPROVED` 后，依次重跑 `init-matrix`、`record-build`（macOS `.dmg` 重跑 `verify-dmg`，非 DMG `local-explicit` 产物重跑 `verify-artifacts`）重打最新真包，更新受影响项（含本次修复新增涉及的生产文件）与黄金主干的实机截图，再跑 `verify-evidence` 与 `judge`（连续满 3 轮未愈触发退出码 `42` 时，若开启过 `--freeze-main` 先执行 `gh variable delete RELEASE_FREEZE_TAG 2>/dev/null || true` 解锁主干，再立即停机保留现场）。
 
 6. **受控分支感知打标（`trunk-first` vs `adaptive`）、按分发策略协同发布（建单与资产发布解耦）与发完即焚清理**：
    - **6A · 锁定 `TAG_TARGET_SHA`（自动适配 `TAG_POLICY=trunk-first` 受控主干打标门禁与常规双路径）**：
@@ -7425,10 +7724,10 @@ description: 在瞬态 release/vX.Y.Z Worktree 中锚定 FREEZE_SHA，全自动�
         - **模式 A（`ASSET_PUBLISHER == external-deploy`，独立部署仓负责签名、公证、校验清单与分发）**：**无论 `CI_CREATES_RELEASE` 为 `true` 或 `false`，业务仓对 GitHub Release 资产的写操作恒为 0**——只提交源码/版本改动、实机验收、双语发布说明与 Tag；**严禁**上传本地产物、**严禁**补传 `SHA256SUMS.txt`、**严禁** `--clobber` 覆盖已有资产、**严禁**从本机执行 `gh release edit --draft=false` 转正二进制 Release、**严禁**把 `.wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md` 等内部 QA 报告写入公开 Release 正文！若 `CI_CREATES_RELEASE == true`，先盯紧本仓 Tag 建单工作流（`gh run list` / `gh run watch`）完成后再重跑一次 `scripts/release-preflight.sh publish-plan vX.Y.Z`（或 `gh release view vX.Y.Z --json isPrerelease`），若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease=true`；若 `CI_CREATES_RELEASE == false` 且远端尚无 Release，仅允许使用仓库自身的发布说明文案创建无附件草稿或纯文本说明（带 `--verify-tag ${PRERELEASE_FLAG}`，绝不挂本地包）；若远端已有预发布误标（`PRERELEASE_FIX_REQUIRED == true`），立即执行 `gh release edit vX.Y.Z --prerelease=true`；若远端正式资产尚未到达或外部构建失败，报告 `pending_external_distribution`（待外部部署方分发）并按项目交接规范输出固定版本 Tag 与完整提交 SHA，然后继续执行 6C（保留 `release/vX.Y.Z` 工作树供后续复验）；若远端正式资产已挂载，仅允许按需下载做只读复验（`scripts/release-preflight.sh verify-dmg vX.Y.Z <远端签名.dmg> --remote-official`），绝不回传或覆盖任何文件。
         - **模式 B（`ASSET_PUBLISHER == ci-workflow`，本仓 Tag CI 工作流负责构建与上传正式资产）**：**严禁抢跑 `gh release create` 或从本机上传/补传本地产物与 `SHA256SUMS.txt`**！先通过 `gh run list` / `gh run watch` 盯紧本仓 Tag 工作流完成，再重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z` 核查结果与预发布保护（`PRERELEASE_FIX_REQUIRED == true` 时立即执行 `gh release edit vX.Y.Z --prerelease=true`）；若 CI 失败或资产尚未到位，报告 `ci_distribution_failed` / `pending_ci_distribution` 并停止后续发布动作（严禁回退上传本地未签名验收包），随后仍须完成 6C 的主干回流与 `RELEASE_FREEZE_TAG` 解锁（保留 `release/vX.Y.Z` 工作树便于排查重试）；待远端正式资产挂载齐备后，按需执行只读 `verify-dmg --remote-official` 核验即可，绝不补传校验文件。
         - **模式 C（`ASSET_PUBLISHER == unspecified`，未明确声明允许本地分发——安全默认禁传）**：严禁上传本地产物或从本机转正含二进制的草稿，报告 `pending_distribution_policy_unspecified`，提示项目维护者通过 `DEFAULT_RELEASE_ASSET_PUBLISHER` 明确指定 `external-deploy`、`ci-workflow`、`source-only` 或 `local-explicit`（若 `CI_CREATES_RELEASE == false` 且远端无 Release，最多保留无附件发布说明草稿），并继续执行 6C 清理。
-        - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；仅当 `publish-plan` 返回 `ALLOW_LOCAL_PUBLISH_RELEASE == true`（`CI_CREATES_RELEASE == false` 且远端无二进制附件）时，使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release（预发布加 `--prerelease`）。
-        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：macOS `.dmg` 须先通过 `verify-dmg`，非 DMG 产物（tarball / wheel / CLI / Linux / Windows 安装包）须先通过 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <file...>` 落盘当前 HEAD 的校验清单与 `SHA256SUMS.txt`；仅当 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时，方可执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格校验的本地产物与干净 `SHA256SUMS.txt`（默认禁止 `--clobber` 覆盖远端已有资产），核实无误后执行 `gh release edit vX.Y.Z --draft=false` 正式公开。
+        - **模式 D（`ASSET_PUBLISHER == source-only`，纯源码/仅文本发布）**：零二进制上传；若 `CI_CREATES_RELEASE == true`，先盯紧本仓 Tag 工作流完成并重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z`（若 `PRERELEASE_FIX_REQUIRED == true` 立即执行 `gh release edit vX.Y.Z --prerelease=true`；若为 `pending_ci_source_only_release` / `ci_distribution_failed` / `blocked_source_only_has_remote_assets` 则停止发布并在 6C 保留发版分支）；若 `CI_CREATES_RELEASE == false` 且 `publish-plan` 返回 `ALLOW_LOCAL_PUBLISH_RELEASE == true`（远端无二进制附件），当 `REMOTE_RELEASE_EXISTS == false` 时使用仓库发布说明（或 `--generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"}`，带 `--verify-tag ${PRERELEASE_FLAG}`，严禁粘贴内部 QA 报告）创建并公开无附件 Release，当 `REMOTE_RELEASE_EXISTS == true` 且为无附件草稿时直接修正预发布标记并执行 `gh release edit vX.Y.Z --draft=false` 公开。
+        - **模式 E（`ASSET_PUBLISHER == local-explicit`，项目显式授权本机受控分发）**：若此前尚未在当前 `HEAD` 执行过产物核验，先对 macOS `.dmg` 执行 `verify-dmg` 或对非 DMG 产物执行 `scripts/release-preflight.sh verify-artifacts vX.Y.Z <file...>`，**并在产物核验后立即重跑 `scripts/release-preflight.sh publish-plan vX.Y.Z` 刷新发布计划**；仅当最新 `publish-plan` 返回 `ALLOW_ASSET_WRITE == true`（`CI_CREATES_RELEASE == false`、远端状态已确认且无冲突正式资产、本地产物磁盘摘要与签名核验一致）时：若 `REMOTE_RELEASE_EXISTS == false`，执行 `gh release create vX.Y.Z --verify-tag --target "$TAG_TARGET_SHA" --draft ${PRERELEASE_FLAG} --generate-notes ${NOTES_START_TAG:+--notes-start-tag "$NOTES_START_TAG"} --title "vX.Y.Z"`（或 `--notes-file <仓库正式发布说明>`，严禁贴内部 QA 报告），上传已严格校验的本地产物与干净 `SHA256SUMS.txt` 后执行 `gh release edit vX.Y.Z --draft=false`（预发布加 `--latest=false`）正式公开；若 `REMOTE_RELEASE_EXISTS == true` 且 `REMOTE_RELEASE_IS_DRAFT == true`（重试续传空草稿），跳过 `gh release create` 直接向现有草稿上传已严格校验的本地产物与干净 `SHA256SUMS.txt`（若 `PRERELEASE_FIX_REQUIRED == true` 同步加 `--prerelease=true`）并执行 `gh release edit vX.Y.Z --draft=false` 正式公开（默认禁止 `--clobber` 覆盖远端已有资产或改写已公开非草稿 Release）。
    - **6C · 路径 B 主干前向回流同步与按分发态收尾清理**：
-     - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。合入后按 6B 分发状态收尾远端分支：若正式分发已完成，执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`；若处于待分发 / 远端失败 / 阻塞状态（`pending_*` / `ci_distribution_failed` / `blocked_*`），仅删除 `chore/sync-release-vX.Y.Z`（保留 `release/vX.Y.Z` 远端与本地分支），并立即 `git checkout release/vX.Y.Z` 切回发版分支，确保后续排查重试或 `verify-dmg --remote-official` 只读复验仍通过分支门禁。
+     - 若 `NEED_FORWARD_SYNC=1`：基于最新 `origin/<主干>` 切出 `git checkout -B chore/sync-release-vX.Y.Z "origin/<主干>"`，执行 `git cherry-pick -x --no-merges --empty=drop "${FREEZE_SHA}..${CANDIDATE_SHA}"` 将封版期 Bug 修复、回归测试与最新版本号回流主干，按 `git diff --name-only "origin/<主干>...HEAD"` 填妥 `Declared File Bounds` 并挂 `--label "release-train" --label "skip-release-notes"` 提正式 PR，通过 `/ce-babysit-pr #<PR号> mode:pipeline` + `gh pr merge #<PR号> --squash` 合入主干（若 cherry-pick 遇同文件代码冲突，提单挂 `escalate:human` 标签通知人类处理，绝不静默丢弃修复）。合入后按 6B 分发终态收尾远端分支：仅当正式分发已确凿完成（`distributed_by_external`、`distributed_by_ci`、`ci_source_only_published`、`source_only_already_published`，或 `ready_for_source_only_release` / `ready_for_local_distribution` 已成功转正公开）时，执行 `git push origin --delete chore/sync-release-vX.Y.Z release/vX.Y.Z 2>/dev/null || true`；凡处于任何待分发 / 远端草稿未转正 / 远端失败 / 只读未授权 / 阻塞状态（`pending_*` / `ci_distribution_failed` / `remote_assets_present_readonly` / `ci_creates_release_no_local_upload` / `blocked_*`），仅删除 `chore/sync-release-vX.Y.Z`（保留 `release/vX.Y.Z` 远端与本地分支），并立即 `git checkout release/vX.Y.Z` 切回发版分支，确保后续排查重试或 `verify-dmg --remote-official` 只读复验仍通过分支门禁。
      - 若开启了 `--freeze-main` 则务必执行 `gh variable delete RELEASE_FREEZE_TAG` 解锁主干。若 6B 正式分发已完成，输出正式 Release 链接及主控目录回收指令（`git -C <主仓库> pull --ff-only --tags && wt remove release/vX.Y.Z`）；若 6B 处于待分发 / 远端失败 / 阻塞状态，则**保留 `release/vX.Y.Z` 工作树不输出 `wt remove` 指令**，仅输出当前分发状态摘要、固定 Tag/SHA 交接信息与后续只读复验/重试指引。
 ~~~~
 

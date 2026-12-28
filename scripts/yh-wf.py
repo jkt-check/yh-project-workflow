@@ -7,6 +7,7 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -289,16 +290,61 @@ def unescape_bash_double_quoted(raw_inner: str) -> str:
     return "".join(out)
 
 
+def read_strict_utf8_script(path: pathlib.Path) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"Failed to read {path}: {exc}"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"Invalid UTF-8 byte sequence in {path} ({exc}); convert file to UTF-8 before upgrading"
+
+
 def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[str], Optional[str]]:
+    raw_assign, val, _ = inspect_bash_var_assignments(script_text, var_name, allow_empty=(var_name == "DEFAULT_PEER_CMD"))
+    return raw_assign, val
+
+
+def inspect_bash_var_assignments(
+    script_text: str,
+    var_name: str,
+    allow_empty: bool = False,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if "\x00" in script_text:
+        return None, None, f"Embedded NUL byte in script affecting {var_name}"
+    cand_re = re.compile(
+        r"^[ \t]*(?:(?:export|readonly)[ \t]+|declare[ \t]+-[A-Za-z]+[ \t]+)?"
+        + re.escape(var_name)
+        + r"=",
+    )
+    unset_re = re.compile(r"^[ \t]*unset[ \t]+[^#\n\r]*\b" + re.escape(var_name) + r"\b")
+    placeholder_re = re.compile(
+        r"^" + re.escape(var_name) + r'="<Initializer Agent [^"\n\r]*>"(?:[ \t]+#[^\n\r]*)?[ \t]*$'
+    )
+    cand_lines: List[str] = []
+    for ln in script_text.split("\n"):
+        if unset_re.match(ln):
+            return None, None, f"Non-canonical unset of {var_name} detected"
+        if cand_re.match(ln):
+            cand_lines.append(ln)
+    if not cand_lines:
+        return None, None, None
+    if len(cand_lines) == 1 and placeholder_re.match(cand_lines[0]):
+        return None, None, None
+    if len(cand_lines) > 1:
+        return None, None, f"Ambiguous multiple {var_name}=... assignments ({len(cand_lines)} found)"
+    ln = cand_lines[0]
+    if "\r" in ln:
+        return None, None, f"{var_name} assignment contains CR/CRLF byte and could not be parsed canonically"
     pat = re.compile(
         r"^("
         + re.escape(var_name)
-        + r"""=(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s"'#]*)))(?:[ \t]+#[^\n]*)?[ \t]*$""",
-        re.M,
+        + r"""=(?:"((?:\\[^\n\r]|[^"\\\n\r])*)"|'([^'\n\r]*)'|([^\s"'#]*)))(?:[ \t]+#[^\n\r]*)?[ \t]*$"""
     )
-    m = pat.search(script_text)
+    m = pat.match(ln)
     if not m:
-        return None, None
+        return None, None, f"{var_name} assignment could not be parsed canonically"
     raw_assign = m.group(1)
     if m.group(2) is not None:
         val = unescape_bash_double_quoted(m.group(2))
@@ -307,8 +353,159 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
     else:
         val = m.group(4) or ""
     if "<Initializer Agent" in val:
-        return None, None
-    return raw_assign, val
+        return None, None, None
+    if not allow_empty and val.strip() == "":
+        return None, None, f"Existing {var_name} is empty"
+    return raw_assign, val, None
+
+
+def _strip_yaml_inline_comment_and_quotes(raw_val: str) -> str:
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        i = 1
+        out: List[str] = []
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s):
+                out.append(s[i + 1])
+                i += 2
+                continue
+            if s[i] == q:
+                if q == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out).strip()
+            out.append(s[i])
+            i += 1
+        return ""
+    s = re.sub(r"[ \t]+#.*$", "", s).strip()
+    return s
+
+
+def _split_yaml_flow_seq(inner: str) -> List[str]:
+    items: List[str] = []
+    cur: List[str] = []
+    q = ""
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if q:
+            if q == '"' and ch == "\\" and i + 1 < len(inner):
+                cur.append(ch)
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            cur.append(ch)
+        elif ch == ",":
+            tok = _strip_yaml_inline_comment_and_quotes("".join(cur))
+            if tok:
+                items.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tok = _strip_yaml_inline_comment_and_quotes("".join(cur))
+    if tok:
+        items.append(tok)
+    return items
+
+
+def workflow_creates_semver_release(
+    wtxt: str,
+    target_tags: Tuple[str, ...] = ("v1.0.0", "v1.0.0-rc.1"),
+) -> bool:
+    clean_lines = [ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#")]
+    wclean = "\n".join(clean_lines)
+    if not re.search(
+        r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)",
+        wclean,
+    ):
+        return False
+    if not re.search(r"\btags\s*:", wclean):
+        return False
+
+    tag_pats: List[str] = []
+    ignore_pats: List[str] = []
+    saw_tags_key = False
+    idx = 0
+    n = len(clean_lines)
+    while idx < n:
+        ln = clean_lines[idx]
+        m = re.match(r"^([ \t]*)(tags(?:-ignore)?)\s*:(.*)$", ln)
+        if not m:
+            idx += 1
+            continue
+        indent = len(m.group(1).expandtabs(2))
+        key = m.group(2)
+        rest = m.group(3).strip()
+        if rest.startswith("#"):
+            rest = ""
+        if key == "tags":
+            saw_tags_key = True
+        dest = tag_pats if key == "tags" else ignore_pats
+        if rest.startswith("["):
+            end_b = rest.rfind("]")
+            if end_b == -1:
+                return True
+            dest.extend(_split_yaml_flow_seq(rest[1:end_b]))
+            idx += 1
+        elif rest:
+            val = _strip_yaml_inline_comment_and_quotes(rest)
+            if val:
+                dest.append(val)
+            idx += 1
+        else:
+            idx += 1
+            while idx < n:
+                sub = clean_lines[idx]
+                if not sub.strip():
+                    idx += 1
+                    continue
+                sub_ind = len(sub[: len(sub) - len(sub.lstrip())].expandtabs(2))
+                sub_str = sub.strip()
+                if sub_ind < indent or (sub_ind == indent and not sub_str.startswith("-")):
+                    break
+                if sub_str.startswith("-"):
+                    item_raw = sub_str[1:].strip()
+                    val = _strip_yaml_inline_comment_and_quotes(item_raw)
+                    if val:
+                        dest.append(val)
+                    idx += 1
+                else:
+                    break
+
+    if not saw_tags_key:
+        return False
+    if not tag_pats:
+        return True
+
+    def _norm_ref_pat(p: str) -> str:
+        return p[10:] if p.startswith("refs/tags/") else p
+
+    for t in target_tags:
+        matched = False
+        for raw_p in tag_pats:
+            neg = raw_p.startswith("!")
+            pat = _norm_ref_pat(raw_p[1:] if neg else raw_p)
+            if not pat:
+                continue
+            if fnmatch.fnmatchcase(t, pat):
+                matched = not neg
+        if matched and any(fnmatch.fnmatchcase(t, _norm_ref_pat(ig.lstrip("!"))) for ig in ignore_pats if ig):
+            matched = False
+        if matched:
+            return True
+    return False
 
 
 # Normalized SHA-256 hashes of historical official release-preflight.sh templates.
@@ -318,6 +515,8 @@ KNOWN_HISTORICAL_RPF_TEMPLATE_SHA256S: Tuple[str, ...] = ()
 _RPF_TEMPLATE_HASH_CACHE: Dict[str, Tuple[str, ...]] = {}
 
 _RPF_CANONICAL_STR_RE = r"""(?:"(?:\\[^\n\r]|[^"\\$`\n\r])*"|'[^'\n\r]*'|[A-Za-z0-9._/-]*)"""
+_LPR_VERIFY_LINE_RE = re.compile(r"^DEFAULT_VERIFY_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_LPR_PEER_LINE_RE = re.compile(r"^DEFAULT_PEER_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
 _RPF_BUILD_LINE_RE = re.compile(r"^DEFAULT_RELEASE_BUILD_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
 _RPF_PEER_LINE_RE = re.compile(r"^DEFAULT_PEER_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
 _RPF_PUB_LINE_RE = re.compile(
@@ -875,7 +1074,7 @@ def detect_existing_codeowners_owner(co_text: str) -> str:
     return secondary_owner or fallback_owner
 
 
-def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
+def inspect_target(target: str, flavor_arg: str, include_host_probes: bool = True) -> Dict[str, object]:
     bundle_root = resolve_bundle_root()
     target_root, is_git = resolve_target_root(target)
 
@@ -907,21 +1106,35 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
     existing_verify_cmd: Optional[str] = None
     existing_peer_cmd: Optional[str] = None
     if lpr_path.is_file():
-        lpr_txt = lpr_path.read_text(encoding="utf-8", errors="replace")
-        vm = re.search(r"local-peer-review\.sh.*?\(([^()\n]+)\)", lpr_txt)
-        installed_ver = vm.group(1).strip() if vm else "legacy-installed"
-        _, existing_verify_cmd = extract_bash_assignment(lpr_txt, "DEFAULT_VERIFY_CMD")
-        _, existing_peer_cmd = extract_bash_assignment(lpr_txt, "DEFAULT_PEER_CMD")
+        lpr_txt, lpr_utf8_err = read_strict_utf8_script(lpr_path)
+        if lpr_txt is not None and lpr_utf8_err is None:
+            vm = re.search(r"local-peer-review\.sh.*?\(([^()\n]+)\)", lpr_txt)
+            installed_ver = vm.group(1).strip() if vm else "legacy-installed"
+            raw_lpr_v, val_lpr_v, err_lpr_v = inspect_bash_var_assignments(lpr_txt, "DEFAULT_VERIFY_CMD", allow_empty=False)
+            if err_lpr_v is None and raw_lpr_v and _LPR_VERIFY_LINE_RE.fullmatch(raw_lpr_v):
+                existing_verify_cmd = val_lpr_v
+            raw_lpr_p, val_lpr_p, err_lpr_p = inspect_bash_var_assignments(lpr_txt, "DEFAULT_PEER_CMD", allow_empty=True)
+            if err_lpr_p is None and (raw_lpr_p is None or _LPR_PEER_LINE_RE.fullmatch(raw_lpr_p)):
+                existing_peer_cmd = val_lpr_p
+        else:
+            installed_ver = "legacy-installed"
 
     existing_release_build_cmd: Optional[str] = None
     existing_release_asset_publisher: Optional[str] = None
     existing_release_asset_publisher_err: Optional[str] = None
     if rpf_path.is_file():
-        rpf_txt = rpf_path.read_bytes().decode("utf-8", errors="replace")
-        _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
-        _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
-            extract_release_asset_publisher_config(rpf_txt, bundle_root=bundle_root)
-        )
+        rpf_txt, rpf_utf8_err = read_strict_utf8_script(rpf_path)
+        if rpf_txt is not None and rpf_utf8_err is None:
+            raw_rpf_rb, val_rpf_rb, err_rpf_rb = inspect_bash_var_assignments(
+                rpf_txt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False
+            )
+            if err_rpf_rb is None and raw_rpf_rb and _RPF_BUILD_LINE_RE.fullmatch(raw_rpf_rb):
+                existing_release_build_cmd = val_rpf_rb
+            _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
+                extract_release_asset_publisher_config(rpf_txt, bundle_root=bundle_root)
+            )
+        else:
+            existing_release_asset_publisher_err = rpf_utf8_err
 
     existing_gate5_block: Optional[str] = None
     if gate_path.is_file():
@@ -957,11 +1170,7 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
             if wf.name == "agent-pr-gate.yml":
                 continue
             wtxt = wf.read_text(encoding="utf-8", errors="replace")
-            wclean = "\n".join(ln for ln in wtxt.splitlines() if not ln.lstrip().startswith("#"))
-            if re.search(r"\btags\s*:", wclean) and re.search(
-                r"(softprops/action-gh-release|ncipollo/release-action|\bgh\s+release\s+create\b|tauri-apps/tauri-action)",
-                wclean,
-            ):
+            if workflow_creates_semver_release(wtxt):
                 ci_release_files.append(f".github/workflows/{wf.name}")
 
     ci_creates_rel = len(ci_release_files) > 0
@@ -1032,9 +1241,9 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
             "asset_publisher_source": pub_source,
             "local_asset_upload_allowed": (eff_pub == "local-explicit"),
         },
-        "host_tools": detect_host_tools(),
-        "host_plugins": detect_host_plugins(),
-        "reviewer_config": inspect_reviewer_config(target_root),
+        "host_tools": detect_host_tools() if include_host_probes else {},
+        "host_plugins": detect_host_plugins() if include_host_probes else {},
+        "reviewer_config": inspect_reviewer_config(target_root) if include_host_probes else {},
     }
 
 
@@ -1137,6 +1346,22 @@ def ensure_no_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) 
                 raise ValueError(f"Refusing to traverse broken symlink directory: {cur}")
 
 
+def preflight_write_destination(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    ensure_no_symlink_dir_escape(target_root, path)
+    rel = path.relative_to(target_root)
+    cur = target_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            if not cur.is_dir():
+                raise NotADirectoryError(f"Parent path component is not a directory: {cur}")
+        elif cur.exists() and not cur.is_dir():
+            raise NotADirectoryError(f"Parent path component is not a directory: {cur}")
+    was_symlink = path.is_symlink()
+    if not was_symlink and path.exists() and path.is_dir():
+        raise IsADirectoryError(f"Expected file path but found directory: {path}")
+
+
 def write_or_record(
     target_root: pathlib.Path,
     path: pathlib.Path,
@@ -1145,10 +1370,8 @@ def write_or_record(
     dry_run: bool,
     actions: List[Dict[str, str]],
 ) -> None:
-    ensure_no_symlink_dir_escape(target_root, path)
+    preflight_write_destination(target_root, path)
     was_symlink = path.is_symlink()
-    if not was_symlink and path.exists() and path.is_dir():
-        raise IsADirectoryError(f"Expected file path but found directory: {path}")
     existed = was_symlink or path.is_file()
     new_bytes = content.encode("utf-8")
     if not was_symlink and path.is_file():
@@ -1246,7 +1469,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if args.release_asset_publisher is not None:
         explicit_asset_publisher = normalize_release_asset_publisher(str(args.release_asset_publisher))
 
-    info = inspect_target(args.target, args.flavor)
+    info = inspect_target(args.target, args.flavor, include_host_probes=False)
     target_root = pathlib.Path(str(info["target_root"]))
     if (
         (target_root / CLI_PLAYBOOK_NAME).is_file()
@@ -1326,19 +1549,45 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     lpr_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.4 ")[0]
     lpr_path = target_root / "scripts" / "local-peer-review.sh"
     raw_v_line: Optional[str] = None
+    raw_v_err: Optional[str] = None
     raw_p_line: Optional[str] = None
     raw_p_val: Optional[str] = None
+    raw_p_err: Optional[str] = None
     if lpr_path.is_file():
-        old_lpr = lpr_path.read_text(encoding="utf-8", errors="replace")
-        raw_v_line, _ = extract_bash_assignment(old_lpr, "DEFAULT_VERIFY_CMD")
-        raw_p_line, raw_p_val = extract_bash_assignment(old_lpr, "DEFAULT_PEER_CMD")
+        old_lpr, lpr_decode_err = read_strict_utf8_script(lpr_path)
+        if lpr_decode_err or old_lpr is None:
+            raise ValueError(lpr_decode_err or f"Failed to decode {lpr_path}")
+        raw_v_line, _, raw_v_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_VERIFY_CMD", allow_empty=False)
+        raw_p_line, raw_p_val, raw_p_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_PEER_CMD", allow_empty=True)
 
-    if args.verify_cmd or not raw_v_line:
+    if args.verify_cmd:
         new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
-    else:
+    elif raw_v_err:
+        raise ValueError(
+            f"Existing DEFAULT_VERIFY_CMD in {lpr_path} could not be parsed canonically ({raw_v_err}); "
+            "pass --verify-cmd <cmd> to replace it safely"
+        )
+    elif raw_v_line:
+        if "\x00" in raw_v_line or "\r" in raw_v_line or "\n" in raw_v_line or not _LPR_VERIFY_LINE_RE.fullmatch(raw_v_line):
+            raise ValueError(
+                f"Existing DEFAULT_VERIFY_CMD in {lpr_path} is non-canonical or contains unescaped shell expansions; "
+                "pass --verify-cmd <cmd> to replace it safely"
+            )
         new_v_line = raw_v_line
+    else:
+        new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
     lpr_rendered = replace_bash_assignment(lpr_tpl, "DEFAULT_VERIFY_CMD", new_v_line)
+    if raw_p_err:
+        raise ValueError(
+            f"Existing DEFAULT_PEER_CMD in {lpr_path} could not be parsed canonically ({raw_p_err}); "
+            "clear or fix DEFAULT_PEER_CMD in scripts/local-peer-review.sh before upgrading"
+        )
     if raw_p_line and should_preserve_peer_cmd(raw_p_val):
+        if "\x00" in raw_p_line or "\r" in raw_p_line or "\n" in raw_p_line or not _LPR_PEER_LINE_RE.fullmatch(raw_p_line):
+            raise ValueError(
+                f"Existing DEFAULT_PEER_CMD in {lpr_path} is non-canonical or contains unescaped shell expansions; "
+                "clear or fix DEFAULT_PEER_CMD in scripts/local-peer-review.sh before upgrading"
+            )
         lpr_rendered = replace_bash_assignment(lpr_rendered, "DEFAULT_PEER_CMD", raw_p_line)
     record(lpr_path, lpr_rendered, executable=True)
 
@@ -1346,20 +1595,28 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     rpf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.5 ")[0]
     rpf_path = target_root / "scripts" / "release-preflight.sh"
     raw_rb_line: Optional[str] = None
+    raw_rb_err: Optional[str] = None
     raw_ap_line: Optional[str] = None
     raw_ap_val: Optional[str] = None
     raw_ap_err: Optional[str] = None
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
-    old_rpf = ""
+    raw_rp_err: Optional[str] = None
     if rpf_path.is_file():
-        old_rpf = rpf_path.read_bytes().decode("utf-8", errors="replace")
-        raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
-        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf, bundle_root=bundle_root)
-        raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
+        old_rpf_opt, rpf_decode_err = read_strict_utf8_script(rpf_path)
+        if rpf_decode_err or old_rpf_opt is None:
+            raise ValueError(rpf_decode_err or f"Failed to decode {rpf_path}")
+        raw_rb_line, _, raw_rb_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False)
+        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf_opt, bundle_root=bundle_root)
+        raw_rp_line, raw_rp_val, raw_rp_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_PEER_CMD", allow_empty=True)
 
     if args.release_build_cmd:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
+    elif raw_rb_err:
+        raise ValueError(
+            f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or could not be parsed ({raw_rb_err}); "
+            "pass --release-build-cmd <cmd> to replace it safely"
+        )
     elif raw_rb_line:
         if "\x00" in raw_rb_line or "\r" in raw_rb_line or "\n" in raw_rb_line or not _RPF_BUILD_LINE_RE.fullmatch(raw_rb_line):
             raise ValueError(
@@ -1368,17 +1625,6 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             )
         new_rb_line = raw_rb_line
     else:
-        unparsed_rb_lines = [
-            ln
-            for ln in old_rpf.split("\n")
-            if re.match(r"^[ \t]*DEFAULT_RELEASE_BUILD_CMD=", ln)
-            and not re.match(r'^DEFAULT_RELEASE_BUILD_CMD="<Initializer Agent [^"\n\r]*>"[ \t]*$', ln)
-        ]
-        if unparsed_rb_lines:
-            raise ValueError(
-                f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} could not be parsed canonically; "
-                "pass --release-build-cmd <cmd> to replace it safely"
-            )
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
 
@@ -1396,26 +1642,18 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         effective_written_asset_pub = str(raw_ap_val)
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
 
-    if raw_rp_line:
-        if should_preserve_peer_cmd(raw_rp_val):
-            if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
-                raise ValueError(
-                    f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
-                    "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
-                )
-            rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
-    elif old_rpf:
-        unparsed_rp_lines = [
-            ln
-            for ln in old_rpf.split("\n")
-            if re.match(r"^[ \t]*DEFAULT_PEER_CMD=", ln)
-            and not re.match(r"""^[ \t]*DEFAULT_PEER_CMD=(?:""|''|)(?:[ \t]+#[^\n\r]*)?[ \t]*$""", ln)
-        ]
-        if unparsed_rp_lines:
+    if raw_rp_err:
+        raise ValueError(
+            f"Existing DEFAULT_PEER_CMD in {rpf_path} could not be parsed canonically ({raw_rp_err}); "
+            "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+        )
+    if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
+        if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
             raise ValueError(
-                f"Existing DEFAULT_PEER_CMD in {rpf_path} could not be parsed canonically; "
+                f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
                 "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
             )
+        rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
 
     rendered_digest, _, rendered_norm_err = _normalize_canonical_rpf(rpf_rendered)
     if rendered_norm_err or rendered_digest not in _get_known_rpf_template_hashes(bundle_root):
@@ -1509,13 +1747,72 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     )
     record(wf_path, wf_rendered)
 
-    if args.git_config and bool(info["is_git_repo"]) and not args.dry_run:
-        run_git(target_root, ["config", "rerere.enabled", "true"])
-        run_git(target_root, ["config", "rerere.autoupdate", "true"])
-        run_git(target_root, ["config", "core.quotepath", "false"])
+    # Preflight all destinations (both dry-run and real apply) before mutating git config or disk
+    for dst, _, _ in pending_writes:
+        preflight_write_destination(target_root, dst)
 
-    for dst, text_content, executable in pending_writes:
-        write_or_record(target_root, dst, text_content, executable, args.dry_run, actions)
+    if args.dry_run:
+        for dst, text_content, executable in pending_writes:
+            write_or_record(target_root, dst, text_content, executable, True, actions)
+    else:
+        prior_git_cfg: List[Tuple[str, int, str]] = []
+        git_cfg_pairs = (
+            ("rerere.enabled", "true"),
+            ("rerere.autoupdate", "false"),
+            ("core.quotepath", "false"),
+        )
+        if args.git_config and bool(info["is_git_repo"]):
+            for gk, _ in git_cfg_pairs:
+                grc, gout = run_git(target_root, ["config", "--local", "--get", gk])
+                prior_git_cfg.append((gk, grc, gout))
+
+        file_backups: List[Tuple[pathlib.Path, str, Optional[bytes], Optional[str], int]] = []
+        created_dirs: List[pathlib.Path] = []
+        try:
+            for dst, text_content, executable in pending_writes:
+                rel_parts = dst.relative_to(target_root).parts[:-1]
+                cur_d = target_root
+                for part in rel_parts:
+                    cur_d = cur_d / part
+                    if not cur_d.exists() and not cur_d.is_symlink():
+                        cur_d.mkdir(parents=False, exist_ok=False)
+                        created_dirs.append(cur_d)
+                if dst.is_symlink():
+                    file_backups.append((dst, "symlink", None, os.readlink(dst), 0))
+                elif dst.is_file():
+                    file_backups.append((dst, "file", dst.read_bytes(), None, dst.stat().st_mode))
+                else:
+                    file_backups.append((dst, "absent", None, None, 0))
+                write_or_record(target_root, dst, text_content, executable, False, actions)
+
+            if args.git_config and bool(info["is_git_repo"]):
+                for gk, gv in git_cfg_pairs:
+                    grc_set, _ = run_git(target_root, ["config", "--local", gk, gv])
+                    if grc_set != 0:
+                        raise RuntimeError(f"Failed to set git config {gk}={gv}")
+        except Exception:
+            for b_path, b_kind, b_bytes, b_link, b_mode in reversed(file_backups):
+                try:
+                    if b_path.is_symlink() or b_path.is_file():
+                        b_path.unlink()
+                    if b_kind == "symlink" and b_link is not None:
+                        os.symlink(b_link, b_path)
+                    elif b_kind == "file" and b_bytes is not None:
+                        b_path.write_bytes(b_bytes)
+                        b_path.chmod(stat.S_IMODE(b_mode))
+                except OSError:
+                    pass
+            for cd in reversed(created_dirs):
+                try:
+                    cd.rmdir()
+                except OSError:
+                    pass
+            for gk, grc, gout in prior_git_cfg:
+                if grc == 0:
+                    run_git(target_root, ["config", "--local", gk, gout])
+                else:
+                    run_git(target_root, ["config", "--local", "--unset-all", gk])
+            raise
 
     warnings: List[str] = []
     if not formatted_owners:
