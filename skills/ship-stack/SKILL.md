@@ -82,7 +82,7 @@ done
 - **Contract / Breaking / Auth-Billing Gear**: ensure `--add-label "contract-spine"` is applied, run `/ce-babysit-pr #<bottom_pr> posture:stack-ready mode:pipeline` until CI is green, and stop cleanly for human final approval (never auto-merge a `contract-spine` PR).
 - **Standard Feature / Bugfix Gear**:
   - Multi-layer stack: run `gh stack bottom`, then `/ce-babysit-pr #<bottom_pr> posture:stack-land mode:pipeline` to auto-merge bottom-up with `gh stack sync` cascading rebases until the entire stack lands.
-  - Single-layer PR: run `/ce-babysit-pr #<pr> mode:pipeline` until `governance-and-verify` is green, then `gh pr merge #<pr> --squash` (omit `--delete-branch` inside external Worktrees).
+  - Single-layer PR: run `/ce-babysit-pr #<pr> mode:pipeline` until `governance-and-verify` is green, then `gh pr merge <pr> --squash` (omit `#` before `<pr>` in Bash and omit `--delete-branch` inside external Worktrees).
 
 ### Step 5: Clean Handoff
 
