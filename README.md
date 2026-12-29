@@ -100,7 +100,7 @@ python3 scripts/yh-wf.py configure-reviewer \
 
 ### 4. 小步流式合入、P0/P1 评审硬边界与堆叠 PR 三级 CI 分层
 
-- **小步实时入干（Streaming `/ship-stack`）**：常规变更单 PR 或紧耦合小栈严格控制在 **`<= 5` 层（推荐 `1–3` 层）**，每完成一小批即通过 `posture:stack-land` 实时合入主干再开下一波，禁止本地攒出 15–45 层巨栈再统一排水；特性开关隔离的新独立模块支持本地逐模块评审后按架构子域合并里程碑 PR（`allow-large-pr`）。
+- **默认 1-PR 即做即合 + 需求指北针 Plan-to-Diff 强制对账（Streaming `/ship-stack`）**：常规独立增量默认按 **1 个 PR 做完即合入主干** 执行（先在 `plan.md` 固化用户需求指北针并自主跑 `local-peer-review.sh plan <plan.md>` 交对端模型交叉评审，获批后原子封存至 `plan-state.json` 并在 `r1` 自动挂载执行 Plan-to-Diff P1 对账，防止方案承诺被静默缩水为纯文档建议；`>= 30` 行变更禁止跳过前置计划或借 `reset` 绕过）；仅不可拆分的强耦合变更使用 **`2–3` 层微栈（硬上限 `<= 5` 层）** 并立刻经 `posture:stack-land` 实时合入主干再开下一波，特性开关隔离的新独立模块支持按架构子域合并里程碑 PR（`allow-large-pr`）。
 - **P0/P1 唯一阻断 + 零 CI Minor 台账 + 2 轮同构止损**：
   - 本地 `local-peer-review.sh` 与云端 `ce-babysit-pr` / `ce-resolve-pr-feedback` 统一只允许 **P0 / P1** 阻断并触发代码 push；
   - 所有 **P2 / P3 / nitpick** 自动加锁去重归档至 Git 公共目录未跟踪持久台账 `<git-common-dir>/yh-workflow/minor-ledger.md`（跨 Worktree 回收保留且与 `.wt-meta` 只读指纹隔离，查看：`scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，严禁在 PR 落地期触发重跑 CI，攒批后单开 `chore/minor-cleanup` PR 统一清账；
