@@ -5016,38 +5016,106 @@ def _ensure_gate5_stack_guard(step_txt: str, full_wf_text: str = "") -> Tuple[st
     return updated, False
 
 
+def _extract_flow_step_top_name(step_only: str) -> Optional[str]:
+    """Extract top-level 'name' value from a YAML flow-mapping step (`- {...}`) at brace depth 1."""
+    m_open = re.match(r"^      -[ \t]+\{", step_only)
+    if not m_open:
+        return None
+    s = step_only[m_open.end() :]
+    depth = 1
+    in_sq = False
+    in_dq = False
+    esc = False
+    entry_start = 0
+    entries: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n and depth > 0:
+        ch = s[i]
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+        elif in_dq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        else:
+            if ch == "#" and (i == 0 or s[i - 1] in " \t\r\n"):
+                nl = s.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    entries.append(s[entry_start:i])
+                    break
+            elif ch == "," and depth == 1:
+                entries.append(s[entry_start:i])
+                entry_start = i + 1
+        i += 1
+    for ent in entries:
+        ent_s = ent.strip()
+        m_kv = re.match(r"^(?:\"name\"|'name'|name)[ \t]*:[ \t]*(.+)$", ent_s, flags=re.S)
+        if m_kv:
+            return _strip_yaml_inline_comment_and_quotes(m_kv.group(1).strip())
+    return None
+
+
 def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
-    for ln in step_txt.splitlines():
+    if "Gate " not in step_txt:
+        return False
+    _, body_txt = _split_leading_step_comments(step_txt)
+    step_only, _ = _split_trailing_non_step_tail(body_txt)
+    try:
+        import yaml as _yaml  # type: ignore
+
+        root = _yaml.compose("steps:\n" + step_only)
+        if (
+            isinstance(root, _yaml.MappingNode)
+            and len(root.value) == 1
+            and isinstance(root.value[0][1], _yaml.SequenceNode)
+            and len(root.value[0][1].value) == 1
+            and isinstance(root.value[0][1].value[0], _yaml.MappingNode)
+        ):
+            for kn, vn in root.value[0][1].value[0].value:
+                if isinstance(kn, _yaml.ScalarNode) and kn.value == "name" and isinstance(vn, _yaml.ScalarNode):
+                    return bool(re.match(gate_pat, str(vn.value).strip()))
+            return False
+    except Exception:
+        pass
+
+    if re.match(r"^      -[ \t]+\{", step_only):
+        flow_nm = _extract_flow_step_top_name(step_only)
+        return bool(flow_nm and re.match(gate_pat, flow_nm))
+
+    in_block_scalar = False
+    for ln in step_only.splitlines():
+        if in_block_scalar:
+            if ln.strip() and (len(ln) - len(ln.lstrip(" "))) <= 8:
+                in_block_scalar = False
+            else:
+                continue
         m_nm = re.match(r"^(?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*(.+)$", ln)
         if m_nm:
             nm_val = _strip_yaml_inline_comment_and_quotes(m_nm.group(1))
             if re.match(gate_pat, nm_val):
                 return True
-        if "{" in ln and "name" in ln:
-            m_fl = re.search(r"(?:^|[{, \t])['\"]?name['\"]?[ \t]*:[ \t]*(\"[^\"]*\"|'[^']*'|[^,}#]+)", ln)
-            if m_fl:
-                nm_fl = _strip_yaml_inline_comment_and_quotes(m_fl.group(1))
-                if re.match(gate_pat, nm_fl):
-                    return True
-    if "Gate " in step_txt:
-        try:
-            import yaml as _yaml  # type: ignore
-
-            _, body_txt = _split_leading_step_comments(step_txt)
-            root = _yaml.compose("steps:\n" + body_txt)
-            if (
-                isinstance(root, _yaml.MappingNode)
-                and len(root.value) == 1
-                and isinstance(root.value[0][1], _yaml.SequenceNode)
-                and len(root.value[0][1].value) == 1
-                and isinstance(root.value[0][1].value[0], _yaml.MappingNode)
-            ):
-                for kn, vn in root.value[0][1].value[0].value:
-                    if isinstance(kn, _yaml.ScalarNode) and kn.value == "name" and isinstance(vn, _yaml.ScalarNode):
-                        if re.match(gate_pat, str(vn.value).strip()):
-                            return True
-        except Exception:
-            pass
+        if re.match(r"^(?:      -[ \t]+|        )[^#\n]*:[ \t]*[|>](?:[+-][0-9]?|[0-9][+-]?)?[ \t]*(?:#.*)?$", ln):
+            in_block_scalar = True
     return False
 
 

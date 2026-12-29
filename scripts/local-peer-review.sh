@@ -1764,7 +1764,7 @@ spec_decision_cksum() {
     ensure_safe_state_path "$dfile"
   fi
   if [[ -f "$dfile" ]] && [[ -s "$dfile" ]]; then
-    cksum < "$dfile" | awk '{print $1 ":" $2}'
+    file_sha256 "$dfile"
   else
     echo ""
   fi
@@ -2109,7 +2109,7 @@ decision_cksum() {
     ensure_safe_state_path "$dfile"
   fi
   if [[ -f "$dfile" ]] && [[ -s "$dfile" ]]; then
-    cksum < "$dfile" | awk '{print $1 ":" $2}'
+    file_sha256 "$dfile"
   else
     echo ""
   fi
@@ -2653,6 +2653,7 @@ EOF
       printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
       printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_LEDGER"
       printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' ""
       printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' ""
       printf 'SPEC_BLOCKER_COUNT=%d\n' "$SPEC_CNT"
       printf 'SPEC_ROUND=1\n'
@@ -2777,6 +2778,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "${SPEC_APPROVED_DECISION_CKSUM:-}"
         printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=2\n'
@@ -2815,6 +2817,7 @@ EOF
           printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
           printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
           printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "${SPEC_APPROVED_DECISION_CKSUM:-}"
           printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
           printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
           printf 'SPEC_ROUND=2\n'
@@ -2833,6 +2836,7 @@ EOF
           printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
           printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
           printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "${SPEC_APPROVED_DECISION_CKSUM:-}"
           printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
           printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
           printf 'SPEC_ROUND=2\n'
@@ -2882,10 +2886,19 @@ EOF
     fi
     CUR_SPEC_REB="$(spec_rebuttal_cksum "$SPEC_DIR")"
     CUR_SPEC_DEC="$(spec_decision_cksum "$SPEC_DIR")"
+    REG_SPEC_DEC="${SPEC_APPROVED_DECISION_CKSUM:-}"
+    if [[ -n "$CUR_SPEC_DEC" && -z "$REG_SPEC_DEC" ]]; then
+      echo "ERROR: 检测到未经 continue-sealed --human-approved --decision 登记的 ${SPEC_DIR}/human-decisions.md（本次未扣减轮次）！严禁绕过人类拍板流程私写裁决文件。" >&2
+      exit 1
+    fi
+    if [[ -n "$REG_SPEC_DEC" && "$CUR_SPEC_DEC" != "$REG_SPEC_DEC" ]]; then
+      echo "ERROR: ${SPEC_DIR}/human-decisions.md 内容与 continue-sealed --human-approved 登记校验值不一致（疑似被私改或缺失，本次未扣减轮次）！严禁篡改人类拍板裁决文件。" >&2
+      exit 1
+    fi
     HAS_NEW_SPEC_REB=0
     [[ -n "$CUR_SPEC_REB" && "$CUR_SPEC_REB" != "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}" ]] && HAS_NEW_SPEC_REB=1
     HAS_NEW_SPEC_DEC=0
-    [[ -n "$CUR_SPEC_DEC" && "$CUR_SPEC_DEC" != "${SPEC_CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_SPEC_DEC=1
+    [[ -n "$REG_SPEC_DEC" && "$CUR_SPEC_DEC" == "$REG_SPEC_DEC" && "$CUR_SPEC_DEC" != "${SPEC_CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_SPEC_DEC=1
     if [[ "$CUR_SPEC_HASH" == "${SPEC_LAST_SHA256:-}" ]] && (( HAS_NEW_SPEC_REB == 0 && HAS_NEW_SPEC_DEC == 0 )); then
       echo "ERROR: 契约蓝图 '${SPEC_REL}' 相较上一轮未发生任何修改（且 rebuttal.md 与人类 --decision 裁决均未更新，本次未扣减轮次）。" >&2
       exit 1
@@ -2903,7 +2916,7 @@ EOF
 你是独立无状态只读首席架构契约审计官（第 ${NEXT_SPEC_ROUND} 轮：契约蓝图残余尾项终审收口 / Final Sealed Spec Verification）。
 【终审封账免追诉铁律】：所有在前序核销记录中已标为 RESOLVED 的 [Ci] 契约项永久销号免追诉，严禁翻案！本轮仅核查上一轮残留的 UNRESOLVED 尾项是否在本次修订中彻底闭环，以及本次修订是否引入与存量仓库冲突的新契约矛盾。若下方存在《人类开发者权威拍板裁决》，其优先级高于第 1 轮原始账单中与之冲突的旧要求，凡已被人类降级或收窄范围的条款必须直接标为 RESOLVED。
 EOF
-      if [[ -s "${SPEC_DIR}/human-decisions.md" ]]; then
+      if [[ -n "$REG_SPEC_DEC" && "$CUR_SPEC_DEC" == "$REG_SPEC_DEC" && -s "${SPEC_DIR}/human-decisions.md" ]]; then
         cat <<'EOF'
 
 === 人类开发者权威拍板裁决 (human-decisions.md — 最高优先级约束，无状态评审员必须严格服从！) ===
@@ -2953,6 +2966,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "$REG_SPEC_DEC"
         printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "$CUR_SPEC_DEC"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
@@ -2974,6 +2988,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "$REG_SPEC_DEC"
         printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "$CUR_SPEC_DEC"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
@@ -3119,7 +3134,7 @@ EOF
 2. P2/P3 一律免拦并自动入台账：变量命名偏好、函数拆分品味、注释措辞、假想未来扩展性、代码风格、已被类型系统/调用方/错误出口兜底的防御性冗余，以及显式声明为 Defense-in-Depth 非授权边界的边角料，一律不得作为阻断项（严禁输出 CHANGES_REQUESTED）。请将此类非阻断观察统一写在末尾 === NON_BLOCKING_MINORS (P2/P3) === 小节（每条格式 "- [P2] 文件:行号 — 简述" 或 "- [P3] ..."，无则写 NONE），供脚本自动登记台账并在后续集中清理；随业务提交同车新增/更新的常规 docs/solutions/**/*.md 疑难经验沉淀属合法伴生文档（只要未泄露真实凭据且技术描述与代码一致，严禁判为越界混装）。
 3. 禁止用正则启发式充当可执行语言授权边界，同时严禁非安全边界边角料泛化：
    - 若代码试图用 ad-hoc 正则/行扫描解析 Bash/SQL/HTML/JS 来充当安全授权边界，指出其应改用闭式机制（白名单/AST 解析器/模板哈希/OS 沙箱/显式确认），严禁陷入逐个枚举正则绕过边角料的打地鼠评审；
-   - 【非安全边界防泛化 P1 门槛】：对于非安全授权边界的便利工具、脚手架、热升级器或配置辅助脚本，只要主流正常输入工作完备且对异常/未支持输入具备无损保留或 fail-closed 安全兜底，极罕见人工合成语法边角料（如显式 YAML 复杂键 `? key`、跨步锚点复用、非常规嵌套格式等真实工程极少出现的构造）严禁判为 P0/P1 阻断或要求泛化重写，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) === 台账！
+   - 【非安全边界防泛化 P1 门槛】：对于非安全授权边界的便利工具、脚手架、热升级器或配置辅助脚本，只要主流正常输入工作完备且对异常/未支持输入具备无损保留或 fail-closed 安全兜底，极罕见人工合成语法边角料（如显式 YAML 复杂键 '? key'、跨步锚点复用、非常规嵌套格式等真实工程极少出现的构造）严禁判为 P0/P1 阻断或要求泛化重写，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) === 台账！
 4. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
 EOF
       if [[ "$REVIEW_MODE" == "contract" ]]; then
@@ -3220,6 +3235,7 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
       printf 'LAST_VERDICT_FILE=%q\n' "$R1_LEDGER"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'APPROVED_DECISION_CKSUM=%q\n' ""
       printf 'CONSUMED_DECISION_CKSUM=%q\n' ""
       printf 'R1_BLOCKER_COUNT=%d\n' "$R1_BLOCKER_COUNT"
       printf 'ROUND_COUNT=1\n'
@@ -3314,7 +3330,7 @@ EOF
 2. 严禁对第 1 轮未报错的未改动代码追加任何新意见！严禁因命名、风格、重构品味等 P2/P3 事项阻断放行！（随修复补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码修复一致，严禁将其计入 NEW_REGRESSIONS 或判为越界混装。）
 3. 若当前为 contract 脊柱契约深审模式，必须严查要求补齐的序列化往返/缺省兼容黄金单测或强类型不变量是否包含真实有效断言（严禁以 #[ignore]、.skip 或空测试体糊弄过关）。
 4. 若未核销项属于「必须破坏已发布的公共接口契约/生产 DB 表结构或产品需求本身存在根本矛盾，AI 无权擅自决定」，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若仅属常规契约边界补齐或补充/强化单测断言，必须标为 NONE。
-5. 【同类缺陷 2 轮架构止损与非安全边界防泛化红线（Anti-Whack-a-Mole）】：若同一函数/模块（尤其是试图用正则或启发式规则解析 Bash/SQL/HTML/JS 等可执行语言的安全校验）已连续 2 轮出现同构绕过或边角料缺陷，严禁要求第 3 轮继续叠正则补丁！必须将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构重置熔断（切换白名单/真实解析器/模板哈希校验/OS 权限隔离，或显式声明 Defense-in-Depth 非安全边界并降级为 P2 台账）。对于非安全授权边界的便利工具/热升级器，只要主流场景完备且异常输入已无损保留或安全兜底，极罕见人工合成语法边角料（如显式 `? key`、跨步锚点复用等）严禁判 P0/P1 阻断或计入 NEW_REGRESSIONS，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) ===。
+5. 【同类缺陷 2 轮架构止损与非安全边界防泛化红线（Anti-Whack-a-Mole）】：若同一函数/模块（尤其是试图用正则或启发式规则解析 Bash/SQL/HTML/JS 等可执行语言的安全校验）已连续 2 轮出现同构绕过或边角料缺陷，严禁要求第 3 轮继续叠正则补丁！必须将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构重置熔断（切换白名单/真实解析器/模板哈希校验/OS 权限隔离，或显式声明 Defense-in-Depth 非安全边界并降级为 P2 台账）。对于非安全授权边界的便利工具/热升级器，只要主流场景完备且异常输入已无损保留或安全兜底，极罕见人工合成语法边角料（如显式 '? key'、跨步锚点复用等）严禁判 P0/P1 阻断或计入 NEW_REGRESSIONS，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) ===。
 
 === 第 1 轮封账账单 (r1-ledger.md) ===
 EOF
@@ -3359,6 +3375,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'APPROVED_DECISION_CKSUM=%q\n' "${APPROVED_DECISION_CKSUM:-}"
         printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=2\n'
@@ -3406,6 +3423,7 @@ EOF
           printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
           printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
           printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'APPROVED_DECISION_CKSUM=%q\n' "${APPROVED_DECISION_CKSUM:-}"
           printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
           printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
           printf 'ROUND_COUNT=2\n'
@@ -3430,6 +3448,7 @@ EOF
           printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
           printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
           printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'APPROVED_DECISION_CKSUM=%q\n' "${APPROVED_DECISION_CKSUM:-}"
           printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
           printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
           printf 'ROUND_COUNT=2\n'
@@ -3481,10 +3500,19 @@ EOF
     BASE_R_SHA="${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
     CUR_REB_CKSUM="$(rebuttal_cksum)"
     CUR_DEC_CKSUM="$(decision_cksum)"
+    REG_DEC_CKSUM="${APPROVED_DECISION_CKSUM:-}"
+    if [[ -n "$CUR_DEC_CKSUM" && -z "$REG_DEC_CKSUM" ]]; then
+      echo "ERROR: 检测到未经 continue-sealed --human-approved --decision 登记的 ${STATE_DIR}/human-decisions.md（本次未扣减轮次）！严禁绕过人类拍板流程私写裁决文件。" >&2
+      exit 1
+    fi
+    if [[ -n "$REG_DEC_CKSUM" && "$CUR_DEC_CKSUM" != "$REG_DEC_CKSUM" ]]; then
+      echo "ERROR: ${STATE_DIR}/human-decisions.md 内容与 continue-sealed --human-approved 登记校验值不一致（疑似被私改或缺失，本次未扣减轮次）！严禁篡改人类拍板裁决文件。" >&2
+      exit 1
+    fi
     HAS_NEW_REB=0
     [[ -n "$CUR_REB_CKSUM" && "$CUR_REB_CKSUM" != "${CONSUMED_REBUTTAL_CKSUM:-}" ]] && HAS_NEW_REB=1
     HAS_NEW_DEC=0
-    [[ -n "$CUR_DEC_CKSUM" && "$CUR_DEC_CKSUM" != "${CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_DEC=1
+    [[ -n "$REG_DEC_CKSUM" && "$CUR_DEC_CKSUM" == "$REG_DEC_CKSUM" && "$CUR_DEC_CKSUM" != "${CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_DEC=1
 
     if [[ "$CURRENT_SHA" == "$BASE_R_SHA" ]] && (( HAS_NEW_REB == 0 && HAS_NEW_DEC == 0 )); then
       echo "ERROR: HEAD 仍停留在上一轮快照 (${BASE_R_SHA:0:7})，未检测到新的收口修复与单测 commit（且 rebuttal.md 与人类 --decision 裁决均未更新，本次未扣减轮次）。" >&2
@@ -3520,9 +3548,9 @@ EOF
    (a) 上一轮残留的 UNRESOLVED / 新增回归尾项，是否已在本次收口补丁（结合累计修复上下文、申诉证据及人类权威裁决）中妥善解决；
    (b) 本次新增收口补丁 (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) 本身是否引入了新的真实生产 P0/P1 级崩溃、逻辑错误或安全漏洞。
 4. 若当前为 contract 脊柱契约深审模式，必须确认补齐的契约序列化往返/缺省兼容单测或强类型断言真实可执行（严禁以 #[ignore]、.skip 或空测试体蒙混过关）。
-5. 严禁对 R1 未报错的未改动代码追加新意见！严禁因 P2/P3 命名、拆分品味或注释措辞阻断放行；对非安全授权边界的便利工具/热升级器，严禁在终审收口阶段为了追求泛化而新发明超出真实工程常见输入范围的极罕见合成边角料（如显式 `? key`、跨步锚点复用等）来阻断放行——此类观察一律只写入 === NON_BLOCKING_MINORS (P2/P3) ===！（随收口补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，不得阻断放行。）
+5. 严禁对 R1 未报错的未改动代码追加新意见！严禁因 P2/P3 命名、拆分品味或注释措辞阻断放行；对非安全授权边界的便利工具/热升级器，严禁在终审收口阶段为了追求泛化而新发明超出真实工程常见输入范围的极罕见合成边角料（如显式 '? key'、跨步锚点复用等）来阻断放行——此类观察一律只写入 === NON_BLOCKING_MINORS (P2/P3) ===！（随收口补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，不得阻断放行。）
 EOF
-      if [[ -s "${STATE_DIR}/human-decisions.md" ]]; then
+      if [[ -n "$REG_DEC_CKSUM" && "$CUR_DEC_CKSUM" == "$REG_DEC_CKSUM" && -s "${STATE_DIR}/human-decisions.md" ]]; then
         cat <<'EOF'
 
 === 人类开发者权威拍板裁决 (human-decisions.md — 最高优先级约束，无状态评审员必须严格服从！) ===
@@ -3583,6 +3611,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'APPROVED_DECISION_CKSUM=%q\n' "$REG_DEC_CKSUM"
         printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CUR_DEC_CKSUM"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
@@ -3612,6 +3641,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'APPROVED_DECISION_CKSUM=%q\n' "$REG_DEC_CKSUM"
         printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CUR_DEC_CKSUM"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
@@ -3749,9 +3779,16 @@ EOF
         exit 1
       fi
       NEW_SPEC_MAX=$(( ${SPEC_ROUND:-2} + 1 ))
+      PRE_SPEC_DEC="$(spec_decision_cksum "$TARGET_SPEC_DIR")"
+      NEW_SPEC_REG_DEC="${SPEC_APPROVED_DECISION_CKSUM:-}"
+      if [[ "$PRE_SPEC_DEC" != "$NEW_SPEC_REG_DEC" ]]; then
+        echo "ERROR: ${TARGET_SPEC_DIR}/human-decisions.md 存在未经登记的私改内容或已缺失，拒绝继续续审授权！" >&2
+        exit 1
+      fi
       if (( CS_HAS_DECISION == 1 )); then
         CS_DEC_FLAT="$(printf '%s' "$CS_DECISION" | tr '\r\n' '  ' | awk '{ gsub(/[[:blank:]]+/, " "); sub(/^[[:blank:]]+/, ""); sub(/[[:blank:]]+$/, ""); print }')"
         printf -- '- [Round %d -> %d 人类拍板裁决] %s\n' "${SPEC_ROUND:-2}" "$NEW_SPEC_MAX" "$CS_DEC_FLAT" >> "${TARGET_SPEC_DIR}/human-decisions.md"
+        NEW_SPEC_REG_DEC="$(spec_decision_cksum "$TARGET_SPEC_DIR")"
       fi
       {
         printf 'SPEC_REL_PATH=%q\n' "${SPEC_REL_PATH:-$TARGET_SPEC_REL}"
@@ -3759,6 +3796,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "${SPEC_LAST_SHA256:-}"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "${SPEC_LAST_VERDICT_FILE:-${TARGET_SPEC_DIR}/spec-r2-verdict.md}"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}"
+        printf 'SPEC_APPROVED_DECISION_CKSUM=%q\n' "$NEW_SPEC_REG_DEC"
         printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "${SPEC_ROUND:-2}"
@@ -3799,9 +3837,16 @@ EOF
       exit 1
     fi
     NEW_MAX=$(( ${ROUND_COUNT:-2} + 1 ))
+    PRE_DEC_CKSUM="$(decision_cksum)"
+    NEW_REG_DEC="${APPROVED_DECISION_CKSUM:-}"
+    if [[ "$PRE_DEC_CKSUM" != "$NEW_REG_DEC" ]]; then
+      echo "ERROR: ${STATE_DIR}/human-decisions.md 存在未经登记的私改内容或已缺失，拒绝继续续审授权！" >&2
+      exit 1
+    fi
     if (( CS_HAS_DECISION == 1 )); then
       CS_DEC_FLAT="$(printf '%s' "$CS_DECISION" | tr '\r\n' '  ' | awk '{ gsub(/[[:blank:]]+/, " "); sub(/^[[:blank:]]+/, ""); sub(/[[:blank:]]+$/, ""); print }')"
       printf -- '- [Round %d -> %d 人类拍板裁决] %s\n' "${ROUND_COUNT:-2}" "$NEW_MAX" "$CS_DEC_FLAT" >> "${STATE_DIR}/human-decisions.md"
+      NEW_REG_DEC="$(decision_cksum)"
     fi
     {
       printf 'PARENT_REF=%q\n' "${PARENT_REF:-}"
@@ -3813,6 +3858,7 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
       printf 'LAST_VERDICT_FILE=%q\n' "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "${CONSUMED_REBUTTAL_CKSUM:-}"
+      printf 'APPROVED_DECISION_CKSUM=%q\n' "$NEW_REG_DEC"
       printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
       printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
       printf 'ROUND_COUNT=%d\n' "${ROUND_COUNT:-2}"
@@ -3839,8 +3885,17 @@ EOF
     ensure_safe_state_path "${STATE_DIR}/APPROVED"
     ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
     [[ -f "${STATE_DIR}/state.env" ]] && cat "${STATE_DIR}/state.env" || echo "尚未发起本地封账评审。"
-    if [[ -s "${STATE_DIR}/human-decisions.md" ]]; then
-      echo "HUMAN_DECISIONS=$(wc -l < "${STATE_DIR}/human-decisions.md" | tr -d '[:space:]')"
+    ST_REG_DEC=""
+    if [[ -f "${STATE_DIR}/state.env" ]]; then
+      ST_REG_DEC="$(safe_source_state_file "${STATE_DIR}/state.env" 2>/dev/null || true; printf '%s' "${APPROVED_DECISION_CKSUM:-}")"
+    fi
+    ST_CUR_DEC="$(decision_cksum)"
+    if [[ -n "$ST_CUR_DEC" || -n "$ST_REG_DEC" ]]; then
+      if [[ -n "$ST_REG_DEC" && "$ST_CUR_DEC" == "$ST_REG_DEC" ]]; then
+        echo "HUMAN_DECISIONS=$(wc -l < "${STATE_DIR}/human-decisions.md" | tr -d '[:space:]')"
+      else
+        echo "HUMAN_DECISIONS=UNREGISTERED_OR_TAMPERED"
+      fi
     fi
     if [[ -f "${STATE_DIR}/APPROVED" ]]; then
       APP_SHA="$(cat "${STATE_DIR}/APPROVED")"
@@ -3871,10 +3926,13 @@ EOF
         else
           echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=PENDING (${SPEC_NEXT_CMD:-contract-spec-r2})"
         fi
-        if [[ -e "${sdir}/human-decisions.md" || -L "${sdir}/human-decisions.md" ]]; then
-          ensure_safe_state_path "${sdir}/human-decisions.md"
-          if [[ -s "${sdir}/human-decisions.md" ]]; then
+        st_sp_cur="$(spec_decision_cksum "$sdir")"
+        st_sp_reg="${SPEC_APPROVED_DECISION_CKSUM:-}"
+        if [[ -n "$st_sp_cur" || -n "$st_sp_reg" ]]; then
+          if [[ -n "$st_sp_reg" && "$st_sp_cur" == "$st_sp_reg" ]]; then
             echo "SPEC_HUMAN_DECISIONS[${SPEC_REL_PATH}]=$(wc -l < "${sdir}/human-decisions.md" | tr -d '[:space:]')"
+          else
+            echo "SPEC_HUMAN_DECISIONS[${SPEC_REL_PATH}]=UNREGISTERED_OR_TAMPERED"
           fi
         fi
       )
