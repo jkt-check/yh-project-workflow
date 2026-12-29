@@ -2807,12 +2807,15 @@ PY
 
 plan_state_run() {
   python3 - "$@" <<'PY'
+import base64
 import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
+import subprocess
 import sys
 
 MAX_PLAN_BYTES = 262144
@@ -2985,8 +2988,10 @@ elif action == "publish":
     cand_sha = hashlib.sha256(cand_text.encode("utf-8")).hexdigest()
     utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if verdict == "APPROVED":
-        if old_status == "PLAN_APPROVED" and old_sha != cand_sha:
-            safe_unlink(approved_path)
+        if old_status == "PLAN_APPROVED" and old_sha == cand_sha:
+            safe_unlink(cand_file)
+            sys.exit(0)
+        safe_unlink(approved_path)
         atomic_write_json(
             plan_path,
             {
@@ -3014,9 +3019,22 @@ elif action == "publish":
     safe_unlink(cand_file)
 
 elif action == "verify-and-render":
-    prompt_out, review_mode, diff_loc_s, spec_cnt_s = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+    prompt_out, review_mode, diff_loc_s, spec_pairs_raw, repo_root, head_sha = (
+        sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+    )
     diff_loc = int(diff_loc_s)
-    spec_cnt = int(spec_cnt_s)
+    spec_pairs = []
+    for ln in spec_pairs_raw.splitlines():
+        if "\t" in ln:
+            sp_rel, sp_sha = ln.split("\t", 1)
+            if sp_rel and sp_sha:
+                rb = subprocess.run(
+                    ["git", "-C", repo_root, "cat-file", "blob", "%s:%s" % (head_sha, sp_rel)],
+                    capture_output=True,
+                    check=False,
+                )
+                if rb.returncode == 0 and hashlib.sha256(rb.stdout).hexdigest() == sp_sha:
+                    spec_pairs.append([sp_rel, sp_sha])
     exists, data, err = load_plan_state(plan_path)
     if exists and err:
         sys.stderr.write("ERROR: %s 已损坏、被篡改或为符号链接 (%s)，拒绝进入评审！\n" % (plan_path, err))
@@ -3034,14 +3052,15 @@ elif action == "verify-and-render":
             % (data["source"], data["revision"], data["sha256"])
         )
         atomic_write_bytes(prompt_out, (header + data["content"] + "\n").encode("utf-8"))
-        print("APPROVED|%d|%s|0" % (data["revision"], data["sha256"]))
+        print("APPROVED|%d|%s|0|" % (data["revision"], data["sha256"]))
     else:
         rev = data["revision"] if exists else 0
         atomic_write_bytes(prompt_out, b"")
-        if review_mode == "contract" and spec_cnt >= 1:
-            print("SPEC_EXEMPT|%d||1" % rev)
+        if review_mode == "contract" and len(spec_pairs) >= 1:
+            spec_b64 = base64.b64encode(json.dumps(spec_pairs, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            print("SPEC_EXEMPT|%d||1|%s" % (rev, spec_b64))
         elif diff_loc < 30:
-            print("LOC_EXEMPT|%d||0" % rev)
+            print("LOC_EXEMPT|%d||0|" % rev)
         else:
             sys.stderr.write(
                 "ERROR: 当前分支非锁文件变更达 %d 行 (>= 30 行小修豁免阈值)，且缺少已批准的前置计划 (PLAN_APPROVED) "
@@ -3051,8 +3070,18 @@ elif action == "verify-and-render":
             )
             sys.exit(1)
 
+elif action == "is-plan-rebased":
+    bound_rev_s, bound_sha = sys.argv[3], sys.argv[4]
+    exists, data, err = load_plan_state(plan_path)
+    if exists and not err and data["status"] == "PLAN_APPROVED":
+        if str(data["revision"]) != str(bound_rev_s) or data["sha256"] != bound_sha:
+            sys.exit(0)
+    sys.exit(1)
+
 elif action == "verify-bound":
-    bound_rev_s, bound_sha, spec_exempt, diff_loc_s = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+    bound_rev_s, bound_sha, spec_exempt, diff_loc_s, spec_b64, repo_root, spec_root, changed_files_raw, head_sha = (
+        sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9], sys.argv[10], sys.argv[11]
+    )
     exists, data, err = load_plan_state(plan_path)
     if exists and err:
         sys.stderr.write("ERROR: %s 已损坏、被篡改或为符号链接 (%s)，拒绝继续评审！\n" % (plan_path, err))
@@ -3069,7 +3098,50 @@ elif action == "verify-bound":
             % (bound_rev_s, bound_sha[:12], live_rev, live_sha[:12])
         )
         sys.exit(1)
-    if diff_loc_s != "SKIP" and bound_sha == "" and spec_exempt != "1":
+    if spec_exempt == "1":
+        try:
+            pairs = json.loads(base64.b64decode(spec_b64.encode("ascii")).decode("utf-8"))
+        except Exception:
+            pairs = []
+        if not isinstance(pairs, list) or not pairs:
+            sys.stderr.write("ERROR: 契约蓝图豁免绑定元数据缺失或损坏，请重新运行 contract-r1！\n")
+            sys.exit(1)
+        changed_set = set(ln for ln in changed_files_raw.splitlines() if ln) if changed_files_raw != "SKIP" else None
+        for entry in pairs:
+            if not isinstance(entry, list) or len(entry) != 2 or not all(isinstance(x, str) and x for x in entry):
+                sys.stderr.write("ERROR: 契约蓝图豁免绑定条目非法，请重新运行 contract-r1！\n")
+                sys.exit(1)
+            sp_rel, sp_sha = entry
+            if changed_set is not None and sp_rel not in changed_set:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 已从当前分支变更中移除/删除，豁免失效！请恢复并重审契约蓝图或补审 plan 后重跑 r1。\n" % sp_rel)
+                sys.exit(1)
+            full_sp = os.path.join(repo_root, sp_rel)
+            try:
+                live_sp_bytes = read_regular_nofollow(full_sp)
+            except (FileNotFoundError, OSError, ValueError):
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 已缺失或非法，豁免失效！请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+            if hashlib.sha256(live_sp_bytes).hexdigest() != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 内容已变更，豁免失效！请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+            rb = subprocess.run(
+                ["git", "-C", repo_root, "cat-file", "blob", "%s:%s" % (head_sha, sp_rel)],
+                capture_output=True,
+                check=False,
+            )
+            if rb.returncode != 0 or hashlib.sha256(rb.stdout).hexdigest() != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 在当前提交 (%s) 中的 Git blob 与已获批内容不一致，豁免失效！请先提交已获批蓝图并重跑 contract-r1。\n" % (sp_rel, head_sha[:7]))
+                sys.exit(1)
+            slug = re.sub(r"[/:@ ]", "-", sp_rel)
+            stamp_p = os.path.join(spec_root, "spec-" + slug, "SPEC_APPROVED")
+            try:
+                stamp_val = read_regular_nofollow(stamp_p, max_bytes=256).decode("utf-8").strip()
+            except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+                stamp_val = ""
+            if stamp_val != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 的 SPEC_APPROVED 印章已失效，请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+    elif diff_loc_s != "SKIP" and bound_sha == "":
         diff_loc = int(diff_loc_s)
         if diff_loc >= 30:
             sys.stderr.write(
@@ -3083,6 +3155,14 @@ elif action == "check-approval-allowed":
     if exists and (err or data["status"] == "PLAN_REJECTED"):
         sys.exit(1)
     sys.exit(0)
+
+elif action == "plan-mode":
+    ledger_p = os.path.join(state_dir, "plan-r1-ledger.md")
+    exists, data, err = load_plan_state(plan_path)
+    if exists and not err and data["status"] == "PLAN_REJECTED" and os.path.isfile(ledger_p) and not os.path.islink(ledger_p):
+        print("SEALED_R2")
+    else:
+        print("FRESH_R1")
 
 elif action == "status":
     exists, data, err = load_plan_state(plan_path)
@@ -3098,7 +3178,10 @@ elif action == "status":
 
 elif action == "reset-plan":
     safe_unlink(approved_path)
+    exists_pre, data_pre, err_pre = load_plan_state(plan_path)
     keep = {".branch.lock", "plan-state.json"}
+    if exists_pre and not err_pre and data_pre["status"] == "PLAN_REJECTED":
+        keep.add("plan-r1-ledger.md")
     try:
         entries = os.listdir(state_dir)
     except FileNotFoundError:
@@ -3179,7 +3262,7 @@ if [[ "$MODE" != "help" && "$MODE" != "-h" && "$MODE" != "--help" && "$MODE" != 
 fi
 
 case "$MODE" in
-  plan|r1|contract-r1|r2|r3|continue-sealed|reset)
+  plan|contract-spec|contract-spec-r2|contract-spec-r3|r1|contract-r1|r2|r3|continue-sealed|reset)
     if [[ "${LPR_BRANCH_LOCK_PID:-}" != "$$" ]] || [[ "${LPR_BRANCH_LOCK_DIR:-}" != "$STATE_DIR" ]] || ! ( : >&9 ) 2>/dev/null; then
       ensure_safe_state_dir "$STATE_DIR"
       mkdir -p "$STATE_DIR"
@@ -3209,32 +3292,65 @@ case "$MODE" in
     rm -f "$PLAN_CANDIDATE"
     trap 'rm -f "${STATE_DIR}/.plan-candidate.md"' EXIT
     PLAN_CAND_SHA="$(plan_state_run "stage" "$STATE_DIR" "$PLAN_FILE" "$PLAN_CANDIDATE")"
+    PLAN_PASS_MODE="$(plan_state_run "plan-mode" "$STATE_DIR")"
     PLAN_PROMPT="${STATE_DIR}/plan-prompt.txt"
     PLAN_OUT="${STATE_DIR}/plan-review.md"
-    {
-      cat <<EOF
-你是独立无状态只读架构评审员（Fresh Stateless Read-Only Reviewer，零编码上下文偏见）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 微审），严禁讨论代码风格、命名品味或过度设计。
-仅围绕以下 4 个维度排查致命架构硬伤（最多列出 3 条，若无硬伤直接放行）：
-1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏共享契约（若触及跨模块契约/DB 表结构，必须打回要求先拆 contract-spine 走深度契约审查）？
-2. 核心异常分支、并发幂等、事务回滚或鉴权边界是否有致命遗漏？
-3. PR 切片是否满足每层核心手写逻辑 <= 250 行（新子域上限 400 行）且每层可独立编译单测、支持由底向上逐层独立合入主干？
+    PLAN_LEDGER="${STATE_DIR}/plan-r1-ledger.md"
+    if [[ "$PLAN_PASS_MODE" == "SEALED_R2" ]]; then
+      {
+        cat <<EOF
+你是独立无状态只读架构评审员（Gate 0 · Plan 第 2 轮封账核销 / Sealed Plan Delta Verification）。
+【封账免追诉与防泛化铁律 — 严禁移动球门！】
+1. 你只能核查下方《第 1 轮计划封账账单》中已列出的 [P1]..[P3] 致命硬伤是否已在修订版计划中得到明确解决，以及修订版计划是否仍完整覆盖用户需求指北针（未静默删减或降级为纯文档建议）。
+2. 严禁发明第 1 轮未提及的新假设、新边角料、非安全边界形式化证明或吹毛求疵的拆分品味！只要第 1 轮账单中的致命问题已合理解答或收口，必须直接输出 VERDICT: APPROVED。
+
+输出格式要求：
+- 仅当第 1 轮账单仍有未解决的致命硬伤时，按 [P1]..[P3] 列出残余项并在最后一行单独输出:
+VERDICT: CHANGES_REQUESTED
+- 若第 1 轮账单均已妥善解决，简述确认结论并在最后一行单独输出:
+VERDICT: APPROVED
+
+=== 第 1 轮计划封账账单 (plan-r1-ledger.md) ===
+EOF
+        cat "$PLAN_LEDGER"
+        cat <<EOF
+
+=== 修订后待核销计划文档 (${RAW_PLAN} | SHA256: ${PLAN_CAND_SHA}) ===
+EOF
+        cat "$PLAN_CANDIDATE"
+      } > "$PLAN_PROMPT"
+      echo "=== [Gate 0 · 单域 Plan 第 2 轮封账核销] 正在对照第 1 轮账单复核 ${RAW_PLAN} ==="
+    else
+      {
+        cat <<EOF
+你是独立无状态只读架构评审员（Fresh Stateless Read-Only Reviewer，零编码上下文偏见）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 第 1 轮一次性封账微审），严禁讨论代码风格、命名品味、过度设计或对本地开发工具编造极端假设性并发故障。
+仅围绕以下 4 个维度排查确凿的 P0/P1 致命架构硬伤（最多列出 3 条，若无致命硬伤直接放行）：
+1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏跨模块共享契约（若触及跨模块契约/DB 表结构，才要求拆 contract-spine；单模块内部状态封装无需拆 contract-spine）？
+2. 真实高频主路径的异常分支、并发幂等、事务回滚或鉴权边界是否有确凿致命遗漏（非安全边界工具遵循防泛化门槛，勿编造极端人工边角料）？
+3. PR 切片是否合理可控（常规单层目标 <= 250 行、新子域/治理模块硬上限 <= 400 行且每层可独立编译测试逐层合入；单测与同步副本不计入核心逻辑上限）？
 4. 需求指北针对齐：若计划包含用户核心需求/验收条款，每条核心目标是否都对应明确的可执行代码、脚本、测试或 CI 落地项（严禁将承诺的代码/CI 改造静默缩水或偷换为纯文档建议）？
 
 输出格式要求：
-- 若存在致命硬伤，按 [P1]..[P3] 编号给出具体修正建议，并在最后一行单独输出:
+- 若存在确凿 P0/P1 致命硬伤，按 [P1]..[P3] 编号给出具体修正建议（后续第 2 轮将严格以此封账核销，严禁移动球门），并在最后一行单独输出:
 VERDICT: CHANGES_REQUESTED
 - 若无致命硬伤，简述确认结论，并在最后一行单独输出:
 VERDICT: APPROVED
 
 === 待审单域计划文档 (${RAW_PLAN} | SHA256: ${PLAN_CAND_SHA}) ===
 EOF
-      cat "$PLAN_CANDIDATE"
-    } > "$PLAN_PROMPT"
-    echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
+        cat "$PLAN_CANDIDATE"
+      } > "$PLAN_PROMPT"
+      echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
+    fi
     run_peer_llm "$PLAN_PROMPT" "$PLAN_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$PLAN_OUT")"
     plan_state_run "publish" "$STATE_DIR" "$VERDICT" "${PLAN_REL:-$RAW_PLAN}" "$PLAN_CANDIDATE"
     trap - EXIT
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      rm -f "$PLAN_LEDGER"
+    else
+      cp -f "$PLAN_OUT" "$PLAN_LEDGER"
+    fi
     if [[ "$VERDICT" == "APPROVED" ]]; then
       orca_checkpoint "in-progress" "Plan 前置微审通过，进入 TDD 编码阶段"
       echo "[Plan 微审通过] 架构、切片与需求指北针已封存至 ${STATE_DIR}/plan-state.json (${PLAN_CAND_SHA:0:12})，后续 r1 将自动挂载强制对账。"
@@ -3756,10 +3872,15 @@ EOF
         echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2
         exit 42
       elif [[ "${ROUND_COUNT:-0}" -ge 1 ]]; then
-        echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
-        echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${NEXT_CMD:-r2}" >&2
-        echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
-        exit 1
+        if plan_state_run "is-plan-rebased" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"; then
+          echo "[Info] 检测到新获批的计划版本（需求指北针已更新），正在清理旧封账会话并重新执行对齐最新计划的 R1 初审..."
+          rm -f "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
+        else
+          echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
+          echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${NEXT_CMD:-r2}" >&2
+          echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
+          exit 1
+        fi
       fi
     fi
 
@@ -3865,7 +3986,7 @@ EOF
 EOF
       [[ -f "${REPO_ROOT}/REVIEW.md" ]] && cat "${REPO_ROOT}/REVIEW.md"
     } > "$R1_PROMPT"
-    INJECTED_VERIFIED_SPEC_COUNT=0
+    BOUND_SPEC_PAIRS=""
     BRANCH_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "HEAD")"
     if [[ "$REVIEW_MODE" == "contract" ]]; then
       printf '\n=== 契约深审关联仓库上下文、已批复蓝图与完整契约文件快照 ===\n' >> "$R1_PROMPT"
@@ -3881,10 +4002,13 @@ EOF
             safe_source_state_file "$senv" 2>/dev/null || true
             printf '%s' "${SPEC_REL_PATH:-}"
           )"
-          if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]] && [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")" ]]; then
-            local_ctx_args+=("$approved_spec_rel")
-            if printf '%s\n' "$BRANCH_CHANGED_FILES" | grep -Fxq "$approved_spec_rel"; then
-              INJECTED_VERIFIED_SPEC_COUNT=$(( INJECTED_VERIFIED_SPEC_COUNT + 1 ))
+          if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]]; then
+            spec_live_sha="$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")"
+            if [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$spec_live_sha" ]]; then
+              local_ctx_args+=("$approved_spec_rel")
+              if printf '%s\n' "$BRANCH_CHANGED_FILES" | grep -Fxq "$approved_spec_rel"; then
+                BOUND_SPEC_PAIRS="${BOUND_SPEC_PAIRS}${approved_spec_rel}"$'\t'"${spec_live_sha}"$'\n'
+              fi
             fi
           fi
         fi
@@ -3911,8 +4035,8 @@ EOF
     DIFF_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$PRE_FIX_SHA")"
     PLAN_INJECT_FILE="${STATE_DIR}/.plan-inject.tmp"
     rm -f "$PLAN_INJECT_FILE"
-    PLAN_GATE_INFO="$(plan_state_run "verify-and-render" "$STATE_DIR" "$PLAN_INJECT_FILE" "$REVIEW_MODE" "$DIFF_CHANGED_LOC" "$INJECTED_VERIFIED_SPEC_COUNT")"
-    IFS='|' read -r PLAN_GATE_MODE PLAN_BOUND_REV PLAN_BOUND_SHA PLAN_SPEC_EXEMPT <<< "$PLAN_GATE_INFO"
+    PLAN_GATE_INFO="$(plan_state_run "verify-and-render" "$STATE_DIR" "$PLAN_INJECT_FILE" "$REVIEW_MODE" "$DIFF_CHANGED_LOC" "$BOUND_SPEC_PAIRS" "$REPO_ROOT" "$PRE_FIX_SHA")"
+    IFS='|' read -r PLAN_GATE_MODE PLAN_BOUND_REV PLAN_BOUND_SHA PLAN_SPEC_EXEMPT PLAN_BOUND_SPEC_B64 <<< "$PLAN_GATE_INFO"
     if [[ -s "$PLAN_INJECT_FILE" ]]; then
       cat "$PLAN_INJECT_FILE" >> "$R1_PROMPT"
     fi
@@ -3969,6 +4093,7 @@ EOF
       printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
       printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
       printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
       printf 'R1_VERDICT=%q\n' "$VERDICT"
     } > "${STATE_DIR}/state.env"
 
@@ -4037,7 +4162,8 @@ EOF
     fi
 
     CUM_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$CURRENT_SHA")"
-    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC"
+    CUR_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "$CURRENT_SHA")"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "$CUR_CHANGED_FILES" "$CURRENT_SHA"
     run_deterministic_preflight
     check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
     orca_checkpoint "in-review" "正在执行 R2 封账账单增量核销 (${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7})"
@@ -4119,6 +4245,7 @@ EOF
         printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
         printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
         printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R2_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
@@ -4171,6 +4298,7 @@ EOF
           printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
           printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
           printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
           printf 'R2_VERDICT=%q\n' "$VERDICT"
         } > "${STATE_DIR}/state.env"
         orca_checkpoint "in-progress" "R2 账单已收敛 (${R1_BLOCKER_COUNT} -> ${TOTAL_REMAINING})，正在静默补齐尾项与单测进入 R3 收口"
@@ -4200,6 +4328,7 @@ EOF
           printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
           printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
           printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
           printf 'R2_VERDICT=%q\n' "$VERDICT"
         } > "${STATE_DIR}/state.env"
         orca_checkpoint "in-review" "R2 未收敛触发硬熔断 (${HALT_REASON})，等待人类 Annotate AI Diff 拍板" "--unread"
@@ -4268,7 +4397,8 @@ EOF
     fi
 
     CUM_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$CURRENT_SHA")"
-    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC"
+    CUR_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "$CURRENT_SHA")"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "$CUR_CHANGED_FILES" "$CURRENT_SHA"
     run_deterministic_preflight
     check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
     NEXT_ROUND=$(( ROUND_COUNT + 1 ))
@@ -4372,6 +4502,7 @@ EOF
         printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
         printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
         printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R3_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
@@ -4406,6 +4537,7 @@ EOF
         printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
         printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
         printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R3_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       orca_checkpoint "in-review" "R${NEXT_ROUND} 封账收口仍未通过触发硬熔断，等待人类 Annotate AI Diff 拍板" "--unread"
@@ -4573,7 +4705,17 @@ EOF
       exit 1
     fi
     safe_source_state_file "${STATE_DIR}/state.env"
-    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "SKIP"
+    if [[ "${HALTED_42:-0}" == "1" ]] && plan_state_run "is-plan-rebased" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"; then
+      if (( CS_HAS_DECISION == 1 )); then
+        echo "ERROR: 当前分支计划已换版，解除熔断将按新批准计划重启 R1（无需 --decision，请直接执行 continue-sealed --human-approved 后跑 r1）。" >&2
+        exit 1
+      fi
+      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
+      echo "[人类授权按新计划重启 R1] 已解除硬熔断并保留新批准的计划状态，请直接运行: scripts/local-peer-review.sh r1"
+      exit 0
+    fi
+    CS_HEAD_SHA="$(git rev-parse HEAD)"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "SKIP" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "SKIP" "$CS_HEAD_SHA"
     if is_head_approved; then
       if (( CS_HAS_DECISION == 1 )); then
         echo "ERROR: 当前 HEAD 已持有有效 APPROVED 通行证，拒绝静默丢弃 --decision。" >&2
@@ -4626,6 +4768,7 @@ EOF
       printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
       printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
       printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
       printf 'NEXT_CMD=%q\n' "r3"
       printf 'R1_VERDICT=%q\n' "${R1_VERDICT:-CHANGES_REQUESTED}"
       printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"

@@ -3062,9 +3062,17 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     r_ns_r1_after_rst = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_ns_r1_after_rst.returncode == 1, f"[NS-1] reject->reset->r1 bypassed PLAN_REJECTED on <30 LOC!")
 
-    # Re-approving plan clears PLAN_REJECTED
+    # Re-approving plan triggers SEALED_R2 delta verification against plan-r1-ledger.md (no moving goalposts!) and clears PLAN_REJECTED
     ns_resp.write_text("Approved v2.\nVERDICT: APPROVED\n", encoding="utf-8")
+    check((ns_state_d / "plan-r1-ledger.md").is_file(), "[NS-1] plan-r1-ledger.md missing after plan CHANGES_REQUESTED")
     check(subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_real)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1] re-approve plan failed")
+    ns_plan_r2_prompt = (ns_state_d / "plan-prompt.txt").read_text("utf-8")
+    check(
+        "封账免追诉与防泛化铁律" in ns_plan_r2_prompt
+        and "[P1] missing scope" in ns_plan_r2_prompt
+        and not (ns_state_d / "plan-r1-ledger.md").exists(),
+        f"[NS-1] sealed Pass-2 plan delta prompt or ledger cleanup failed!",
+    )
 
     # 25d. Plan-binding (PLAN_BOUND_REV & PLAN_BOUND_SHA) across r1 -> r2 -> r3 & continue-sealed
     ns_resp.write_text("[B1] fix typo\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
@@ -3083,7 +3091,15 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     check(r_ns_r2_swap.returncode == 1, f"[NS-1] r2 did not reject same-revision PLAN_BOUND_SHA swap!")
     ns_plan_json.write_text(pj_orig_txt, encoding="utf-8")
 
-    # Genuine r2 -> ISOMORPHIC_STOP_LOSS (42) -> continue-sealed preserves PLAN_BOUND_REV/SHA -> r3 APPROVED
+    # [NS-1/P2-idempotent] Same-SHA re-approval of plan MUST be idempotent (no revision bump, cannot reset ROUND_COUNT >= 1)!
+    rev_before_idem = json.loads(ns_plan_json.read_text("utf-8"))["revision"]
+    ns_resp.write_text("Approved v2 again.\nVERDICT: APPROVED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_real)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1/P2] same-SHA replan failed")
+    check(json.loads(ns_plan_json.read_text("utf-8"))["revision"] == rev_before_idem, "[NS-1/P2] same-SHA plan approval bumped revision!")
+    r_idem_r1_blocked = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_idem_r1_blocked.returncode == 1, f"[NS-1/P2] same-SHA plan approval bypassed ROUND_COUNT>=1 guard: rc={r_idem_r1_blocked.returncode}")
+
+    # Genuine r2 -> ISOMORPHIC_STOP_LOSS (42) -> verify HALTED_42 + new plan cannot bypass via r1, MUST unlock via continue-sealed --human-approved!
     ns_resp.write_text("- [B1]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
     check(subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 42, "[NS-1] r2 halt setup failed")
     r_ns_cs = subprocess.run(
@@ -3100,7 +3116,29 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     r_ns_r3 = subprocess.run(["/bin/bash", str(lpr), "r3"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_ns_r3.returncode == 0 and (ns_state_d / "APPROVED").is_file(), f"[NS-1] r3 after continue-sealed failed: rc={r_ns_r3.returncode} err={r_ns_r3.stderr}")
 
-    # Re-running plan after r1 invalidates r2 (PLAN_BOUND_REV mismatch)
+    # [NS-1/P1-halted] HALTED_42=1 + new plan -> r1 stays exit 42; human continue-sealed --human-approved unlocks clean restart of r1!
+    (rev_repo / "ns_small.txt").write_text("line1\nline2\nfix1\nhalt_test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "ns_small.txt"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat: halted plan rebind test"], cwd=str(rev_repo), check=True, capture_output=True)
+    ns_resp.write_text("[B1] halt check\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 1, "[NS-1/P1-halted] r1 setup failed")
+    (rev_repo / "ns_small.txt").write_text("line1\nline2\nfix1\nhalt_test2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "ns_small.txt"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "fix: trigger halt"], cwd=str(rev_repo), check=True, capture_output=True)
+    ns_resp.write_text("- [B1]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 42, "[NS-1/P1-halted] r2 halt failed")
+    ext_real.write_text("# Plan Halted Rebind\n- NS-1: HALT_REBIND_TOKEN\n", encoding="utf-8")
+    ns_resp.write_text("Approved rebind.\nVERDICT: APPROVED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_real)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1/P1-halted] replan failed")
+    r_halt_r1_still_42 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_halt_r1_still_42.returncode == 42, f"[NS-1/P1-halted] replan bypassed HALTED_42 without human authorization: rc={r_halt_r1_still_42.returncode}")
+    r_halt_cs = subprocess.run(["/bin/bash", str(lpr), "continue-sealed", "--human-approved"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_halt_cs.returncode == 0 and "重启 R1" in r_halt_cs.stdout, f"[NS-1/P1-halted] continue-sealed rebind failed: rc={r_halt_cs.returncode} out={r_halt_cs.stdout} err={r_halt_cs.stderr}")
+    ns_resp.write_text("Halted rebind ok.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_halt_r1_ok = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_halt_r1_ok.returncode == 0 and "HALT_REBIND_TOKEN" in (ns_state_d / "r1-prompt.txt").read_text("utf-8"), f"[NS-1/P1-halted] r1 after human rebind failed: rc={r_halt_r1_ok.returncode} err={r_halt_r1_ok.stderr}")
+
+    # Re-running plan after r1 invalidates r2 (PLAN_BOUND_REV mismatch), AND controlled plan-rebased re-r1 succeeds without deadlock!
     (rev_repo / "ns_small.txt").write_text("line1\nline2\nfix1\nfix2\n", encoding="utf-8")
     subprocess.run(["git", "add", "ns_small.txt"], cwd=str(rev_repo), check=True, capture_output=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat: next commit"], cwd=str(rev_repo), check=True, capture_output=True)
@@ -3111,14 +3149,34 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     check(subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_real)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1] replan v3 failed")
     r_ns_r2_replan = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_ns_r2_replan.returncode == 1, f"[NS-1] r2 did not reject after plan changed since r1!")
+    ns_resp.write_text("Rebased R1 ok.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_ns_rebased_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(
+        r_ns_rebased_r1.returncode == 0
+        and (ns_state_d / "APPROVED").is_file()
+        and "V3_TOKEN" in (ns_state_d / "r1-prompt.txt").read_text("utf-8"),
+        f"[NS-1/P1] controlled plan-rebased re-r1 failed: rc={r_ns_rebased_r1.returncode} err={r_ns_rebased_r1.stderr}",
+    )
 
-    # 25e. <30 LOC exemption growth check in r2 + >=30 LOC block without plan + scoped contract-spec exemption + tamper detection
+    # [NS-1/P3] PLAN_NONE (<30 LOC approved) -> first PLAN_APPROVED MUST revoke old APPROVED on same HEAD!
     ns_br2 = "feat/plan-loc-e2e"
     subprocess.run(["git", "checkout", "-b", ns_br2, "main"], cwd=str(rev_repo), check=True, capture_output=True)
     ns_state_d2 = rev_repo / ".wt-meta" / "peer-review" / re.sub(r"[/:@ ]", "-", ns_br2)
     (rev_repo / "tiny_fix.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
     subprocess.run(["git", "add", "tiny_fix.py"], cwd=str(rev_repo), check=True, capture_output=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "fix: tiny <30 loc"], cwd=str(rev_repo), check=True, capture_output=True)
+    ns_resp.write_text("Small ok.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0 and (ns_state_d2 / "APPROVED").is_file(), "[NS-1/P3] initial <30 LOC approval failed")
+    ext_first = ext_dir / "first-plan.md"
+    ext_first.write_text("# First Plan\n- NS-1: FIRST_PLAN_TOKEN\n", encoding="utf-8")
+    ns_resp.write_text("Plan approved.\nVERDICT: APPROVED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_first)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1/P3] first plan approve failed")
+    check(not (ns_state_d2 / "APPROVED").exists(), "[NS-1/P3] PLAN_NONE -> PLAN_APPROVED failed to revoke stale un-reconciled APPROVED token!")
+    ns_resp.write_text("Reconciled ok.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_p3_re = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_p3_re.returncode == 0 and "FIRST_PLAN_TOKEN" in (ns_state_d2 / "r1-prompt.txt").read_text("utf-8"), f"[NS-1/P3] same-HEAD re-reconciliation after first plan failed: rc={r_p3_re.returncode} err={r_p3_re.stderr}")
+    subprocess.run(["/bin/bash", str(lpr), "reset"], cwd=str(rev_repo), check=True, capture_output=True, env=ns_env_base)
+
     ns_resp.write_text("[B1] handle edge\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
     r_loc_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_loc_r1.returncode == 1 and (ns_state_d2 / "state.env").is_file(), f"[NS-1] <30 LOC r1 exempt setup failed: rc={r_loc_r1.returncode} err={r_loc_r1.stderr}")
@@ -3153,13 +3211,35 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     # >=30 LOC contract-r1 WITHOUT a bound verified SPEC_APPROVED (unrelated spec not in branch diff) MUST fail; WITH bound verified SPEC_APPROVED in diff succeeds!
     r_big_cr1_unb = subprocess.run(["/bin/bash", str(lpr), "contract-r1", ns_br3_base], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_big_cr1_unb.returncode == 1 and "30" in r_big_cr1_unb.stderr, f"[NS-1] >=30 LOC contract-r1 bypassed plan via unbound spec: rc={r_big_cr1_unb.returncode} err={r_big_cr1_unb.stderr}")
+    # [NS-1/P3-blob] Worktree vs committed HEAD blob mismatch on bound spec MUST fail continue-sealed!
     unrel_sp_f.write_text("# Bound Spec v2\n", encoding="utf-8")
     subprocess.run(["git", "add", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), check=True, capture_output=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "docs: bind approved contract spec to branch"], cwd=str(rev_repo), check=True, capture_output=True)
     check(subprocess.run(["/bin/bash", str(lpr), "contract-spec", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1] bound spec approval failed")
-    ns_resp.write_text("Spec verified.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    ns_resp.write_text("[B1] verify bound spec in r2\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
     r_big_cr1_bound = subprocess.run(["/bin/bash", str(lpr), "contract-r1", ns_br3_base], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
-    check(r_big_cr1_bound.returncode == 0 and (ns_state_d3 / "APPROVED").is_file(), f"[NS-1] >=30 LOC contract-r1 with bound injected SPEC_APPROVED failed: rc={r_big_cr1_bound.returncode} err={r_big_cr1_bound.stderr}")
+    check(r_big_cr1_bound.returncode == 1 and (ns_state_d3 / "state.env").is_file(), f"[NS-1] >=30 LOC contract-r1 with bound injected SPEC_APPROVED failed: rc={r_big_cr1_bound.returncode} err={r_big_cr1_bound.stderr}")
+    # Separate committed HEAD blob from working tree (revert commit to v1 while keeping v2 on disk) -> continue-sealed MUST reject!
+    unrel_sp_f.write_text("# Committed Drift v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: drift committed spec blob"], cwd=str(rev_repo), check=True, capture_output=True)
+    unrel_sp_f.write_text("# Bound Spec v2\n", encoding="utf-8")
+    r_blob_drift_cs = subprocess.run(["/bin/bash", str(lpr), "continue-sealed", "--human-approved"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_blob_drift_cs.returncode == 1 and "Git blob" in r_blob_drift_cs.stderr, f"[NS-1/P3-blob] continue-sealed ignored HEAD blob drift: rc={r_blob_drift_cs.returncode} err={r_blob_drift_cs.stderr}")
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=str(rev_repo), check=True, capture_output=True)
+    # [NS-1/P2] Deleting bound contract spec before r2 MUST fail-closed!
+    unrel_sp_f.unlink()
+    subprocess.run(["git", "add", "-A", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: delete bound spec before r2"], cwd=str(rev_repo), check=True, capture_output=True)
+    r_del_spec_r2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_del_spec_r2.returncode == 1 and "豁免失效" in r_del_spec_r2.stderr, f"[NS-1/P2] r2 allowed deleted bound spec exemption: rc={r_del_spec_r2.returncode} err={r_del_spec_r2.stderr}")
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "big_code.py").write_text("".join(f"w{i} = {i+1}\n" for i in range(35)), encoding="utf-8")
+    subprocess.run(["git", "add", "big_code.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "fix: resolve B1 with bound spec intact"], cwd=str(rev_repo), check=True, capture_output=True)
+    ns_resp.write_text("- [B1]: RESOLVED\nUNRESOLVED_COUNT: 0\nNEW_REGRESSIONS: 0\nESCALATION_REASON: NONE\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_intact_r2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(r_intact_r2.returncode == 0 and (ns_state_d3 / "APPROVED").is_file(), f"[NS-1/P2] r2 with intact bound spec failed: rc={r_intact_r2.returncode} err={r_intact_r2.stderr}")
 
     # Corrupt JSON / mismatched sha256 / symlink plan-state.json -> fail-closed
     pj2 = ns_state_d3 / "plan-state.json"
