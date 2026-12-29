@@ -2836,75 +2836,59 @@ def verify_compiler_e2e() -> None:
             )
             check(r_tg.returncode == 0 and f"run_gate5={t_exp}" in gh_out_f.read_text("utf-8"), f"Gate 5 tiering mismatch for {t_lbl}: {gh_out_f.read_text('utf-8')}")
 
-        # [B1] Verify _ensure_gate5_stack_guard handles `- run: |` first, `- env:` first, and existing custom `if:` cleanly + idempotently
-        b1_cases = (
+        # [B1] Closed-form canonical allowlist: auto-upgrade standard legacy Gate 5 steps (preserving anchors, YAML 1.1 scalars, and trailing jobs verbatim); preserve custom non-canonical Gate 5 steps byte-for-byte with an explicit warning
+        b1_auto_cases = (
             (
-                "run-first",
-                "      - run: |\n"
-                "          echo line1\n"
-                "          echo line2\n"
-                "        name: Gate 5 — Run First Custom\n",
-                "echo line1\necho line2\n",
-                None,
-                "steps.shas.outputs.run_gate5 == 'true'",
+                "legacy-canonical",
+                "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
+                "        env:\n"
+                "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
+                "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
+                "        run: |2\n"
+                "          echo legacy-ok\n",
+                ["        if: steps.shas.outputs.run_gate5 == 'true'\n", "          echo legacy-ok\n"],
+                False,
             ),
             (
-                "env-first",
-                "      - env:\n"
-                "          FOO: bar\n"
-                "          BAZ: qux\n"
-                "        name: Gate 5 — Env First Custom\n"
+                "canonical-anchor-go-env",
+                "      - name: Gate 5 — Go Tests\n"
+                "        env: &buildenv\n"
+                "          GOWORK: off\n"
+                "          GO111MODULE: on\n"
                 "        run: |\n"
-                "          echo \"$FOO\"\n",
-                "echo \"$FOO\"\n",
-                {"FOO": "bar", "BAZ": "qux"},
-                "steps.shas.outputs.run_gate5 == 'true'",
+                "          go test ./...\n"
+                "      - name: Post Step Using Anchor\n"
+                "        env: *buildenv\n"
+                "        run: echo post\n",
+                [
+                    "        if: steps.shas.outputs.run_gate5 == 'true'\n",
+                    "        env: &buildenv\n",
+                    "          GOWORK: off\n",
+                    "          GO111MODULE: on\n",
+                    "        env: *buildenv\n",
+                ],
+                False,
             ),
             (
-                "existing-if",
-                "      - name: Gate 5 — Existing If Custom\n"
-                "        if: ${{ github.actor != 'bot' }}\n"
+                "canonical-with-second-job",
+                "      - name: Gate 5 — Build\n"
                 "        run: |\n"
-                "          echo custom-if\n",
-                "echo custom-if\n",
-                None,
-                "steps.shas.outputs.run_gate5 == 'true' && (github.actor != 'bot')",
-            ),
-            (
-                "existing-dash-if",
-                "      - if: always()\n"
-                "        name: Gate 5 — Dash If Custom\n"
-                "        run: echo dash-if\n",
-                "echo dash-if",
-                None,
-                "steps.shas.outputs.run_gate5 == 'true' && (always())",
-            ),
-            (
-                "env-with-6sp-comment",
-                "      - env:\n"
-                "          FOO: bar\n"
-                "      # six-space comment inside env mapping\n"
-                "          BAZ: qux\n"
-                "        name: Gate 5 — Env Comment Custom\n"
-                "        run: |\n"
-                "          echo \"$FOO-$BAZ\"\n",
-                "echo \"$FOO-$BAZ\"\n",
-                {"FOO": "bar", "BAZ": "qux"},
-                "steps.shas.outputs.run_gate5 == 'true'",
-            ),
-            (
-                "if-followed-by-quoted-run",
-                "      - name: Gate 5 — Quoted Run Custom\n"
-                "        if: github.actor != 'bot'\n"
-                "        \"run\": |\n"
-                "          echo quoted-run\n",
-                "echo quoted-run\n",
-                None,
-                "steps.shas.outputs.run_gate5 == 'true' && (github.actor != 'bot')",
+                "          echo build\n"
+                "\n"
+                "  extra-job:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo extra\n",
+                [
+                    "        if: steps.shas.outputs.run_gate5 == 'true'\n",
+                    "  extra-job:\n",
+                    "      - run: echo extra\n",
+                ],
+                True,
             ),
         )
-        for b1_lbl, b1_tail, exp_run, exp_env, exp_if in b1_cases:
-            b1_repo = tmp / f"b1-{b1_lbl}"
+        for b1_lbl, b1_tail, b1_snippets, has_extra_job in b1_auto_cases:
+            b1_repo = tmp / f"b1-auto-{b1_lbl}"
             b1_repo.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=str(b1_repo), check=True, capture_output=True)
             subprocess.run(
@@ -2913,16 +2897,18 @@ def verify_compiler_e2e() -> None:
                 capture_output=True,
             )
             b1_wf_p = b1_repo / ".github" / "workflows" / "agent-pr-gate.yml"
-            b1_base_txt = b1_wf_p.read_text("utf-8")
-            b1_wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: b1_tail, b1_base_txt, flags=re.S), encoding="utf-8")
-            subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], check=True, capture_output=True)
+            b1_wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: b1_tail, b1_wf_p.read_text("utf-8"), flags=re.S), encoding="utf-8")
+            r_b1 = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], text=True, capture_output=True, check=True)
             b1_up1 = b1_wf_p.read_text("utf-8")
+            check(not json.loads(r_b1.stdout).get("warnings"), f"[B1] unexpected warning on canonical {b1_lbl}: {r_b1.stdout}")
+            for sn in b1_snippets:
+                check(sn in b1_up1, f"[B1] {b1_lbl} missing snippet {sn!r}\n{b1_up1[-450:]}")
             try:
                 import yaml as _yaml  # type: ignore
                 parsed_b1 = _yaml.safe_load(b1_up1)
             except ImportError:
                 r_ry = subprocess.run(
-                    ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+                    ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
                     input=b1_up1,
                     text=True,
                     capture_output=True,
@@ -2930,14 +2916,88 @@ def verify_compiler_e2e() -> None:
                 )
                 parsed_b1 = json.loads(r_ry.stdout)
             g5_steps = [s for s in parsed_b1["jobs"]["governance-and-verify"]["steps"] if str(s.get("name", "")).startswith("Gate 5")]
-            check(len(g5_steps) == 1, f"[B1] YAML parse expected 1 Gate 5 step for {b1_lbl}: {g5_steps}")
-            check(g5_steps[0].get("run") == exp_run, f"[B1] {b1_lbl} run altered: got={g5_steps[0].get('run')!r} exp={exp_run!r}")
-            check(g5_steps[0].get("env") == exp_env, f"[B1] {b1_lbl} env altered: got={g5_steps[0].get('env')!r} exp={exp_env!r}")
-            check(g5_steps[0].get("if") == exp_if, f"[B1] {b1_lbl} if mismatch: got={g5_steps[0].get('if')!r} exp={exp_if!r}")
-            # Second apply must be strictly idempotent (no duplicate `&&` or duplicate `if:`)
+            check(len(g5_steps) == 1 and g5_steps[0].get("if") == "steps.shas.outputs.run_gate5 == 'true'", f"[B1] canonical {b1_lbl} bad Gate 5 step: {g5_steps}")
+            if has_extra_job:
+                check("extra-job" in parsed_b1["jobs"], f"[B1] second job lost in {b1_lbl}: {list(parsed_b1['jobs'])}")
             subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], check=True, capture_output=True)
-            b1_up2 = b1_wf_p.read_text("utf-8")
-            check(b1_up2 == b1_up1, f"[B1] {b1_lbl} hot-upgrade was not idempotent on second apply!")
+            check(b1_wf_p.read_text("utf-8") == b1_up1, f"[B1] canonical {b1_lbl} not idempotent!")
+
+        b1_custom_cases = (
+            (
+                "run-first",
+                "      - run: |\n"
+                "          echo line1\n"
+                "          echo line2\n"
+                "        name: Gate 5 — Run First Custom\n",
+            ),
+            (
+                "env-first-with-6sp-comment",
+                "      - env:\n"
+                "          FOO: bar\n"
+                "      # six-space comment inside env mapping\n"
+                "          BAZ: qux\n"
+                "        name: Gate 5 — Env Comment Custom\n"
+                "        run: |\n"
+                "          echo \"$FOO-$BAZ\"\n",
+            ),
+            (
+                "existing-if-anchor-go-quoted-run",
+                "      - name: Gate 5 — Existing If Anchor Custom\n"
+                "        if: ${{ github.actor != 'bot' }}\n"
+                "        env: &buildenv\n"
+                "          GOWORK: off\n"
+                "          GO111MODULE: on\n"
+                "        \"run\": |\n"
+                "          go test ./...\n"
+                "      - name: Reuse Anchor\n"
+                "        env: *buildenv\n"
+                "        run: echo ok\n",
+            ),
+            (
+                "dash-if-first",
+                "      - if: always()\n"
+                "        name: Gate 5 — Dash If Custom\n"
+                "        run: echo dash-if\n",
+            ),
+            (
+                "multiline-name",
+                "      - name: Gate 5 — Multiline\n"
+                "          Continued Step Name\n"
+                "        run: echo multiline-name\n",
+            ),
+        )
+        for b1_lbl, b1_tail in b1_custom_cases:
+            b1_repo = tmp / f"b1-custom-{b1_lbl}"
+            b1_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(b1_repo), check=True, capture_output=True)
+            subprocess.run(
+                [sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme", "--verify-cmd", "echo ok", "--release-build-cmd", "echo ok"],
+                check=True,
+                capture_output=True,
+            )
+            b1_wf_p = b1_repo / ".github" / "workflows" / "agent-pr-gate.yml"
+            b1_wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: b1_tail, b1_wf_p.read_text("utf-8"), flags=re.S), encoding="utf-8")
+            r_b1c = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], text=True, capture_output=True, check=True)
+            b1_up1 = b1_wf_p.read_text("utf-8")
+            check(b1_tail in b1_up1, f"[B1] custom {b1_lbl} was NOT preserved verbatim!\n{b1_up1[-450:]}")
+            c_warns = json.loads(r_b1c.stdout).get("warnings", [])
+            check(any("preserved verbatim" in w for w in c_warns), f"[B1] custom {b1_lbl} missing verbatim preservation warning: {c_warns}")
+            try:
+                import yaml as _yaml  # type: ignore
+                parsed_c = _yaml.safe_load(b1_up1)
+            except ImportError:
+                r_ry = subprocess.run(
+                    ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
+                    input=b1_up1,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                parsed_c = json.loads(r_ry.stdout)
+            g5_cs = [s for s in parsed_c["jobs"]["governance-and-verify"]["steps"] if str(s.get("name", "")).startswith("Gate 5")]
+            check(len(g5_cs) == 1, f"[B1] custom {b1_lbl} YAML parse failed: {g5_cs}")
+            subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], check=True, capture_output=True)
+            check(b1_wf_p.read_text("utf-8") == b1_up1, f"[B1] custom {b1_lbl} hot-upgrade was not idempotent!")
 
         r_idem = subprocess.run(
             [sys.executable, str(BUNDLE_DIR / "scripts" / "yh-wf.py"), "apply", "--target", str(cli_repo)],

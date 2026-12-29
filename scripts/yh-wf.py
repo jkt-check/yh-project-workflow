@@ -10,7 +10,6 @@ import argparse
 import fnmatch
 import hashlib
 import json
-import math
 import os
 import pathlib
 import re
@@ -20,7 +19,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 CLI_PLAYBOOK_NAME = "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
 ORCA_PLAYBOOK_NAME = "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
@@ -4699,21 +4698,6 @@ def _replace_gate5_step_run_cmd(step_txt: str, cmd_body: str) -> Optional[str]:
     return rebuilt
 
 
-def _yaml_exact_equal(a: Any, b: Any) -> bool:
-    """Strict recursive equality preserving exact Python types (so True != 1 and 'true' != True)."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        if len(a) != len(b) or set(a.keys()) != set(b.keys()):
-            return False
-        return all(_yaml_exact_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_yaml_exact_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, float) and math.isnan(a):
-        return math.isnan(b)
-    return a == b
-
-
 def _split_leading_step_comments(step_txt: str) -> Tuple[str, str]:
     """Separate leading blank/`      #` comment lines from the indent-6 YAML step body starting at `      -`."""
     lines = step_txt.splitlines(True)
@@ -4723,262 +4707,87 @@ def _split_leading_step_comments(step_txt: str) -> Tuple[str, str]:
     return "", step_txt
 
 
-def _parse_yaml_step_object(step_txt: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Parse a single indent-6 GitHub Actions step snippet via a real YAML parser.
-
-    Returns `(step_dict, status)` where status is `'ok'`, `'invalid_yaml'`, or `'no_parser'`.
-    Uses PyYAML when available and falls back to system `ruby -ryaml -rjson`.
-    """
-    _, body_txt = _split_leading_step_comments(step_txt)
-    if not body_txt.strip():
-        return None, "invalid_yaml"
-    doc_txt = "steps:\n" + body_txt
-    if not doc_txt.endswith("\n"):
-        doc_txt += "\n"
-
-    try:
-        import yaml as _yaml  # type: ignore
-    except ImportError:
-        _yaml = None
-
-    if _yaml is not None:
-        try:
-            doc = _yaml.safe_load(doc_txt)
-        except Exception:
-            return None, "invalid_yaml"
-        if isinstance(doc, dict) and isinstance(doc.get("steps"), list) and len(doc["steps"]) == 1 and isinstance(doc["steps"][0], dict):
-            return doc["steps"][0], "ok"
-        return None, "invalid_yaml"
-
-    ruby_bin = shutil.which("ruby")
-    if ruby_bin:
-        try:
-            r_rb = subprocess.run(
-                [
-                    ruby_bin,
-                    "-ryaml",
-                    "-rjson",
-                    "-rdate",
-                    "-e",
-                    "doc = YAML.safe_load(STDIN.read, permitted_classes: [Date, Time], aliases: true); puts JSON.generate(doc)",
-                ],
-                input=doc_txt,
-                text=True,
-                capture_output=True,
-            )
-            if r_rb.returncode != 0:
-                return None, "invalid_yaml"
-            doc = json.loads(r_rb.stdout)
-        except Exception:
-            return None, "invalid_yaml"
-        if isinstance(doc, dict) and isinstance(doc.get("steps"), list) and len(doc["steps"]) == 1 and isinstance(doc["steps"][0], dict):
-            return doc["steps"][0], "ok"
-        return None, "invalid_yaml"
-
-    return None, "no_parser"
-
-
-_YAML_RESERVED_WORDS = frozenset(
-    {"true", "false", "yes", "no", "on", "off", "null", "y", "n", "~", ".inf", "-.inf", "+.inf", ".nan"}
-)
-
-
-def _yaml_format_key(k: Any) -> str:
-    ks = str(k)
-    if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", ks) and ks.lower() not in _YAML_RESERVED_WORDS:
-        return ks
-    return json.dumps(ks, ensure_ascii=False)
-
-
-def _yaml_can_be_plain_str(s: str) -> bool:
-    if not s or s != s.strip():
+def _is_complete_single_line_yaml_scalar(raw_after_colon: str) -> bool:
+    """Return True only if `raw_after_colon` is a closed single-line plain or quoted YAML scalar (never block/anchor/unclosed quote)."""
+    s = raw_after_colon.strip()
+    if not s:
         return False
-    if s.lower() in _YAML_RESERVED_WORDS:
+    if s[0] in ("|", ">", "&", "*", "!", "{", "}", "[", "]", "?", "@", "`", "%", ","):
         return False
-    if "\n" in s or "\r" in s or "\t" in s or "\x00" in s:
+    if s[0] == "'":
+        i = 1
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                tail = s[i + 1 :].strip()
+                return tail == "" or tail.startswith("#")
+            i += 1
         return False
-    if re.match(r"^(?:[0-9+-]|[&*!|>\"'%@`?,\[\]{}#-]|0[xXoObB])", s):
-        return False
-    if ": " in s or " #" in s or s.endswith(":"):
+    if s[0] == '"':
+        i = 1
+        while i < len(s):
+            if s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if s[i] == '"':
+                tail = s[i + 1 :].strip()
+                return tail == "" or tail.startswith("#")
+            i += 1
         return False
     return True
 
 
-def _yaml_format_block_or_scalar(v: Any, indent: int, allow_plain_str: bool = False) -> Tuple[str, bool]:
-    """Return `(formatted_text, is_multiline_block)` for a YAML value at the given parent mapping indent."""
-    if v is None:
-        return "null", False
-    if isinstance(v, bool):
-        return ("true" if v else "false"), False
-    if isinstance(v, int):
-        return str(v), False
-    if isinstance(v, float):
-        if math.isfinite(v):
-            return repr(v), False
-        return json.dumps(str(v)), False
-    if isinstance(v, str):
-        if "\n" in v and "\r" not in v and "\x00" not in v and v.strip("\n") != "":
-            if v.endswith("\n\n"):
-                header = "|2+"
-                body_lines = v[:-1].split("\n")
-            elif v.endswith("\n"):
-                header = "|2"
-                body_lines = v[:-1].split("\n")
-            else:
-                header = "|2-"
-                body_lines = v.split("\n")
-            pad = " " * (indent + 2)
-            out_lines = [header]
-            for bl in body_lines:
-                out_lines.append((pad + bl) if bl != "" else "")
-            return "\n".join(out_lines), True
-        if allow_plain_str and _yaml_can_be_plain_str(v):
-            return v, False
-        return json.dumps(v, ensure_ascii=False), False
-    if isinstance(v, dict):
-        if not v:
-            return "{}", False
-        child_ind = indent + 2
-        pad = " " * child_ind
-        lines: List[str] = []
-        for ck, cv in v.items():
-            fk = _yaml_format_key(ck)
-            fv, _ = _yaml_format_block_or_scalar(cv, child_ind, allow_plain_str=False)
-            if isinstance(cv, (dict, list)) and cv:
-                lines.append(f"{pad}{fk}:\n{fv}")
-            else:
-                lines.append(f"{pad}{fk}: {fv}")
-        return "\n".join(lines), True
-    if isinstance(v, list):
-        if not v:
-            return "[]", False
-        child_ind = indent + 2
-        pad = " " * child_ind
-        lines = []
-        for item in v:
-            fv, _ = _yaml_format_block_or_scalar(item, child_ind, allow_plain_str=False)
-            if isinstance(item, dict) and item:
-                sub = fv.splitlines()
-                first_trimmed = sub[0][child_ind + 2 :] if sub[0].startswith(" " * (child_ind + 2)) else sub[0].lstrip()
-                lines.append(f"{pad}- {first_trimmed}")
-                lines.extend(sub[1:])
-            elif isinstance(item, list) and item:
-                lines.append(f"{pad}-\n{fv}")
-            else:
-                lines.append(f"{pad}- {fv}")
-        return "\n".join(lines), True
-    return json.dumps(str(v), ensure_ascii=False), False
+def _ensure_gate5_stack_guard(step_txt: str) -> Tuple[str, bool]:
+    """Attach `if: steps.shas.outputs.run_gate5 == 'true'` ONLY to canonical single-line `- name:` Gate 5 steps without `if:`.
 
-
-def _serialize_yaml_step_canonical(step_obj: Dict[str, Any], leading_comments: str) -> str:
-    """Deterministically serialize a single indent-6 GitHub Actions step dict into canonical YAML."""
-    preferred_order = (
-        "name",
-        "id",
-        "if",
-        "uses",
-        "shell",
-        "working-directory",
-        "env",
-        "with",
-        "continue-on-error",
-        "timeout-minutes",
-        "run",
-    )
-    ordered_keys: List[Any] = [k for k in preferred_order if k in step_obj]
-    for k in step_obj:
-        if k not in ordered_keys:
-            ordered_keys.append(k)
-
-    out_lines: List[str] = []
-    for idx, k in enumerate(ordered_keys):
-        prefix = "      - " if idx == 0 else "        "
-        fk = _yaml_format_key(k)
-        v = step_obj[k]
-        allow_plain = k in ("name", "id", "if", "uses", "shell", "working-directory")
-        fv, _ = _yaml_format_block_or_scalar(v, 8, allow_plain_str=allow_plain)
-        if isinstance(v, (dict, list)) and v:
-            out_lines.append(f"{prefix}{fk}:\n{fv}")
-        else:
-            out_lines.append(f"{prefix}{fk}: {fv}")
-    return leading_comments + "\n".join(out_lines) + "\n"
-
-
-def _ensure_gate5_stack_guard(step_txt: str) -> str:
-    """Attach or merge `steps.shas.outputs.run_gate5 == 'true'` via a real YAML parser with strict round-trip verification."""
+    Returns `(step_text, skipped_custom_step)`. Non-canonical or custom steps (existing `if:`, `- run:` / `- env:` first,
+    multiline `name:`, quoted keys, etc.) are preserved byte-for-byte verbatim so anchors, YAML 1.1 scalars (`on`/`off`),
+    comments, and custom logic are never rewritten or corrupted.
+    """
     guard_expr = "steps.shas.outputs.run_gate5 == 'true'"
     leading_comments, body_txt = _split_leading_step_comments(step_txt)
-    orig_obj, parse_status = _parse_yaml_step_object(step_txt)
+    body_lines = body_txt.splitlines(True)
+    if not body_lines:
+        return step_txt, True
 
-    if parse_status == "no_parser":
-        # Minimal-host fallback when neither PyYAML nor ruby is installed: accept ONLY canonical template shape, fail closed on custom steps
-        body_lines = body_txt.splitlines(True)
-        if any(ln.rstrip("\r\n") == f"        if: {guard_expr}" for ln in body_lines):
-            return step_txt
-        if (
-            body_lines
-            and re.match(r"^      - name: Gate 5\b", body_lines[0])
-            and not any(re.match(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:", ln) for ln in body_lines)
-        ):
-            return leading_comments + body_lines[0] + f"        if: {guard_expr}\n" + "".join(body_lines[1:])
-        raise ValueError(
-            "Cannot safely hot-upgrade custom Gate 5 YAML without PyYAML or ruby; install PyYAML/ruby or pass --gate5-cmd to regenerate Gate 5"
-        )
-
-    if orig_obj is None:
-        raise ValueError(
-            "Existing Gate 5 step in .github/workflows/agent-pr-gate.yml is not valid YAML; fix its syntax or pass --gate5-cmd to regenerate Gate 5"
-        )
-
-    existing_if = orig_obj.get("if")
-    if existing_if is not None:
-        if isinstance(existing_if, bool):
-            ex_str = "true" if existing_if else "false"
-        else:
-            ex_str = re.sub(r"[ \t]*\r?\n[ \t]*", " ", str(existing_if)).strip()
-        m_wrap = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", ex_str, flags=re.S)
-        if m_wrap:
-            ex_str = m_wrap.group(1).strip()
-        if re.search(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", ex_str):
-            return step_txt
-        merged_if = f"{guard_expr} && ({ex_str})" if ex_str else guard_expr
-    else:
-        merged_if = guard_expr
-
-    target_obj = dict(orig_obj)
-    target_obj["if"] = merged_if
-
-    # Candidate 1: comment-preserving surgical insert ONLY for simple `- name:` steps without existing `if:`, gated by strict YAML round-trip equality
-    if "if" not in orig_obj:
-        body_lines = body_txt.splitlines(True)
-        if body_lines and re.match(r"^      - name:[ \t]+(?![|>])", body_lines[0]):
-            first_ln = body_lines[0] if body_lines[0].endswith("\n") else (body_lines[0] + "\n")
-            cand1 = leading_comments + first_ln + f"        if: {guard_expr}\n" + "".join(body_lines[1:])
-            p1, st1 = _parse_yaml_step_object(cand1)
-            if st1 == "ok" and p1 is not None and _yaml_exact_equal(p1, target_obj):
-                return cand1
-
-    # Candidate 2: closed-form canonical serializer verified by strict YAML round-trip equality
-    cand2 = _serialize_yaml_step_canonical(target_obj, leading_comments)
-    p2, st2 = _parse_yaml_step_object(cand2)
-    if st2 == "ok" and p2 is not None and _yaml_exact_equal(p2, target_obj):
-        return cand2
-
-    # Candidate 3: PyYAML safe_dump fallback (if PyYAML is present), also verified by strict YAML round-trip equality
-    try:
-        import yaml as _yaml  # type: ignore
-
-        dumped = _yaml.safe_dump([target_obj], sort_keys=False, allow_unicode=True)
-        cand3 = leading_comments + "".join(("      " + ln if ln.strip() else ln) for ln in dumped.splitlines(True))
-        p3, st3 = _parse_yaml_step_object(cand3)
-        if st3 == "ok" and p3 is not None and _yaml_exact_equal(p3, target_obj):
-            return cand3
-    except ImportError:
-        pass
-
-    raise ValueError(
-        "Failed strict YAML round-trip verification while adding run_gate5 guard to Gate 5 step; pass --gate5-cmd to regenerate Gate 5 cleanly"
+    has_if_key = any(
+        re.match(r"^(?:      -[ \t]+|        )['\"]?if['\"]?[ \t]*:", ln.rstrip("\r\n"))
+        for ln in body_lines
     )
+    if has_if_key:
+        if "steps.shas.outputs.run_gate5" in body_txt:
+            return step_txt, False
+        return step_txt, True
+
+    # Reject any step containing an indent < 6 non-blank, non-comment line (e.g., job boundary)
+    for ln in body_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if (len(ln) - len(ln.lstrip(" "))) < 6:
+            return step_txt, True
+
+    # Strict canonical allowlist: single-line `      - name: <scalar>` immediately followed by an indent-8 sibling step key
+    m_name = re.match(r"^      - name:[ \t]+(.+)$", body_lines[0].rstrip("\r\n"))
+    if not m_name or not _is_complete_single_line_yaml_scalar(m_name.group(1)):
+        return step_txt, True
+
+    next_non_blank: Optional[str] = None
+    for ln in body_lines[1:]:
+        if ln.strip():
+            next_non_blank = ln.rstrip("\r\n")
+            break
+    if not next_non_blank or not re.match(
+        r"^        (?:id|env|run|shell|working-directory|uses|with|timeout-minutes|continue-on-error):(?:[ \t]|$)",
+        next_non_blank,
+    ):
+        return step_txt, True
+
+    first_ln = body_lines[0] if body_lines[0].endswith("\n") else (body_lines[0] + "\n")
+    updated = leading_comments + first_ln + f"        if: {guard_expr}\n" + "".join(body_lines[1:])
+    return updated, False
 
 
 def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
@@ -4989,6 +4798,31 @@ def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
             if re.match(gate_pat, nm_val):
                 return True
     return False
+
+
+def _split_trailing_non_step_tail(step_txt: str) -> Tuple[str, str]:
+    """Detach any subsequent top-level YAML section/job (indent < 6) appended after a Gate 5 step."""
+    lines = step_txt.splitlines(True)
+    saw_step = False
+    for i, ln in enumerate(lines):
+        if not saw_step:
+            if re.match(r"^      -(?:[ \t]|$)", ln):
+                saw_step = True
+            continue
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if (len(ln) - len(ln.lstrip(" "))) < 6:
+            cut = i
+            while cut > 0:
+                prev = lines[cut - 1]
+                p_strip = prev.strip()
+                if not p_strip or (p_strip.startswith("#") and (len(prev) - len(prev.lstrip(" "))) < 6):
+                    cut -= 1
+                else:
+                    break
+            return "".join(lines[:cut]), "".join(lines[cut:])
+    return step_txt, ""
 
 
 def _split_gate5_tail_parts(wf_text: str) -> Optional[Tuple[str, str, str]]:
@@ -5039,8 +4873,9 @@ def _split_gate5_tail_parts(wf_text: str) -> Optional[Tuple[str, str, str]]:
     if g5_idx == -1:
         return None
     pre_s = "".join(tail_parts[:g5_idx])
-    g5_s = tail_parts[g5_idx]
-    post_s = "".join(tail_parts[g5_idx + 1 :])
+    g5_raw = tail_parts[g5_idx]
+    g5_s, trailing_jobs = _split_trailing_non_step_tail(g5_raw)
+    post_s = trailing_jobs + "".join(tail_parts[g5_idx + 1 :])
     return pre_s, g5_s, post_s
 
 
@@ -6377,10 +6212,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             f"{indented_body}\n"
         )
 
+    gate5_custom_guard_skipped = False
     if args.gate5_cmd is not None:
         if existing_split is not None:
             pre_s, g5_s_old, post_s = existing_split
-            g5_patched = _ensure_gate5_stack_guard(
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(
                 _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
             )
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
@@ -6389,12 +6225,13 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     elif existing_split is not None:
         pre_s, g5_s, post_s = existing_split
         if _is_uninitialized_gate5_step(g5_s):
-            g5_patched = _ensure_gate5_stack_guard(
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(
                 _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
             )
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
         else:
-            g5_replacement = (pre_s + _ensure_gate5_stack_guard(g5_s) + post_s).rstrip() + "\n"
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_s)
+            g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
     else:
         g5_replacement = _render_gate5_step(full_verify_cmd)
 
@@ -6673,6 +6510,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         warnings.append(
             "GitHub owner could not be inferred; CODEOWNERS entries were written as comments. "
             "Re-run with --owner <github_username> once the remote owner is known."
+        )
+    if gate5_custom_guard_skipped:
+        warnings.append(
+            "Custom Gate 5 step in .github/workflows/agent-pr-gate.yml was preserved verbatim without auto-injecting "
+            "`if: steps.shas.outputs.run_gate5 == 'true'`. Add that condition manually (or re-run with --gate5-cmd) "
+            "to skip Gate 5 on non-bottom stack PRs and Drafts."
         )
 
     return {
