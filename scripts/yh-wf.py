@@ -99,6 +99,15 @@ def run_git(cwd: pathlib.Path, args: List[str]) -> Tuple[int, str]:
         return 1, ""
 
 
+def is_workflow_source_repo(target_root: pathlib.Path) -> bool:
+    return (
+        (target_root / CLI_PLAYBOOK_NAME).is_file()
+        and (target_root / ORCA_PLAYBOOK_NAME).is_file()
+        and (target_root / "scripts" / "yh-wf.py").is_file()
+        and (target_root / "scripts" / "verify-playbooks.py").is_file()
+    )
+
+
 def resolve_target_root(target: str) -> Tuple[pathlib.Path, bool]:
     p = pathlib.Path(target).expanduser().resolve()
     if not p.exists():
@@ -4689,6 +4698,18 @@ def _replace_gate5_step_run_cmd(step_txt: str, cmd_body: str) -> Optional[str]:
     return rebuilt
 
 
+def _ensure_gate5_stack_guard(step_txt: str) -> str:
+    """Attach the non-bottom-stack/draft skip guard (`if: steps.shas.outputs.run_gate5 == 'true'`) unless Gate 5 already declares an `if:`."""
+    lines = step_txt.splitlines(True)
+    if any(re.match(r"^(?:      -[ \t]+|        )if:[ \t]*", ln.rstrip("\r\n")) for ln in lines):
+        return step_txt
+    for i, ln in enumerate(lines):
+        if re.match(r"^      -(?:[ \t]|$)", ln):
+            lines.insert(i + 1, "        if: steps.shas.outputs.run_gate5 == 'true'\n")
+            return "".join(lines)
+    return step_txt
+
+
 def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
     for ln in step_txt.splitlines():
         m_nm = re.match(r"^(?:      -[ \t]+|        )name:[ \t]*(.+)$", ln)
@@ -5440,6 +5461,7 @@ def inspect_target(
         "target_root": str(target_root),
         "is_git_repo": is_git,
         "is_linked_worktree": detect_is_linked_worktree(target_root, is_git),
+        "is_source_repository": is_workflow_source_repo(target_root),
         "github_owner": owner,
         "github_remote_owner": remote_owner,
         "github_repo": repo_name,
@@ -5768,15 +5790,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
 
     info = inspect_target(args.target, args.flavor, include_host_probes=False)
     target_root = pathlib.Path(str(info["target_root"]))
-    if (
-        (target_root / CLI_PLAYBOOK_NAME).is_file()
-        and (target_root / ORCA_PLAYBOOK_NAME).is_file()
-        and (target_root / "scripts" / "yh-wf.py").is_file()
-        and (target_root / "scripts" / "verify-playbooks.py").is_file()
-    ):
+    is_source_repo = is_workflow_source_repo(target_root)
+    if is_source_repo and not bool(getattr(args, "allow_self_dogfood", False)):
         raise ValueError(
             f"Refusing to run 'apply' on the yh-project-workflow source repository itself ({target_root}). "
-            "Pass --target /path/to/your-project."
+            "Pass --target /path/to/your-project, or pass --allow-self-dogfood to explicitly bootstrap this "
+            "source repository itself (skipping duplicate .agents/skills and .claude/commands)."
         )
     flavor = str(info["flavor"])
     bundle_root = resolve_bundle_root()
@@ -6007,13 +6026,16 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     record(rpf_path, rpf_rendered, executable=True)
 
     # 3.2 /ship-stack & 3.3 /ship-release & 3.4 REVIEW.md
-    ship_stack_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.2 ")[0]
-    record(target_root / ".agents" / "skills" / "ship-stack" / "SKILL.md", ship_stack_md)
-    record(target_root / ".claude" / "commands" / "ship-stack.md", ship_stack_md)
+    # When self-dogfooding the yh-project-workflow plugin source repo itself, skip duplicate
+    # .agents/skills/ and .claude/commands/ copies because canonical root skills/ already exist.
+    if not is_source_repo:
+        ship_stack_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.2 ")[0]
+        record(target_root / ".agents" / "skills" / "ship-stack" / "SKILL.md", ship_stack_md)
+        record(target_root / ".claude" / "commands" / "ship-stack.md", ship_stack_md)
 
-    ship_release_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.3 ")[0]
-    record(target_root / ".agents" / "skills" / "ship-release" / "SKILL.md", ship_release_md)
-    record(target_root / ".claude" / "commands" / "ship-release.md", ship_release_md)
+        ship_release_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.3 ")[0]
+        record(target_root / ".agents" / "skills" / "ship-release" / "SKILL.md", ship_release_md)
+        record(target_root / ".claude" / "commands" / "ship-release.md", ship_release_md)
 
     review_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.4 ")[0]
     record(target_root / "REVIEW.md", review_md)
@@ -6076,6 +6098,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         indented_body = format_yaml_run_lines(cmd_body)
         return (
             "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
+            "        if: steps.shas.outputs.run_gate5 == 'true'\n"
             "        env:\n"
             "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
             "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
@@ -6086,17 +6109,21 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if args.gate5_cmd is not None:
         if existing_split is not None:
             pre_s, g5_s_old, post_s = existing_split
-            g5_patched = _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
+            g5_patched = _ensure_gate5_stack_guard(
+                _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
+            )
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
         else:
             g5_replacement = _render_gate5_step(str(args.gate5_cmd))
     elif existing_split is not None:
         pre_s, g5_s, post_s = existing_split
         if _is_uninitialized_gate5_step(g5_s):
-            g5_patched = _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
+            g5_patched = _ensure_gate5_stack_guard(
+                _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
+            )
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
         else:
-            g5_replacement = (pre_s + g5_s + post_s).rstrip() + "\n"
+            g5_replacement = (pre_s + _ensure_gate5_stack_guard(g5_s) + post_s).rstrip() + "\n"
     else:
         g5_replacement = _render_gate5_step(full_verify_cmd)
 
@@ -6382,6 +6409,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         "flavor": flavor,
         "playbook_version": info["target_playbook_version"],
         "mode": info["mode"],
+        "self_dogfood": is_source_repo,
         "owner": owner_display,
         "verify_cmd": verify_cmd,
         "release_build_cmd": release_build_cmd,
@@ -6742,6 +6770,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--overwrite-workspace-config", action="store_true", help="Overwrite existing wt.toml / orca.yaml")
     p_app.add_argument("--overwrite-release-yml", action="store_true", help="Overwrite existing .github/release.yml")
     p_app.add_argument("--git-config", action="store_true", help="Apply Stage 2.1 git rerere & quotepath config")
+    p_app.add_argument(
+        "--allow-self-dogfood",
+        action="store_true",
+        help="Explicitly allow applying governance harness to the yh-project-workflow source repo itself (skipping duplicate .agents/skills & .claude/commands)",
+    )
     p_app.add_argument("--dry-run", action="store_true", help="Compute file changes without writing to disk")
 
     p_cfg = sub.add_parser(

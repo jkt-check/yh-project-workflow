@@ -51,6 +51,13 @@ def sync_skill_bundle() -> None:
     shutil.copy2(ORCA_PB, ref_dir / ORCA_PB.name)
     shutil.copy2(YH_WF, scr_dir / YH_WF.name)
     (scr_dir / YH_WF.name).chmod(0o755)
+    if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
+        r_sd = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(REPO_ROOT), "--allow-self-dogfood"],
+            text=True,
+            capture_output=True,
+        )
+        check(r_sd.returncode == 0, f"Self-dogfood sync failed during --sync-bundle:\n{r_sd.stderr}")
 
 
 def extract_fenced_after(text: str, heading_re: str, fence: str = "```") -> str:
@@ -388,6 +395,14 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         all(k in agents_md for k in ("docs/solutions/", "problem_type", "module", "tags", "YAML frontmatter", "CONCEPTS.md")),
         f"{name}: AGENTS.md missing ce-compound 3-element discoverability or CONCEPTS.md guard",
     )
+    check(
+        "5 层" in agents_md and "P2/P3" in agents_md and "ISOMORPHIC_STOP_LOSS" in agents_md and "minor-ledger.md" in agents_md,
+        f"{name}: AGENTS.md missing streaming stack depth cap, P2/P3 landing override, or ISOMORPHIC_STOP_LOSS rule",
+    )
+    check(
+        "NON_BLOCKING_MINORS" in txt and "record_minor_ledger()" in txt and "steps.shas.outputs.run_gate5 == 'true'" in txt,
+        f"{name}: playbook missing minor ledger hook or tiered Gate 5 run_gate5 guard",
+    )
 
     ss = extract_fenced_after(txt, r"#### 3\.2 [^\n]+`/ship-stack`", "~~~~")
     step2, step5 = ss.split("3. **非交互提交正式 Open PR")[0], ss.split("5. **收尾")[1]
@@ -528,6 +543,27 @@ def verify_plugin_and_skills() -> None:
         "/bin/bash -n scripts/local-peer-review.sh && /bin/bash -n scripts/release-preflight.sh" in bs_skill_txt,
         "yh-workflow-bootstrap/SKILL.md must run /bin/bash -n separately on both scripts",
     )
+    check(
+        "--allow-self-dogfood" in bs_skill_txt and "is_source_repository" in bs_skill_txt,
+        "yh-workflow-bootstrap/SKILL.md missing self-dogfood documentation",
+    )
+    ss_skill_txt = (REPO_ROOT / "skills" / "ship-stack" / "SKILL.md").read_text(encoding="utf-8")
+    check(
+        "minor-ledger.md" in ss_skill_txt and "ISOMORPHIC_STOP_LOSS" in ss_skill_txt and "2-5" in ss_skill_txt,
+        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, or ISOMORPHIC_STOP_LOSS rules",
+    )
+    if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
+        r_sd_chk = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(REPO_ROOT), "--allow-self-dogfood", "--dry-run"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        sd_statuses = {a["status"] for a in json.loads(r_sd_chk.stdout)["actions"]}
+        check(
+            sd_statuses <= {"unchanged", "preserved"},
+            f"Self-dogfooded repo files drifted from playbook (run --sync-bundle): {sd_statuses}",
+        )
 
     bundled_wf = BUNDLE_DIR / "scripts" / "yh-wf.py"
     check(bundled_wf.is_file(), "Missing bundled skills/yh-workflow-bootstrap/scripts/yh-wf.py")
@@ -2277,6 +2313,106 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         f"Python parse_reviewer_env_file failed on empty unquoted KEY= #comment parity: {empty_cmt_json}",
     )
 
+    # 23. Non-blocking P2/P3 Minor Ledger auto-capture/dedup/`minors` subcommand & R2 ISOMORPHIC_STOP_LOSS exit 42
+    prev_br = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    minor_bin = tmp / "minor-sl-bin"
+    minor_bin.mkdir(exist_ok=True)
+    msl_codex = minor_bin / "codex"
+    msl_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('--sandbox --model')\n"
+        "    sys.exit(0)\n"
+        "_ = sys.stdin.read()\n"
+        "p = os.environ.get('MOCK_OUT_FILE', '')\n"
+        "sys.stdout.write(open(p, encoding='utf-8').read())\n",
+        encoding="utf-8",
+    )
+    msl_codex.chmod(0o755)
+    msl_out = tmp / "minor-sl-out.txt"
+    msl_env = make_env(
+        PATH=f"{minor_bin}:{os.environ.get('PATH', '')}",
+        PEER_REVIEW_MODE="self",
+        PEER_AGENT="codex",
+        MOCK_OUT_FILE=str(msl_out),
+    )
+
+    subprocess.run(["git", "checkout", "-b", "feat/minor-ledger-e2e", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "minor1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text(
+        "=== NON_BLOCKING_MINORS (P2/P3) ===\n"
+        "- [P2] app.py:2 — extract helper for readability\n"
+        "- [P3] app.py:1 — clarify docstring\n\n"
+        "BLOCKER_COUNT: 0\n"
+        "VERDICT: APPROVED\n",
+        encoding="utf-8",
+    )
+    r_ml1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    ledger_p = rev_repo / ".wt-meta" / "minor-ledger.md"
+    check(r_ml1.returncode == 0 and ledger_p.is_file(), f"Minor ledger r1 failed: rc={r_ml1.returncode} err={r_ml1.stderr}")
+    check("extract helper for readability" in ledger_p.read_text("utf-8"), f"Minor ledger corrupted/missing item: {ledger_p.read_text('utf-8')}")
+
+    (rev_repo / "app.py").write_text("def add(a, b):\n    return a + b + 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "minor2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text(
+        "=== NON_BLOCKING_MINORS (P2/P3) ===\n"
+        "- [P2] app.py:2 — extract helper for readability\n"
+        "- [P2] app.py:2 — extract helper\n\n"
+        "BLOCKER_COUNT: 0\n"
+        "VERDICT: APPROVED\n",
+        encoding="utf-8",
+    )
+    r_ml2 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    l_after = ledger_p.read_text("utf-8")
+    check(
+        r_ml2.returncode == 0
+        and l_after.count("extract helper for readability") == 1
+        and l_after.count("app.py:2 — extract helper\n") == 1,
+        f"Minor ledger dedup/exact-match failed: {l_after}",
+    )
+    r_minors_cmd = subprocess.run(["/bin/bash", str(lpr), "minors"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(
+        r_minors_cmd.returncode == 0 and "extract helper for readability" in r_minors_cmd.stdout,
+        f"local-peer-review.sh minors failed: rc={r_minors_cmd.returncode} out={r_minors_cmd.stdout} err={r_minors_cmd.stderr}",
+    )
+
+    subprocess.run(["git", "checkout", "-b", "feat/stoploss-e2e", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def guard(s):\n    return 'rm' not in s\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "sl1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("[B1] app.py:2 regex guard bypass\n[B2] app.py:2 missing test\nBLOCKER_COUNT: 2\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_sl_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_sl_r1.returncode == 1, f"Stop-loss r1 expected rc=1, got {r_sl_r1.returncode}")
+
+    (rev_repo / "app.py").write_text("def guard(s):\n    return 'rm' not in s and '\\\\rm' not in s\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "sl2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text(
+        "- [B1]: UNRESOLVED (isomorphic regex corner case round 2)\n"
+        "- [B2]: RESOLVED\n"
+        "UNRESOLVED_COUNT: 1\n"
+        "NEW_REGRESSIONS: 0\n"
+        "ESCALATION_REASON: ISOMORPHIC_STOP_LOSS\n"
+        "VERDICT: CHANGES_REQUESTED\n",
+        encoding="utf-8",
+    )
+    r_sl_r2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(
+        r_sl_r2.returncode == 42 and "ISOMORPHIC_STOP_LOSS" in r_sl_r2.stderr,
+        f"R2 ISOMORPHIC_STOP_LOSS failed to halt with exit 42: rc={r_sl_r2.returncode} err={r_sl_r2.stderr}",
+    )
+    subprocess.run(["git", "checkout", prev_br], cwd=str(rev_repo), check=True, capture_output=True)
+
 
 def verify_compiler_e2e() -> None:
     verify_python_ast_and_scopes(YH_WF.read_text(encoding="utf-8"), "scripts/yh-wf.py")
@@ -2427,9 +2563,55 @@ def verify_compiler_e2e() -> None:
         check(
             "# Custom toolchain setup without step name" in upgraded_wf
             and "- uses: actions/setup-node@v4" in upgraded_wf
-            and "Diff-Only Automated Tests" in upgraded_wf,
-            "Hot-upgrade lost nameless setup-node step or step comment before Gate 5",
+            and "Diff-Only Automated Tests" in upgraded_wf
+            and "steps.shas.outputs.run_gate5 == 'true'" in upgraded_wf,
+            "Hot-upgrade lost nameless setup-node step, step comment, or run_gate5 guard before Gate 5",
         )
+
+        # Verify Gate 5 run_gate5 tiering script directly across bottom/non-bottom/draft/merge_group cases
+        m_shas = re.search(r"- name: Resolve True Merge-Base and Head SHAs.*?run: \|\n(.*?)\n\n      - name: Gate 0", upgraded_wf, re.S)
+        check(m_shas is not None, "Could not locate Resolve True Merge-Base and Head SHAs block")
+        assert m_shas is not None
+        shas_sh = "\n".join(ln[10:] if ln.startswith("          ") else ln for ln in m_shas.group(1).splitlines()) + "\n"
+        tier_repo = tmp / "tier-gate5-git"
+        tier_repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(tier_repo), check=True, capture_output=True)
+        (tier_repo / "x.txt").write_text("1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "x.txt"], cwd=str(tier_repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b"], cwd=str(tier_repo), check=True, capture_output=True)
+        t_base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(tier_repo), text=True, capture_output=True, check=True).stdout.strip()
+        (tier_repo / "x.txt").write_text("2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "x.txt"], cwd=str(tier_repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "h"], cwd=str(tier_repo), check=True, capture_output=True)
+        t_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(tier_repo), text=True, capture_output=True, check=True).stdout.strip()
+        for t_lbl, t_ev, t_bref, t_draft, t_exp in (
+            ("bottom-ready", "pull_request", "main", "false", "true"),
+            ("non-bottom", "pull_request", "feat/l1", "false", "false"),
+            ("draft", "pull_request", "main", "true", "false"),
+            ("merge-group", "merge_group", "", "", "true"),
+        ):
+            gh_out_f = tmp / f"gh-out-{t_lbl}.txt"
+            gh_out_f.write_text("", encoding="utf-8")
+            r_tg = subprocess.run(
+                ["/bin/bash", "-e"],
+                input=shas_sh,
+                cwd=str(tier_repo),
+                text=True,
+                capture_output=True,
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(gh_out_f),
+                    "EVENT_NAME": t_ev,
+                    "BASE_REF": t_bref,
+                    "DEFAULT_BRANCH": "main",
+                    "PR_DRAFT": t_draft,
+                    "PR_BASE": t_base,
+                    "PR_HEAD": t_head,
+                    "MG_BASE": t_base,
+                    "MG_HEAD": t_head,
+                },
+            )
+            check(r_tg.returncode == 0 and f"run_gate5={t_exp}" in gh_out_f.read_text("utf-8"), f"Gate 5 tiering mismatch for {t_lbl}: {gh_out_f.read_text('utf-8')}")
 
         r_idem = subprocess.run(
             [sys.executable, str(BUNDLE_DIR / "scripts" / "yh-wf.py"), "apply", "--target", str(cli_repo)],
@@ -2633,6 +2815,55 @@ def verify_compiler_e2e() -> None:
                 r_refuse.returncode != 0 and expected_err in r_refuse.stderr,
                 f"Failed to refuse {bad_target}: rc={r_refuse.returncode}, stderr={r_refuse.stderr!r}",
             )
+
+        # Verify inspect reports is_source_repository=True on REPO_ROOT and --allow-self-dogfood works cleanly without duplicate .agents/skills or .claude/commands
+        r_self_ins = subprocess.run(
+            [sys.executable, str(YH_WF), "inspect", "--target", str(REPO_ROOT)],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        check(json.loads(r_self_ins.stdout).get("is_source_repository") is True, "inspect on REPO_ROOT must set is_source_repository=True")
+        check(ins_data.get("is_source_repository") is False, "inspect on consumer repo must set is_source_repository=False")
+
+        sd_copy = tmp / "self-dogfood-copy"
+        (sd_copy / "scripts").mkdir(parents=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(sd_copy), check=True, capture_output=True)
+        shutil.copy2(CLI_PB, sd_copy / CLI_PB.name)
+        shutil.copy2(ORCA_PB, sd_copy / ORCA_PB.name)
+        shutil.copy2(YH_WF, sd_copy / "scripts" / "yh-wf.py")
+        (sd_copy / "scripts" / "verify-playbooks.py").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        r_sd_apply = subprocess.run(
+            [
+                sys.executable,
+                str(YH_WF),
+                "apply",
+                "--target",
+                str(sd_copy),
+                "--allow-self-dogfood",
+                "--owner",
+                "jkt-check",
+                "--verify-cmd",
+                "python3 scripts/verify-playbooks.py --fast",
+                "--full-verify-cmd",
+                "python3 scripts/verify-playbooks.py",
+                "--release-build-cmd",
+                "python3 scripts/verify-playbooks.py",
+                "--release-asset-publisher",
+                "source-only",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        check(json.loads(r_sd_apply.stdout).get("self_dogfood") is True, "apply --allow-self-dogfood missing self_dogfood=True")
+        check(
+            (sd_copy / "scripts" / "local-peer-review.sh").is_file()
+            and (sd_copy / ".github" / "workflows" / "agent-pr-gate.yml").is_file()
+            and not (sd_copy / ".agents").exists()
+            and not (sd_copy / ".claude" / "commands").exists(),
+            "Self-dogfood apply did not write expected files or leaked duplicate .agents/.claude skill copies",
+        )
 
         subprocess.run(["git", "add", "-A"], cwd=str(cli_repo), check=True, capture_output=True)
         subprocess.run(
@@ -6620,7 +6851,8 @@ def main() -> None:
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     os.environ["GIT_CONFIG_GLOBAL"] = str(isolated_gitconfig)
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sync-bundle", action="store_true", help="Sync root playbooks and yh-wf.py into skills/yh-workflow-bootstrap/")
+    ap.add_argument("--sync-bundle", action="store_true", help="Sync root playbooks and yh-wf.py into skills/yh-workflow-bootstrap/ (and self-dogfood files if enabled)")
+    ap.add_argument("--fast", action="store_true", help="Run fast static/AST/bash/parity/privacy/plugin checks only (~15s) without slow E2E scenarios")
     args = ap.parse_args()
 
     if args.sync_bundle:
@@ -6641,6 +6873,9 @@ def main() -> None:
 
     verify_privacy_and_no_mcp()
     verify_plugin_and_skills()
+    if args.fast:
+        print(f"ALL {CHECKS} FAST PLAYBOOK, PRIVACY, SKILL & PLUGIN CHECKS PASSED!")
+        return
     verify_compiler_e2e()
 
     print(f"ALL {CHECKS} PLAYBOOK, PRIVACY, SKILL, PLUGIN & COMPILER/REVIEWER E2E CHECKS PASSED!")

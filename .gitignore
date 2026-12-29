@@ -10,3 +10,6 @@ __pycache__/
 .env*.local
 *.tmp
 *.bak
+
+.superpowers/
+.wt-target/

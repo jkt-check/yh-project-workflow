@@ -31,10 +31,10 @@ Deliver a feature, bugfix, refactoring wave, or `contract-spine` change end-to-e
 
 1. Read root `AGENTS.md` (plus `docs/PROJECT_CONTEXT.md` if referenced) and scan matching `docs/solutions/` YAML frontmatter (`problem_type`, `module`, `tags`).
 
-2. Size the change and run the matching pre-review gate:
+2. Size the change and run the matching pre-review gate (streaming small-batch delivery):
 
-   - **Single-layer PR** (`<= 250` net core LOC): keep as 1 PR; do not split cohesive logic into artificial micro-layers.
-   - **Stacked PRs** (`> 250` net core LOC): decompose into `>= 2` independently green layers (150-250 core LOC per layer, hard cap 400 core LOC; `tests/`, `*.test.*`, `*_test.*` are exempt from Gate 4 LOC budget).
+   - **Single-layer PR** (`<= 250` net core LOC): keep as 1 PR; do not split cohesive logic into artificial micro-layers; land it to trunk immediately once green.
+   - **Streaming mini-stacks** (`2-5` layers max, prefer `2-3` layers): decompose tightly coupled work into `<= 5` independently green layers (150-250 core LOC per layer, hard cap 400 core LOC; `tests/`, `*.test.*`, `*_test.*` are exempt from Gate 4 LOC budget). Never hoard `> 5` unmerged local layers (e.g. 15-45 layers) before submitting: land each mini-stack via `posture:stack-land` immediately before starting the next wave. For large feature-flagged new crates or isolated subdomains that have passed local per-module review, consolidate into domain milestone PRs (`allow-large-pr`) rather than 30+ serial CI fragments.
    - **Single-domain change**: write `<plan.md>` and run `scripts/local-peer-review.sh plan <plan.md>` (`FAST` effort 30s check; exempt for unambiguous `< 30` LOC hotfixes).
    - **Cross-module contract, shared schema, IPC capability, or Wave 0 design (`docs/specs/<module>/design.md`)**: never use the 30s `plan` check; run `scripts/local-peer-review.sh contract-spec <design.md>` (`DEEP` effort, plus `contract-spec-r2` / `contract-spec-r3` if needed) until `SPEC_APPROVED` is issued.
 
@@ -67,21 +67,24 @@ done
 
    - Skip `/ce-compound` for routine CRUD, UI copy, or mechanical config edits. Never run `/ce-compound` after PR merge and never open a standalone PR just to edit `AGENTS.md`.
 
-3. Run local sealed convergence:
+3. Run local sealed convergence (always invoke `scripts/local-peer-review.sh`; never bypass it with ad-hoc subagent prompts):
 
+   - **P0/P1 blocking only + auto Minor Ledger**: Only `P0` and `P1` defects block approval. Non-blocking `P2` / `P3` items emitted under `NON_BLOCKING_MINORS` are automatically logged to untracked `.wt-meta/minor-ledger.md` (inspect via `scripts/local-peer-review.sh minors`) and must NOT be fixed during the landing gate; batch-clean them later in a single `chore/minor-cleanup` PR.
+   - **2-round isomorphic stop-loss (`ISOMORPHIC_STOP_LOSS`)**: If the same module or ad-hoc regex/heuristic security check receives isomorphic corner-case findings across 2 consecutive rounds, `r2` halts immediately with exit code `42` (`ISOMORPHIC_STOP_LOSS`). Stop layering regex patches and either switch to a closed-form mechanism (allowlist, real parser, template hash, OS sandbox) or declare an explicit defense-in-depth boundary and defer edge cases to the minor ledger.
    - **Single-layer**: commit and run `scripts/local-peer-review.sh r1` (`STANDARD` effort, or `DEEP` under `contract-r1`). On exit code `1`, commit incremental fixes (never `--amend`) and run `scripts/local-peer-review.sh r2`. If `r2` unlocks monotonic `r3` (exit code `1`), fix remaining tail items in a new commit and run `scripts/local-peer-review.sh r3` (`FAST` effort) to earn `APPROVED`. Retry directly on exit code `3` (CLI rate limit/transient error). Stop immediately on exit code `42`.
-   - **Multi-layer stack (`>= 2` layers)**: run `gh stack init "$BASE_BRANCH"` on layer 1 and converge `r1 -> r2 (-> r3)`. For layer 2+, run `gh stack add "${BASE_BRANCH}-l2"`, commit, and pass the immediate parent branch to `scripts/local-peer-review.sh r1 <parent_branch>` (subsequent `r2`/`r3` take no branch arg).
+   - **Streaming mini-stack (`2-5` layers max)**: run `gh stack init "$BASE_BRANCH"` on layer 1 and converge `r1 -> r2 (-> r3)`. For layer 2+ (up to layer 5 max), run `gh stack add "${BASE_BRANCH}-l2"`, commit, and pass the immediate parent branch to `scripts/local-peer-review.sh r1 <parent_branch>` (subsequent `r2`/`r3` take no branch arg), then submit and land immediately before opening the next wave.
 
-### Step 3: Submit Open PRs with Declared File Bounds
+### Step 3: Submit Open PRs with Declared File Bounds (Tiered CI Avalanche Prevention)
 
-- **Single-layer**: `git push -u origin HEAD` and `gh pr create` (never `--draft`), populating `### Declared File Bounds` (including `docs/solutions/` if generated) and the approved `HEAD` SHA; attach `--label "contract-spine"` whenever shared contracts or `Gate 4b` paths are touched.
-- **Multi-layer stack**: run `gh stack submit --auto --open`, inspect PR numbers via `gh stack view --json`, and populate `### Declared File Bounds` on each PR via `gh pr edit` (adding `--add-label "contract-spine"` on contract layers).
+- **Single-layer**: `git push -u origin HEAD` and `gh pr create` (never `--draft`), populating `### Declared File Bounds` (including `docs/solutions/` if generated) and the approved `HEAD` SHA at creation time; attach `--label "contract-spine"` whenever shared contracts or `Gate 4b` paths are touched.
+- **Streaming mini-stack (`2-5` layers)**: run `gh stack submit --auto --open`, inspect PR numbers via `gh stack view --json`, and populate `### Declared File Bounds` on each PR via `gh pr edit` (adding `--add-label "contract-spine"` on contract layers). Keep upstack layers Open (not Draft): `agent-pr-gate.yml` automatically skips Gate 5 build/tests on non-bottom PRs (`base_ref != default_branch`) and Draft PRs, avoiding heavy CI avalanches without stalling `ce-babysit-pr`.
 
-### Step 4: Dual-Gear CI Green Landing
+### Step 4: Dual-Gear CI Green Landing (P0/P1-Only Cloud Review Override)
 
+- **Cloud PR review boundary**: During `/ce-babysit-pr` / `ce-resolve-pr-feedback`, honor the repository `AGENTS.md` / `REVIEW.md` landing gate: only `P0` and `P1` findings authorize code commits and pushes (converge all fixes locally before a single push). Defer all `P2` / `P3` / nitpick comments to `.wt-meta/minor-ledger.md` (or the rolling `[Ledger] Minor Review Backlog` GitHub Issue), reply `Deferred to minor backlog (non-blocking P2/P3)`, and resolve without pushing or retriggering CI.
 - **Contract / Breaking / Auth-Billing Gear**: ensure `--add-label "contract-spine"` is applied, run `/ce-babysit-pr #<bottom_pr> posture:stack-ready mode:pipeline` until CI is green, and stop cleanly for human final approval (never auto-merge a `contract-spine` PR).
 - **Standard Feature / Bugfix Gear**:
-  - Multi-layer stack: run `gh stack bottom`, then `/ce-babysit-pr #<bottom_pr> posture:stack-land mode:pipeline` to auto-merge bottom-up with `gh stack sync` cascading rebases until the entire stack lands.
+  - Streaming mini-stack: run `gh stack bottom`, then `/ce-babysit-pr #<bottom_pr> posture:stack-land mode:pipeline` to auto-merge bottom-up with `gh stack sync` cascading rebases until the entire mini-stack lands.
   - Single-layer PR: run `/ce-babysit-pr #<pr> mode:pipeline` until `governance-and-verify` is green, then `gh pr merge <pr> --squash` (omit `#` before `<pr>` in Bash and omit `--delete-branch` inside external Worktrees).
 
 ### Step 5: Clean Handoff

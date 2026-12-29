@@ -35,7 +35,7 @@ python3 "<yh_wf_py_path>" inspect --target "<target_repo_dir>" --flavor auto
 
 4. Present a concise confirmation summary (8 to 15 lines) to the user and wait for explicit confirmation (`确认` / `yes`):
 
-   - **Mode and Flavor**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.3 -> v3.4`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`.
+   - **Mode, Flavor, and Source-Repo Guard**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.3 -> v3.4`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`. If `is_source_repository` is `true` (targeting the `yh-project-workflow` source repository itself), explicitly inform the user in Stage 1: bare `apply` refuses by default to prevent accidental pollution, and requires either pointing `--target` at a consumer repository or explicitly confirming `--allow-self-dogfood` (which installs governance scripts, playbooks, and CI gates while skipping duplicate `.agents/skills/` and `.claude/commands/`).
    - **Host Dependencies & Auth Boundary**: Missing tools/plugins (`wt`, `gh`, `gh-stack`, `Superpowers`, `Compound Engineering`) that Stage 2.0 will auto-install after confirmation, and whether `gh_authenticated` is true. Strictly honor the install-only boundary: install missing packages automatically after confirmation, but never invoke `gh auth login` or client login flows on the user's behalf.
    - **Reviewer Configuration**: Active review mode (`effective_mode`, defaulting to `self` single-client stateless review; optional `cross` heterogeneous review across `agy`, `claude`, `codex`, `opencode`; never `off`) and 3-tier effort (`FAST` / `STANDARD` / `DEEP`).
    - **Commands, Distribution Policy & Lossless `AGENTS.md` Plan**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, `DEFAULT_RELEASE_ASSET_PUBLISHER` (`external-deploy` / `ci-workflow` / `source-only` / `local-explicit`, defaulting fail-closed with local uploads forbidden), custom `Gate 5` preservation, and how existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines.
@@ -78,7 +78,7 @@ python3 "<yh_wf_py_path>" apply \
   --release-asset-publisher "<external-deploy|ci-workflow|source-only|local-explicit>"
 ```
 
-Note: Omit `--release-asset-publisher` to keep the fail-closed default (local upload disabled) or to preserve an existing repository policy on `hot-upgrade`. During a `hot-upgrade`, omit `--verify-cmd`, `--release-build-cmd`, and `--release-asset-publisher` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `DEFAULT_RELEASE_ASSET_PUBLISHER`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while clearing any retired legacy `DEFAULT_PEER_CMD`.
+Note: Omit `--release-asset-publisher` to keep the fail-closed default (local upload disabled) or to preserve an existing repository policy on `hot-upgrade`. During a `hot-upgrade`, omit `--verify-cmd`, `--release-build-cmd`, and `--release-asset-publisher` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `DEFAULT_RELEASE_ASSET_PUBLISHER`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while attaching the non-bottom-stack/draft `run_gate5` guard and clearing any retired legacy `DEFAULT_PEER_CMD`. When explicitly dogfooding the `yh-project-workflow` source repository itself (`is_source_repository: true`), pass `--allow-self-dogfood` after user confirmation.
 
 ### Step 3: Losslessly Merge Root `AGENTS.md` and `CLAUDE.md`
 
@@ -94,7 +94,7 @@ python3 "<yh_wf_py_path>" render-agents-template --target "<target_repo_dir>" --
 
    - Move detailed domain architecture, directory conventions, and business invariants from any long legacy `AGENTS.md` / `CLAUDE.md` into `docs/PROJECT_CONTEXT.md` (zero business rules deleted).
    - Keep root `AGENTS.md` strictly under **85 lines**, fill in real commands, never hardcode a static project version string, and include the 3-element `docs/solutions/` YAML frontmatter index rule (`problem_type`, `module`, `tags`) plus the prohibition on creating root `CONCEPTS.md` or opening standalone post-merge `AGENTS.md` PRs.
-   - Replace `CLAUDE.md` (if used) with a concise `@AGENTS.md` pointer so rules never diverge across `agy`, `claude`, `codex`, and `opencode`.
+   - Replace `CLAUDE.md` (if used) with a concise `@AGENTS.md` pointer so rules never diverge across `agy`, `claude`, `codex`, and `opencode`. When self-dogfooding a dual-format plugin repository (`plugin.json` + `.claude-plugin/`), skip plugin-root `AGENTS.md` and `CLAUDE.md` (store maintainer context in `docs/PROJECT_CONTEXT.md` + `REVIEW.md`) so `claude plugin validate` and `agy plugin validate --strict` stay warning-free without leaking maintainer rules into plugin `rules/`.
 
 ### Step 4: Commit Locally, and (When `gh` Is Authenticated) Land PR and Lock Rulesets
 
