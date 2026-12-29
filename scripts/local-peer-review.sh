@@ -2234,98 +2234,240 @@ parse_r2_convergence() {
   ' "$file"
 }
 
-resolve_minor_ledger_root() {
+resolve_minor_ledger_base() {
+  local gcommon=""
+  gcommon="$(GIT_CONFIG_NOSYSTEM=1 git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$gcommon" && "$gcommon" != /* ]]; then
+    gcommon="${REPO_ROOT}/${gcommon}"
+  fi
+  if [[ -n "$gcommon" ]]; then
+    local trimmed="${gcommon%/}"
+    if [[ -L "$trimmed" ]]; then
+      echo "ERROR: 拒绝访问符号链接 Git 公共目录: ${gcommon}" >&2
+      return 1
+    fi
+    if [[ -d "$trimmed" ]]; then
+      local canon_common=""
+      canon_common="$(cd "$trimmed" 2>/dev/null && pwd -P || true)"
+      if [[ -n "$canon_common" ]]; then
+        printf '%s\n' "$canon_common"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "$REPO_ROOT"
+}
+
+minor_ledger_run() {
+  local mode="$1"
+  local verdict_file="${2:-}"
+  local branch_name="${3:-}"
+  local head_sha="${4:-}"
+  local round_tag="${5:-}"
+  local ledger_base=""
+  ledger_base="$(resolve_minor_ledger_base)" || return 1
+  local ledger_dir=""
+  if [[ "$ledger_base" -ef "$REPO_ROOT" ]]; then
+    ledger_dir="${ledger_base}/.wt-meta"
+  else
+    ledger_dir="${ledger_base}/yh-workflow"
+  fi
+  local ledger_file="${ledger_dir}/minor-ledger.md"
+  local lock_file="${ledger_dir}/minor-ledger.lock"
+  # Validate only the ledger/lock paths and their ancestors (never recursively scan .wt-meta/release-qa/staged-app symlinks)
+  ensure_safe_state_path "$ledger_file" "$ledger_base"
+  ensure_safe_state_path "$lock_file" "$ledger_base"
   local primary_wt=""
   primary_wt="$(resolve_primary_worktree_root || true)"
-  if [[ -n "$primary_wt" ]] && [[ ! -L "$primary_wt" ]] && [[ -d "$primary_wt" ]]; then
-    printf '%s\n' "$primary_wt"
-  else
-    printf '%s\n' "$REPO_ROOT"
-  fi
-}
+  local short_sha="${head_sha:0:7}"
+  python3 - "$mode" "$ledger_base" "$ledger_dir" "$verdict_file" "$branch_name" "$short_sha" "$round_tag" "$REPO_ROOT" "$primary_wt" <<'PY'
+import errno
+import fcntl
+import os
+import re
+import stat
+import sys
 
-append_minor_entries_to_ledger() {
-  local ledger_root="$1"
-  local ledger_file="$2"
-  local branch_name="$3"
-  local short_sha="$4"
-  local round_tag="$5"
-  local entries_tsv="$6"
-  [[ -n "$entries_tsv" ]] || { echo "0"; return 0; }
-  ensure_safe_state_path "$ledger_file" "$ledger_root"
-  mkdir -p "${ledger_root}/.wt-meta"
-  ensure_safe_state_path "$ledger_file" "$ledger_root"
-  if [[ ! -f "$ledger_file" ]]; then
-    {
-      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
-      echo ""
-      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
-      echo ""
-    } > "$ledger_file"
-  fi
-  local new_cnt=0
-  local sev body
-  while IFS=$'\t' read -r sev body; do
-    [[ -n "$sev" && -n "$body" ]] || continue
-    if ! MINOR_NEEDLE="$body" awk '
-      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
-      /^- \[P[23]\] \([^)]*\) / {
-        line = $0
-        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
-        gsub(/[[:blank:]]+/, " ", line)
-        sub(/[[:blank:]]+$/, "", line)
-        if (line == needle) { found = 1; exit }
-      }
-      END { exit (found ? 0 : 1) }
-    ' "$ledger_file"; then
-      printf -- '- %s (%s@%s %s) %s\n' "$sev" "$branch_name" "$short_sha" "$round_tag" "$body" >> "$ledger_file"
-      new_cnt=$(( new_cnt + 1 ))
-    fi
-  done <<< "$entries_tsv"
-  printf '%d\n' "$new_cnt"
-}
+mode, ledger_base, ledger_dir, verdict_file, branch_name, short_sha, round_tag, repo_root, primary_root = sys.argv[1:10]
+ledger_file = os.path.join(ledger_dir, "minor-ledger.md")
+lock_file = os.path.join(ledger_dir, "minor-ledger.lock")
+HEADER = (
+    "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)\n"
+    "\n"
+    "<!-- Persistent Git-common-dir untracked backlog (survives linked worktree removal & isolated from .wt-meta fingerprints). Do NOT fix during PR landing. -->\n"
+    "\n"
+)
+MINOR_LINE_RE = re.compile(r"^- \[P[23]\] \([^)]*\) (.+)$")
+RAW_MINOR_RE = re.compile(r"^[ \t]*[-*][ \t]*\[([Pp][23])\][ \t]*(.+)$")
+TRAILER_RE = re.compile(r"^(?:BLOCKER_COUNT|UNRESOLVED_COUNT|NEW_REGRESSIONS|ESCALATION_REASON|VERDICT):")
 
-sync_legacy_local_minor_ledger() {
-  local primary_root="$1"
-  local primary_ledger="$2"
-  if [[ "$primary_root" -ef "$REPO_ROOT" ]]; then
-    return 0
-  fi
-  local local_ledger="${REPO_ROOT}/.wt-meta/minor-ledger.md"
-  [[ -e "$local_ledger" || -L "$local_ledger" ]] || return 0
-  ensure_safe_state_path "$local_ledger" "$REPO_ROOT"
-  [[ -f "$local_ledger" ]] || return 0
-  ensure_safe_state_path "$primary_ledger" "$primary_root"
-  mkdir -p "${primary_root}/.wt-meta"
-  ensure_safe_state_path "$primary_ledger" "$primary_root"
-  if [[ ! -f "$primary_ledger" ]]; then
-    {
-      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
-      echo ""
-      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
-      echo ""
-    } > "$primary_ledger"
-  fi
-  local minor_line_re='^- \[P[23]\] \('
-  while IFS= read -r lline; do
-    [[ "$lline" =~ $minor_line_re ]] || continue
-    local lbody
-    lbody="$(printf '%s\n' "$lline" | awk '{ sub(/^- \[P[23]\] \([^)]*\) /, ""); gsub(/[[:blank:]]+/, " "); sub(/[[:blank:]]+$/, ""); print }')"
-    [[ -n "$lbody" ]] || continue
-    if ! MINOR_NEEDLE="$lbody" awk '
-      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
-      /^- \[P[23]\] \([^)]*\) / {
-        line = $0
-        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
-        gsub(/[[:blank:]]+/, " ", line)
-        sub(/[[:blank:]]+$/, "", line)
-        if (line == needle) { found = 1; exit }
-      }
-      END { exit (found ? 0 : 1) }
-    ' "$primary_ledger"; then
-      printf '%s\n' "$lline" >> "$primary_ledger"
-    fi
-  done < "$local_ledger"
+
+def fail_symlink(path: str, bad: str) -> None:
+    sys.stderr.write("ERROR: 拒绝访问包含符号链接的状态路径: %s (发现软链接组件: %s)\n" % (path, bad))
+    sys.exit(1)
+
+
+def check_no_symlink_chain(target: str, stop_dir: str) -> None:
+    cur = os.path.normpath(target)
+    stop_norm = os.path.normpath(stop_dir)
+    while cur and cur != "/" and cur != ".":
+        if os.path.islink(cur):
+            fail_symlink(target, cur)
+        if cur == stop_norm:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def norm_body(text: str) -> str:
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def open_nofollow(path: str, flags: int, perm: int = 0o644) -> int:
+    of = flags | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, of, perm)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            fail_symlink(path, path)
+        raise
+
+
+check_no_symlink_chain(ledger_file, ledger_base)
+check_no_symlink_chain(lock_file, ledger_base)
+
+legacy_files = []
+seen_legacy = set()
+for root in (repo_root, primary_root):
+    if not root:
+        continue
+    cand = os.path.normpath(os.path.join(root, ".wt-meta", "minor-ledger.md"))
+    if cand in seen_legacy or cand == os.path.normpath(ledger_file):
+        continue
+    seen_legacy.add(cand)
+    if os.path.lexists(cand):
+        check_no_symlink_chain(cand, root)
+        if os.path.isfile(cand):
+            legacy_files.append(cand)
+
+new_entries = []
+if mode == "record" and verdict_file and os.path.isfile(verdict_file):
+    in_minor = False
+    with open(verdict_file, "r", encoding="utf-8", errors="replace") as vf:
+        for raw_ln in vf:
+            raw = raw_ln.rstrip("\r\n")
+            u = raw.upper()
+            if re.match(r"^===[ \t]*NON_BLOCKING_MINORS", u):
+                in_minor = True
+                continue
+            if in_minor and (u.startswith("===") or TRAILER_RE.match(u)):
+                in_minor = False
+                continue
+            if not in_minor:
+                continue
+            m = RAW_MINOR_RE.match(raw)
+            if not m:
+                continue
+            sev = "[" + m.group(1).upper() + "]"
+            body = norm_body(m.group(2))
+            if body and not re.match(r"^(?:NONE|无)$", body, flags=re.I):
+                new_entries.append((sev, body))
+
+if mode == "print" and not legacy_files and not os.path.lexists(ledger_file):
+    print("[Minor Ledger] 当前仓库持久台账 (%s) 无未清理的 P2/P3 非阻断项。" % ledger_file)
+    sys.exit(0)
+
+if mode == "record" and not new_entries and not legacy_files:
+    sys.exit(0)
+
+try:
+    os.makedirs(ledger_dir, exist_ok=True)
+    check_no_symlink_chain(ledger_file, ledger_base)
+    check_no_symlink_chain(lock_file, ledger_base)
+
+    lock_fd = open_nofollow(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        check_no_symlink_chain(ledger_file, ledger_base)
+        lfd = open_nofollow(ledger_file, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            st = os.fstat(lfd)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write("ERROR: Minor 台账路径不是常规文件: %s\n" % ledger_file)
+                sys.exit(1)
+            with os.fdopen(lfd, "r+", encoding="utf-8", errors="replace") as lf:
+                lfd = -1
+                existing_txt = lf.read()
+                seen_bodies = set()
+                for eln in existing_txt.splitlines():
+                    em = MINOR_LINE_RE.match(eln)
+                    if em:
+                        seen_bodies.add(norm_body(em.group(1)))
+
+                chunks = []
+                if not existing_txt:
+                    chunks.append(HEADER)
+
+                for leg_path in legacy_files:
+                    rfd = open_nofollow(leg_path, os.O_RDONLY, 0o644)
+                    with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as rf:
+                        for lln in rf:
+                            lln_s = lln.rstrip("\r\n")
+                            lm = MINOR_LINE_RE.match(lln_s)
+                            if not lm:
+                                continue
+                            lb = norm_body(lm.group(1))
+                            if lb and lb not in seen_bodies:
+                                seen_bodies.add(lb)
+                                chunks.append(lln_s + "\n")
+
+                new_cnt = 0
+                for sev, body in new_entries:
+                    if body not in seen_bodies:
+                        seen_bodies.add(body)
+                        chunks.append("- %s (%s@%s %s) %s\n" % (sev, branch_name, short_sha, round_tag, body))
+                        new_cnt += 1
+
+                if chunks:
+                    lf.seek(0, os.SEEK_END)
+                    if existing_txt and not existing_txt.endswith("\n"):
+                        lf.write("\n")
+                    lf.write("".join(chunks))
+                    lf.flush()
+                    os.fsync(lf.fileno())
+                    final_txt = existing_txt + ("\n" if existing_txt and not existing_txt.endswith("\n") else "") + "".join(chunks)
+                else:
+                    final_txt = existing_txt
+
+                if mode == "record" and new_cnt > 0:
+                    print(
+                        "[Minor Ledger] 已自动登记 %d 条非阻断 P2/P3 项至持久台账 %s（存放在 Git 公共目录，跨 Worktree 回收不丢失且与 .wt-meta 只读指纹完全隔离；本 PR 严禁为此修改或重跑 CI，查看命令: scripts/local-peer-review.sh minors）。"
+                        % (new_cnt, ledger_file)
+                    )
+                elif mode == "print":
+                    if not any(MINOR_LINE_RE.match(ln) for ln in final_txt.splitlines()):
+                        print("[Minor Ledger] 当前仓库持久台账 (%s) 无未清理的 P2/P3 非阻断项。" % ledger_file)
+                    else:
+                        sys.stdout.write(final_txt)
+                        if final_txt and not final_txt.endswith("\n"):
+                            sys.stdout.write("\n")
+                        print("")
+                        print("[提示] 持久台账路径: %s（存放在 Git 公共目录，跨 Worktree 回收自动保留且与 .wt-meta 只读指纹隔离）；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。" % ledger_file)
+        finally:
+            if lfd >= 0:
+                os.close(lfd)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+except OSError as exc:
+    sys.stderr.write("ERROR: Minor 台账读写失败 (%s): %s\n" % (ledger_file, exc))
+    sys.exit(1)
+PY
 }
 
 record_minor_ledger() {
@@ -2334,48 +2476,7 @@ record_minor_ledger() {
   local head_sha="$3"
   local round_tag="$4"
   [[ -f "$verdict_file" ]] || return 0
-  local ledger_root
-  ledger_root="$(resolve_minor_ledger_root)"
-  local ledger_file="${ledger_root}/.wt-meta/minor-ledger.md"
-  # Validate only the ledger file and its ancestor path (never recursively scan .wt-meta/release-qa/staged-app symlinks)
-  ensure_safe_state_path "$ledger_file" "$ledger_root"
-  sync_legacy_local_minor_ledger "$ledger_root" "$ledger_file"
-
-  local extracted
-  extracted="$(awk '
-    BEGIN { in_minor = 0 }
-    {
-      raw = $0
-      gsub(/\r$/, "", raw)
-      u = toupper(raw)
-      if (u ~ /^===[[:blank:]]*NON_BLOCKING_MINORS/) { in_minor = 1; next }
-      if (in_minor && (u ~ /^===/ || u ~ /^(BLOCKER_COUNT|UNRESOLVED_COUNT|NEW_REGRESSIONS|ESCALATION_REASON|VERDICT):/)) {
-        in_minor = 0
-        next
-      }
-      if (raw ~ /^[[:blank:]]*[-*][[:blank:]]*\[[Pp][23]\][[:blank:]]*.+$/) {
-        line = raw
-        sub(/^[[:blank:]]*[-*][[:blank:]]*/, "", line)
-        gsub(/[[:blank:]]+/, " ", line)
-        sub(/[[:blank:]]+$/, "", line)
-        sev = toupper(substr(line, 1, 4))
-        body = substr(line, 5)
-        sub(/^[[:blank:]]+/, "", body)
-        if (body != "" && toupper(body) !~ /^(NONE|无)$/) {
-          print sev "\t" body
-        }
-      }
-    }
-  ' "$verdict_file")"
-  [[ -n "$extracted" ]] || return 0
-
-  local short_sha="${head_sha:0:7}"
-  local new_cnt
-  new_cnt="$(append_minor_entries_to_ledger "$ledger_root" "$ledger_file" "$branch_name" "$short_sha" "$round_tag" "$extracted")"
-
-  if (( new_cnt > 0 )); then
-    echo "[Minor Ledger] 已自动登记 ${new_cnt} 条非阻断 P2/P3 项至主工作树持久台账 ${ledger_file}（跨 Worktree 回收不丢失；本 PR 严禁为此修改或重跑 CI，查看命令: scripts/local-peer-review.sh minors）。"
-  fi
+  minor_ledger_run "record" "$verdict_file" "$branch_name" "$head_sha" "$round_tag"
 }
 
 MODE="${1:-help}"
@@ -3591,17 +3692,7 @@ EOF
     ;;
 
   minors)
-    LEDGER_ROOT="$(resolve_minor_ledger_root)"
-    LEDGER_FILE="${LEDGER_ROOT}/.wt-meta/minor-ledger.md"
-    ensure_safe_state_path "$LEDGER_FILE" "$LEDGER_ROOT"
-    sync_legacy_local_minor_ledger "$LEDGER_ROOT" "$LEDGER_FILE"
-    if [[ ! -f "$LEDGER_FILE" ]] || ! grep -Eq '^- \[P[23]\]' "$LEDGER_FILE"; then
-      echo "[Minor Ledger] 当前仓库主工作树台账 (${LEDGER_FILE}) 无未清理的 P2/P3 非阻断项。"
-      exit 0
-    fi
-    cat "$LEDGER_FILE"
-    echo ""
-    echo "[提示] 主工作树持久台账路径: ${LEDGER_FILE}（跨 Worktree 回收自动保留）；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。"
+    minor_ledger_run "print" "" "" "" ""
     ;;
 
   reset)

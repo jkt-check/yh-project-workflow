@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -358,7 +359,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [m.group(1) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n\s*PY", txt, re.S)]
-    check(len(py_blocks) == 15, f"{name}: expected 15 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 16, f"{name}: expected 16 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -2376,7 +2377,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         encoding="utf-8",
     )
     r_ml1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
-    ledger_p = rev_repo / ".wt-meta" / "minor-ledger.md"
+    ledger_p = rev_repo / ".git" / "yh-workflow" / "minor-ledger.md"
     check(r_ml1.returncode == 0 and ledger_p.is_file(), f"Minor ledger r1 failed: rc={r_ml1.returncode} err={r_ml1.stderr}")
     check("extract helper for readability" in ledger_p.read_text("utf-8"), f"Minor ledger corrupted/missing item: {ledger_p.read_text('utf-8')}")
 
@@ -2496,57 +2497,142 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         )
     shutil.rmtree(rev_repo / "docs" / "specs", ignore_errors=True)
 
-    # [B3] Symlink inside .wt-meta/release-qa/.../staged-app must NOT break R1/R2 or minors; symlinked minor-ledger.md itself MUST still be rejected
+    # [B3] Symlink inside .wt-meta/release-qa/.../staged-app must NOT break R1 or R2; symlinked minor-ledger.md MUST be rejected on BOTH minors and r1 write path without modifying target
     fw_dir = rev_repo / ".wt-meta" / "release-qa" / "v1.0.0" / "staged-app" / "App.app" / "Contents" / "Frameworks"
     fw_dir.mkdir(parents=True, exist_ok=True)
     (fw_dir / "Real").write_text("ok\n", encoding="utf-8")
     (fw_dir / "Current").symlink_to("Real")
     subprocess.run(["git", "checkout", "-b", "feat/b3-staged-symlink", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def b3():\n    return 41\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b3-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("[B1] app.py:2 return 42\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_b3_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_b3_r1.returncode == 1, f"[B3] R1 failed with unrelated staged-app symlink under .wt-meta: rc={r_b3_r1.returncode} err={r_b3_r1.stderr}")
     (rev_repo / "app.py").write_text("def b3():\n    return 42\n", encoding="utf-8")
     subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b3"], cwd=str(rev_repo), check=True, capture_output=True)
-    msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
-    r_b3_ok = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
-    check(r_b3_ok.returncode == 0, f"[B3] R1 failed when unrelated staged-app symlink existed under .wt-meta: rc={r_b3_ok.returncode} err={r_b3_ok.stderr}")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b3-r2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("- [B1]: RESOLVED\nUNRESOLVED_COUNT: 0\nNEW_REGRESSIONS: 0\nESCALATION_REASON: NONE\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_b3_r2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    b3_state_d = rev_repo / ".wt-meta" / "peer-review" / "feat-b3-staged-symlink"
+    check(
+        r_b3_r2.returncode == 0 and (b3_state_d / "APPROVED").is_file(),
+        f"[B3] R2 failed or did not stamp APPROVED while staged-app symlink existed: rc={r_b3_r2.returncode} err={r_b3_r2.stderr}",
+    )
     shutil.rmtree(rev_repo / ".wt-meta" / "release-qa", ignore_errors=True)
 
-    # Symlinked minor-ledger.md itself must be rejected
+    # Symlinked minor-ledger.md itself must be rejected on BOTH `minors` AND `r1` write path, keeping target content untouched
     sym_target = tmp / "pwn-minor.md"
     sym_target.write_text("do-not-touch\n", encoding="utf-8")
+    ledger_p.parent.mkdir(parents=True, exist_ok=True)
     ledger_p.unlink(missing_ok=True)
     ledger_p.symlink_to(sym_target)
     r_b3_sym = subprocess.run(["/bin/bash", str(lpr), "minors"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(r_b3_sym.returncode != 0 and "符号链接" in r_b3_sym.stderr, f"[B3] Symlinked minor-ledger.md was not rejected by minors: rc={r_b3_sym.returncode} err={r_b3_sym.stderr}")
+    subprocess.run(["git", "checkout", "-b", "feat/b3-sym-write", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def b3w():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b3w"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P2] app.py:1 — should not overwrite symlink\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_b3_wr = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
     ledger_p.unlink(missing_ok=True)
-    check(r_b3_sym.returncode != 0 and "符号链接" in r_b3_sym.stderr, f"[B3] Symlinked minor-ledger.md was not rejected: rc={r_b3_sym.returncode} err={r_b3_sym.stderr}")
+    check(
+        r_b3_wr.returncode != 0 and "符号链接" in r_b3_wr.stderr and sym_target.read_text("utf-8") == "do-not-touch\n",
+        f"[B3] Symlinked minor-ledger.md write path failed guard or modified target: rc={r_b3_wr.returncode} err={r_b3_wr.stderr} target={sym_target.read_text('utf-8')!r}",
+    )
 
-    # [B5] Two linked worktrees (plus legacy local minor-ledger.md) register minors and are removed; primary worktree retains all entries deduplicated
+    # [N2] Ledger write failure (e.g., EISDIR) must propagate non-zero exit and MUST NOT falsely claim success
+    ledger_p.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "checkout", "-b", "feat/n2-write-err", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def n2():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "n2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P2] app.py:1 — write must fail cleanly\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_n2 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    ledger_p.rmdir()
+    check(
+        r_n2.returncode != 0 and "已自动登记" not in r_n2.stdout,
+        f"[N2] Write failure was swallowed or falsely reported success: rc={r_n2.returncode} out={r_n2.stdout} err={r_n2.stderr}",
+    )
+
+    # [B5] + [N1] + [N3]: Concurrent first-time creation & dedup across linked worktrees + primary worktree fingerprint isolation (local-peer-review.sh & release-preflight.sh) + post-removal persistence
     wt_b5_1 = tmp / "wt-b5-1"
     wt_b5_2 = tmp / "wt-b5-2"
     subprocess.run(["git", "worktree", "add", "-b", "feat/b5-wt1", str(wt_b5_1), "main"], cwd=str(rev_repo), check=True, capture_output=True)
     subprocess.run(["git", "worktree", "add", "-b", "feat/b5-wt2", str(wt_b5_2), "main"], cwd=str(rev_repo), check=True, capture_output=True)
     (wt_b5_1 / ".wt-meta").mkdir(parents=True, exist_ok=True)
     (wt_b5_1 / ".wt-meta" / "minor-ledger.md").write_text("- [P2] (feat/b5-wt1@0000000 R1) legacy wt1 item\n", encoding="utf-8")
-    for wt_d, fn_body, m_text in (
-        (wt_b5_1, "def w1():\n    return 1\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P2] app.py:1 — wt1 unique minor\n- [P3] app.py:2 — shared minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
-        (wt_b5_2, "def w2():\n    return 2\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P3] app.py:2 — shared minor\n- [P2] app.py:3 — wt2 unique minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
+
+    def _capture_fp(script_path: pathlib.Path) -> str:
+        src = script_path.read_text("utf-8")
+        m_fn = re.search(r"^snapshot_worktree_fingerprint\(\) \{\n.*?\n\}", src, flags=re.M | re.S)
+        m_pr = re.search(r"^resolve_primary_worktree_root\(\) \{\n.*?\n\}", src, flags=re.M | re.S)
+        check(m_fn is not None and m_pr is not None, f"[N3] Missing fingerprint helper in {script_path.name}")
+        sh = f"set -euo pipefail\nREPO_ROOT={shlex.quote(str(rev_repo))}\n{m_pr.group(0)}\n{m_fn.group(0)}\nsnapshot_worktree_fingerprint ''\n"
+        r_fp = subprocess.run(["/bin/bash", "-c", sh], cwd=str(rev_repo), text=True, capture_output=True, check=True)
+        return r_fp.stdout
+
+    fp_lpr_before = _capture_fp(lpr)
+    rpf_path = rev_repo / "scripts" / "release-preflight.sh"
+    fp_rpf_before = _capture_fp(rpf_path) if rpf_path.is_file() else ""
+
+    # Delete ledger so concurrent writers race on first-time initialization + dedup ([N1])
+    ledger_p.unlink(missing_ok=True)
+    conc_procs = []
+    for idx_c, (wt_d, fn_body, m_text) in enumerate(
+        (
+            (wt_b5_1, "def w1():\n    return 1\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P2] app.py:1 — wt1 unique minor\n- [P3] app.py:2 — shared minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
+            (wt_b5_2, "def w2():\n    return 2\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P3] app.py:2 — shared minor\n- [P2] app.py:3 — wt2 unique minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
+        )
     ):
         (wt_d / "app.py").write_text(fn_body, encoding="utf-8")
         subprocess.run(["git", "add", "app.py"], cwd=str(wt_d), check=True, capture_output=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "wt"], cwd=str(wt_d), check=True, capture_output=True)
-        msl_out.write_text(m_text, encoding="utf-8")
-        r_wtm = subprocess.run(["/bin/bash", str(wt_d / "scripts" / "local-peer-review.sh"), "r1", "main"], cwd=str(wt_d), text=True, capture_output=True, env=msl_env)
-        check(r_wtm.returncode == 0, f"[B5] Linked worktree r1 failed: rc={r_wtm.returncode} err={r_wtm.stderr}")
-    check(subprocess.run(["/bin/bash", str(wt_b5_1 / "scripts" / "local-peer-review.sh"), "minors"], cwd=str(wt_b5_1), text=True, capture_output=True, env=make_env()).returncode == 0, "[B5] Linked worktree minors failed")
+        c_out = tmp / f"conc-out-{idx_c}.txt"
+        c_out.write_text(m_text, encoding="utf-8")
+        c_env = {**msl_env, "MOCK_OUT_FILE": str(c_out)}
+        conc_procs.append(
+            subprocess.Popen(
+                ["/bin/bash", str(wt_d / "scripts" / "local-peer-review.sh"), "r1", "main"],
+                cwd=str(wt_d),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=c_env,
+            )
+        )
+    # Also fire two concurrent `minors` calls while `r1` writers run
+    for wt_d in (wt_b5_1, wt_b5_2):
+        conc_procs.append(
+            subprocess.Popen(
+                ["/bin/bash", str(wt_d / "scripts" / "local-peer-review.sh"), "minors"],
+                cwd=str(wt_d),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=make_env(),
+            )
+        )
+    for cp in conc_procs:
+        c_stdout, c_stderr = cp.communicate(timeout=60)
+        check(cp.returncode == 0, f"[N1/B5] Concurrent linked worktree minor op failed: rc={cp.returncode} out={c_stdout} err={c_stderr}")
+
+    # [N3] Primary worktree fingerprints MUST be 100% unaffected by concurrent linked worktree minor writes
+    check(_capture_fp(lpr) == fp_lpr_before, "[N3] Linked worktree minor write mutated primary worktree local-peer-review.sh fingerprint!")
+    if rpf_path.is_file():
+        check(_capture_fp(rpf_path) == fp_rpf_before, "[N3] Linked worktree minor write mutated primary worktree release-preflight.sh fingerprint!")
+
     subprocess.run(["git", "worktree", "remove", "--force", str(wt_b5_1)], cwd=str(rev_repo), check=True, capture_output=True)
     subprocess.run(["git", "worktree", "remove", "--force", str(wt_b5_2)], cwd=str(rev_repo), check=True, capture_output=True)
     r_b5_minors = subprocess.run(["/bin/bash", str(lpr), "minors"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
     check(
         r_b5_minors.returncode == 0
+        and r_b5_minors.stdout.count("# Minor Review Ledger") == 1
         and "wt1 unique minor" in r_b5_minors.stdout
         and "wt2 unique minor" in r_b5_minors.stdout
         and r_b5_minors.stdout.count("shared minor") == 1
         and r_b5_minors.stdout.count("legacy wt1 item") == 1,
-        f"[B5] Primary worktree minor ledger lost entries or duplicated after removing linked worktrees: {r_b5_minors.stdout}",
+        f"[B5/N1] Persistent minor ledger lost entries, truncated header, or duplicated after concurrent linked worktree writes: {r_b5_minors.stdout}",
     )
     subprocess.run(["git", "checkout", prev_br], cwd=str(rev_repo), check=True, capture_output=True)
 
@@ -2792,6 +2878,29 @@ def verify_compiler_e2e() -> None:
                 "echo dash-if",
                 None,
                 "steps.shas.outputs.run_gate5 == 'true' && (always())",
+            ),
+            (
+                "env-with-6sp-comment",
+                "      - env:\n"
+                "          FOO: bar\n"
+                "      # six-space comment inside env mapping\n"
+                "          BAZ: qux\n"
+                "        name: Gate 5 — Env Comment Custom\n"
+                "        run: |\n"
+                "          echo \"$FOO-$BAZ\"\n",
+                "echo \"$FOO-$BAZ\"\n",
+                {"FOO": "bar", "BAZ": "qux"},
+                "steps.shas.outputs.run_gate5 == 'true'",
+            ),
+            (
+                "if-followed-by-quoted-run",
+                "      - name: Gate 5 — Quoted Run Custom\n"
+                "        if: github.actor != 'bot'\n"
+                "        \"run\": |\n"
+                "          echo quoted-run\n",
+                "echo quoted-run\n",
+                None,
+                "steps.shas.outputs.run_gate5 == 'true' && (github.actor != 'bot')",
             ),
         )
         for b1_lbl, b1_tail, exp_run, exp_env, exp_if in b1_cases:
