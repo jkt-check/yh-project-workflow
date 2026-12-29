@@ -7,6 +7,8 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
+import fnmatch
+import hashlib
 import json
 import os
 import pathlib
@@ -16,7 +18,8 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Dict, List, Optional, Set, Tuple
 
 CLI_PLAYBOOK_NAME = "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
 ORCA_PLAYBOOK_NAME = "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
@@ -24,6 +27,15 @@ PLACEHOLDER_OWNER = "YOUR_GITHUB_USERNAME"
 
 SUPPORTED_PEER_CLIS = ("agy", "claude", "codex", "opencode")
 SUPPORTED_PEER_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+SUPPORTED_RELEASE_ASSET_PUBLISHERS = (
+    "external-deploy",
+    "ci-workflow",
+    "local-explicit",
+    "source-only",
+)
+STRICT_RELEASE_TAG_RE = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:rc|alpha|beta)\.(0|[1-9][0-9]*))?$"
+)
 SAFE_PEER_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@#+,=-]*$")
 UNSAFE_PEER_META_RE = re.compile(r"[\$`|;&<>()\\\x00-\x1f\x7f]")
 
@@ -182,14 +194,665 @@ def detect_trunk_branch(target_root: pathlib.Path, is_git: bool) -> str:
     return cur if (rc_c == 0 and cur) else "main"
 
 
+def ensure_no_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    root_res = target_root.resolve()
+    rel = path.relative_to(target_root)
+    cur = target_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            resolved_dir = cur.resolve()
+            if resolved_dir != root_res and root_res not in resolved_dir.parents:
+                raise ValueError(
+                    f"Refusing to traverse symlinked directory escaping target root: {cur} -> {resolved_dir}"
+                )
+            if not cur.exists():
+                raise ValueError(f"Refusing to traverse broken symlink directory: {cur}")
+
+
+def has_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    try:
+        ensure_no_symlink_dir_escape(target_root, path)
+        return False
+    except ValueError:
+        return True
+
+
+def is_safe_repo_file(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    return (not has_symlink_dir_escape(target_root, path)) and (not path.is_symlink()) and path.is_file()
+
+
+def is_safe_repo_dir(target_root: pathlib.Path, path: pathlib.Path) -> bool:
+    return (not has_symlink_dir_escape(target_root, path)) and (not path.is_symlink()) and path.is_dir()
+
+
+def _fold_bash_continuations_and_strip_comments(cmd: str) -> str:
+    """Fold unquoted/double-quoted backslash-newline continuations and strip unquoted # comments."""
+    out: List[str] = []
+    q = ""
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q == "'":
+            out.append(ch)
+            if ch == "'":
+                q = ""
+            i += 1
+            continue
+        if q == '"':
+            if ch == "\\":
+                if i + 1 < n and cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
+                if i + 1 < n:
+                    out.append(ch)
+                    out.append(cmd[i + 1])
+                    i += 2
+                    continue
+            out.append(ch)
+            if ch == '"':
+                q = ""
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+        if ch in ("'", '"'):
+            q = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (not out or out[-1] in (" ", "\t", "\n", "\r", ";", "&", "|", "(", ")")):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _consume_shell_word_span(s: str, start_i: int) -> Tuple[int, str, bool]:
+    """Consume one shell word starting at start_i; return (next_i, unquoted_text, had_quotes)."""
+    n = len(s)
+    i = start_i
+    chars: List[str] = []
+    had_quotes = False
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+            break
+        if ch == "'":
+            had_quotes = True
+            i += 1
+            while i < n and s[i] != "'":
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            had_quotes = True
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n:
+                    if s[i + 1] in ('"', "\\", "$", "`"):
+                        chars.append(s[i + 1])
+                    else:
+                        chars.append(s[i])
+                        chars.append(s[i + 1])
+                    i += 2
+                    continue
+                if s.startswith("$(", i) and not s.startswith("$((", i):
+                    _, next_i = _extract_balanced_cmd_subst(s, i)
+                    chars.append("__SUBST__")
+                    i = next_i
+                    continue
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if s.startswith("$'", i):
+            had_quotes = True
+            i += 2
+            while i < n and s[i] != "'":
+                if s[i] == "\\" and i + 1 < n:
+                    chars.append(s[i + 1])
+                    i += 2
+                    continue
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if s.startswith("$(", i) and not s.startswith("$((", i):
+            _, next_i = _extract_balanced_cmd_subst(s, i)
+            chars.append("__SUBST__")
+            i = next_i
+            continue
+        if s.startswith("${", i):
+            depth_b = 1
+            j = i + 2
+            bq = ""
+            while j < n and depth_b > 0:
+                bc = s[j]
+                if bq == "'":
+                    if bc == "'":
+                        bq = ""
+                    j += 1
+                    continue
+                if bq == '"':
+                    if bc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if bc == '"':
+                        bq = ""
+                    j += 1
+                    continue
+                if bc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if bc in ("'", '"'):
+                    bq = bc
+                elif bc == "{":
+                    depth_b += 1
+                elif bc == "}":
+                    depth_b -= 1
+                j += 1
+            chars.append(s[i:j])
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and s[j] != "`":
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            chars.append("__SUBST__")
+            i = j + 1 if j < n else n
+            continue
+        if ch == "\\" and i + 1 < n:
+            had_quotes = True
+            chars.append(s[i + 1])
+            i += 2
+            continue
+        chars.append(ch)
+        i += 1
+    return i, "".join(chars), had_quotes
+
+
+_BASH_REDIR_OP_RE = re.compile(
+    r"^(?:&>>|&>|(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<-|<<<|<<|<>|<&|>>|>&|>\||<|>))"
+)
+_BASH_UNQUOTED_ASSIGN_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n\r\]]+\])?\+?=")
+
+
+def _strip_bash_heredoc_bodies_with_subscripts(script: str) -> Tuple[str, List[str]]:
+    """Remove heredoc body lines from a folded Bash script while extracting command substitutions from unquoted heredocs."""
+    kept_lines: List[str] = []
+    extra_subs: List[str] = []
+    q = ""
+    heredoc_queue: List[Tuple[bool, str, bool]] = []
+    for ln in script.split("\n"):
+        if heredoc_queue:
+            strip_t, h_delim, quoted_delim = heredoc_queue[0]
+            chk = ln.lstrip("\t") if strip_t else ln
+            if chk.rstrip("\r") == h_delim:
+                heredoc_queue.pop(0)
+                continue
+            if not quoted_delim:
+                si = 0
+                sn = len(ln)
+                while si < sn:
+                    if ln[si] == "\\" and si + 1 < sn:
+                        si += 2
+                        continue
+                    if ln.startswith("$(", si) and not ln.startswith("$((", si):
+                        sub_s, next_si = _extract_balanced_cmd_subst(ln, si)
+                        extra_subs.append(sub_s)
+                        si = next_si
+                        continue
+                    if ln[si] == "`":
+                        sj = si + 1
+                        bt_b: List[str] = []
+                        while sj < sn and ln[sj] != "`":
+                            if ln[sj] == "\\" and sj + 1 < sn:
+                                bt_b.append(ln[sj + 1])
+                                sj += 2
+                                continue
+                            bt_b.append(ln[sj])
+                            sj += 1
+                        extra_subs.append("".join(bt_b))
+                        si = sj + 1 if sj < sn else sn
+                        continue
+                    si += 1
+            continue
+        was_q = bool(q)
+        i = 0
+        n = len(ln)
+        while i < n:
+            c = ln[i]
+            if q == "'":
+                if c == "'":
+                    q = ""
+                i += 1
+                continue
+            if q == '"':
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '"':
+                    q = ""
+                i += 1
+                continue
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c in ("'", '"'):
+                q = c
+                i += 1
+                continue
+            if c == "#" and (i == 0 or ln[i - 1] in (" ", "\t", ";", "&", "|", "(", ")")):
+                break
+            i += 1
+        kept_lines.append(ln)
+        if not was_q and q == "":
+            heredoc_queue.extend(_find_unquoted_bash_heredocs_ex(ln))
+    return "\n".join(kept_lines), extra_subs
+
+
+def _skip_balanced_bash_parens(s: str, open_idx: int) -> int:
+    """Given `s[open_idx] == '('`, advance past the matching `)` respecting quotes, escapes, and comments."""
+    n = len(s)
+    i = open_idx + 1
+    depth = 1
+    q = ""
+    while i < n and depth > 0:
+        ch = s[i]
+        if q == "'":
+            if ch == "'":
+                q = ""
+            i += 1
+            continue
+        if q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if s.startswith("$(", i) and not s.startswith("$((", i):
+                _, i = _extract_balanced_cmd_subst(s, i)
+                continue
+            if ch == '"':
+                q = ""
+            i += 1
+            continue
+        if s.startswith("$'", i):
+            i += 2
+            while i < n and s[i] != "'":
+                if s[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or s[i - 1] in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")")):
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    return i
+
+
+def _skip_bash_compound_func_body(s: str, pos: int) -> Optional[int]:
+    """Skip a Bash function definition compound command (`{ ... }`, `( ... )`, `(( ... ))`, `[[ ... ]]`) starting at `pos`."""
+    n = len(s)
+    i = pos
+    while i < n:
+        while i < n and s[i] in (" ", "\t", "\r", "\n"):
+            i += 1
+        if i < n and s[i] == "#":
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        break
+    if i >= n:
+        return None
+    if s[i] == "(":
+        end_i = _skip_balanced_bash_parens(s, i)
+    elif s[i] == "{" and (i + 1 >= n or s[i + 1] in (" ", "\t", "\r", "\n", ";")):
+        depth = 1
+        j = i + 1
+        while j < n and depth > 0:
+            c = s[j]
+            if c in (" ", "\t", "\r", "\n", ";", "&", "|"):
+                j += 1
+                continue
+            if c == "(":
+                j = _skip_balanced_bash_parens(s, j)
+                continue
+            if c == ")":
+                j += 1
+                continue
+            if c == "#":
+                while j < n and s[j] != "\n":
+                    j += 1
+                continue
+            m_r = _BASH_REDIR_OP_RE.match(s[j:])
+            if m_r:
+                j += m_r.end()
+                while j < n and s[j] in (" ", "\t"):
+                    j += 1
+                if j < n and s[j] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+                    j, _, _ = _consume_shell_word_span(s, j)
+                continue
+            nj, w_t, hq = _consume_shell_word_span(s, j)
+            if nj <= j:
+                j += 1
+                continue
+            if not hq and w_t == "{":
+                depth += 1
+            elif not hq and w_t == "}":
+                depth -= 1
+            j = nj
+        end_i = j
+    elif s.startswith("[[", i) and (i + 2 >= n or s[i + 2] in (" ", "\t", "\r", "\n")):
+        j = i + 2
+        while j < n:
+            if s[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+                continue
+            nj, w_t, hq = _consume_shell_word_span(s, j)
+            if nj <= j:
+                j += 1
+                continue
+            j = nj
+            if not hq and w_t == "]]":
+                break
+        end_i = j
+    else:
+        return None
+    while end_i < n:
+        while end_i < n and s[end_i] in (" ", "\t"):
+            end_i += 1
+        m_tr = _BASH_REDIR_OP_RE.match(s[end_i:])
+        if not m_tr:
+            break
+        end_i += m_tr.end()
+        while end_i < n and s[end_i] in (" ", "\t"):
+            end_i += 1
+        if end_i < n and s[end_i] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+            end_i, _, _ = _consume_shell_word_span(s, end_i)
+    return end_i
+
+
+def _try_skip_bash_assignment_at(s: str, pos: int) -> Optional[int]:
+    """If `s[pos:]` starts a scalar, subscripted, or compound array assignment (`VAR=val`, `VAR[k]=val`, `VAR=(...)`), return index past it."""
+    n = len(s)
+    m_id = re.match(r"^[A-Za-z_][A-Za-z0-9_]*", s[pos:])
+    if not m_id:
+        return None
+    j = pos + m_id.end()
+    if j < n and s[j] == "[":
+        depth_b = 1
+        j += 1
+        q = ""
+        while j < n and depth_b > 0:
+            c = s[j]
+            if q == "'":
+                if c == "'":
+                    q = ""
+                j += 1
+                continue
+            if q == '"':
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == '"':
+                    q = ""
+                j += 1
+                continue
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c in ("'", '"'):
+                q = c
+                j += 1
+                continue
+            if c in ("\r", "\n"):
+                return None
+            if c == "[":
+                depth_b += 1
+            elif c == "]":
+                depth_b -= 1
+            j += 1
+        if depth_b != 0:
+            return None
+    if j < n and s[j] == "+":
+        j += 1
+    if j >= n or s[j] != "=":
+        return None
+    j += 1
+    if j < n and s[j] == "(":
+        return _skip_balanced_bash_parens(s, j)
+    if j < n and s[j] not in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+        end_w, _, _ = _consume_shell_word_span(s, j)
+        return end_w
+    return j
+
+
+def bash_command_has_executable_tokens(cmd: str) -> bool:
+    """Return True iff `cmd` executes at least one command word (not solely comments, continuations, assignments, function defs, or bare reserved words)."""
+    folded = _fold_bash_continuations_and_strip_comments(cmd)
+    if not folded.strip():
+        return False
+    stripped, _ = _strip_bash_heredoc_bodies_with_subscripts(folded)
+    s = stripped
+    i = 0
+    n = len(s)
+    at_cmd_start = True
+    in_time_prefix = False
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch in ("\n", ";", "(", ")"):
+            at_cmd_start = True
+            in_time_prefix = False
+            i += 1
+            continue
+        if ch == "|":
+            at_cmd_start = True
+            in_time_prefix = False
+            i += 2 if (i + 1 < n and s[i + 1] in ("|", "&")) else 1
+            continue
+        if ch == "&" and not (i + 1 < n and s[i + 1] == ">"):
+            at_cmd_start = True
+            in_time_prefix = False
+            i += 2 if (i + 1 < n and s[i + 1] == "&") else 1
+            continue
+        if ch == "#":
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if s.startswith("((", i):
+            return True
+        m_red = _BASH_REDIR_OP_RE.match(s[i:])
+        if m_red:
+            i += m_red.end()
+            while i < n and s[i] in (" ", "\t"):
+                i += 1
+            if i < n and s[i] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+                i, _, _ = _consume_shell_word_span(s, i)
+            continue
+        if at_cmd_start:
+            asg_end = _try_skip_bash_assignment_at(s, i)
+            if asg_end is not None:
+                i = asg_end
+                continue
+        next_i, word_txt, had_q = _consume_shell_word_span(s, i)
+        if next_i <= i:
+            i += 1
+            continue
+        raw_span = s[i:next_i]
+        i = next_i
+        if not had_q and word_txt in ("{", "}", "!"):
+            at_cmd_start = True
+            in_time_prefix = False
+            continue
+        if not had_q and at_cmd_start and word_txt == "time":
+            in_time_prefix = True
+            continue
+        if in_time_prefix and not had_q and word_txt in ("-p", "--"):
+            if word_txt == "--":
+                in_time_prefix = False
+            continue
+        in_time_prefix = False
+        if not had_q and at_cmd_start and word_txt == "function":
+            k = i
+            while k < n and s[k] in (" ", "\t"):
+                k += 1
+            fn_end, fn_name, fn_q = _consume_shell_word_span(s, k)
+            if fn_end > k and not fn_q and fn_name not in ("{", "}", "(", ")", ";"):
+                k = fn_end
+                while k < n and s[k] in (" ", "\t"):
+                    k += 1
+                if s.startswith("()", k):
+                    k += 2
+                elif k < n and s[k] == "(":
+                    p_k = k + 1
+                    while p_k < n and s[p_k] in (" ", "\t"):
+                        p_k += 1
+                    if p_k < n and s[p_k] == ")":
+                        k = p_k + 1
+                fb_end = _skip_bash_compound_func_body(s, k)
+                if fb_end is not None:
+                    i = fb_end
+                    at_cmd_start = True
+                    continue
+            return False
+        if not had_q and at_cmd_start and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", word_txt):
+            k = i
+            while k < n and s[k] in (" ", "\t"):
+                k += 1
+            if k < n and s[k] == "(":
+                p_k = k + 1
+                while p_k < n and s[p_k] in (" ", "\t"):
+                    p_k += 1
+                if p_k < n and s[p_k] == ")":
+                    fb_end = _skip_bash_compound_func_body(s, p_k + 1)
+                    if fb_end is not None:
+                        i = fb_end
+                        at_cmd_start = True
+                        continue
+        if at_cmd_start and _BASH_UNQUOTED_ASSIGN_PREFIX_RE.match(raw_span):
+            continue
+        return True
+    return False
+
+
+def check_bash_command_syntax_err(cmd: str, label: str) -> Optional[str]:
+    if not cmd.strip():
+        return None
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    clean_cmd = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", cmd)
+    r = subprocess.run([bash_bin, "-n"], input=clean_cmd + "\n", text=True, capture_output=True, check=False)
+    if r.returncode != 0:
+        return f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}"
+    if not bash_command_has_executable_tokens(clean_cmd):
+        return f"No-op Bash command in {label} ({cmd!r}) has no executable tokens"
+    return None
+
+
+def validate_bash_command_syntax(cmd: str, label: str) -> None:
+    err = check_bash_command_syntax_err(cmd, label)
+    if err is not None:
+        raise ValueError(err)
+
+
+def resolve_effective_commands(
+    existing_v: str,
+    existing_rb: str,
+    inferred_v: str,
+    inferred_rb: str,
+    arg_v: Optional[str] = None,
+    arg_fv: Optional[str] = None,
+    arg_rb: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    v_cmd = str(arg_v or existing_v or arg_fv or inferred_v or "true")
+    fv_cmd = str(arg_fv or arg_v or existing_v or inferred_v or "true")
+    if arg_rb is not None:
+        rb_cmd = str(arg_rb)
+    elif existing_rb:
+        rb_cmd = existing_rb
+    elif (arg_fv is not None or arg_v is not None) and not inferred_rb:
+        rb_cmd = fv_cmd
+    else:
+        rb_cmd = inferred_rb or fv_cmd
+    return v_cmd, fv_cmd, rb_cmd
+
+
 def detect_package_manager(target_root: pathlib.Path) -> str:
-    if (target_root / "pnpm-lock.yaml").is_file():
+    if is_safe_repo_file(target_root, target_root / "pnpm-lock.yaml"):
         return "pnpm"
-    if (target_root / "bun.lock").is_file() or (target_root / "bun.lockb").is_file():
+    if is_safe_repo_file(target_root, target_root / "bun.lock") or is_safe_repo_file(target_root, target_root / "bun.lockb"):
         return "bun"
-    if (target_root / "yarn.lock").is_file():
+    if is_safe_repo_file(target_root, target_root / "yarn.lock"):
         return "yarn"
     return "npm"
+
+
+def infer_dependency_setup_command(target_root: pathlib.Path) -> str:
+    setup_parts: List[str] = []
+    if is_safe_repo_file(target_root, target_root / "package.json"):
+        pm = detect_package_manager(target_root)
+        if pm == "pnpm":
+            setup_parts.append("pnpm install --frozen-lockfile --prefer-offline")
+        elif pm == "yarn":
+            setup_parts.append("yarn install --frozen-lockfile")
+        elif pm == "bun":
+            setup_parts.append("bun install --frozen-lockfile")
+        elif is_safe_repo_file(target_root, target_root / "package-lock.json"):
+            setup_parts.append("npm ci --prefer-offline")
+        else:
+            setup_parts.append("npm install --prefer-offline --no-audit --no-fund")
+    if is_safe_repo_file(target_root, target_root / "src-tauri" / "Cargo.toml"):
+        setup_parts.append("cargo fetch --manifest-path src-tauri/Cargo.toml")
+    elif is_safe_repo_file(target_root, target_root / "Cargo.toml"):
+        setup_parts.append("cargo fetch")
+    if is_safe_repo_file(target_root, target_root / "go.mod"):
+        setup_parts.append("go mod download")
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml") and not setup_parts:
+        if is_safe_repo_file(target_root, target_root / "uv.lock"):
+            setup_parts.append("uv sync --frozen")
+        elif is_safe_repo_file(target_root, target_root / "poetry.lock"):
+            setup_parts.append("poetry install --no-interaction")
+    return " && ".join(setup_parts) if setup_parts else ":"
 
 
 def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
@@ -197,8 +860,8 @@ def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
     build_parts: List[str] = []
 
     pkg_json = target_root / "package.json"
-    has_tauri = (target_root / "src-tauri" / "Cargo.toml").is_file()
-    if pkg_json.is_file():
+    has_tauri = is_safe_repo_file(target_root, target_root / "src-tauri" / "Cargo.toml")
+    if is_safe_repo_file(target_root, pkg_json):
         pm = detect_package_manager(target_root)
         run_prefix = f"{pm} run" if pm == "npm" else pm
         try:
@@ -231,24 +894,24 @@ def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
         verify_parts.append("cargo test --manifest-path src-tauri/Cargo.toml")
         if not build_parts:
             build_parts.append("cargo build --release --manifest-path src-tauri/Cargo.toml")
-    elif (target_root / "Cargo.toml").is_file():
+    elif is_safe_repo_file(target_root, target_root / "Cargo.toml"):
         verify_parts.append("cargo test")
         build_parts.append("cargo build --release")
 
-    if (target_root / "go.mod").is_file():
+    if is_safe_repo_file(target_root, target_root / "go.mod"):
         verify_parts.append("go test ./...")
         build_parts.append("go build ./...")
 
-    if (target_root / "pyproject.toml").is_file() and not verify_parts:
-        if (target_root / "uv.lock").is_file():
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml") and not verify_parts:
+        if is_safe_repo_file(target_root, target_root / "uv.lock"):
             verify_parts.append("uv run pytest")
-        elif (target_root / "poetry.lock").is_file():
+        elif is_safe_repo_file(target_root, target_root / "poetry.lock"):
             verify_parts.append("poetry run pytest")
         else:
             verify_parts.append("pytest")
 
     makefile = target_root / "Makefile"
-    if not verify_parts and makefile.is_file():
+    if not verify_parts and is_safe_repo_file(target_root, makefile):
         mtxt = makefile.read_text(encoding="utf-8", errors="replace")
         if re.search(r"^check\s*:", mtxt, re.M):
             verify_parts.append("make check")
@@ -282,16 +945,434 @@ def unescape_bash_double_quoted(raw_inner: str) -> str:
     return "".join(out)
 
 
+def read_strict_utf8_script(path: pathlib.Path) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"Failed to read {path}: {exc}"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"Invalid UTF-8 byte sequence in {path} ({exc}); convert file to UTF-8 before upgrading"
+
+
 def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[str], Optional[str]]:
+    raw_assign, val, _ = inspect_bash_var_assignments(script_text, var_name, allow_empty=(var_name == "DEFAULT_PEER_CMD"))
+    return raw_assign, val
+
+
+def _mask_bash_quotes_and_comments_line(
+    ln: str,
+    in_quote: str,
+    var_name: str,
+) -> Tuple[str, str, bool]:
+    """Mask quoted spans and unquoted comments on one script line while tracking cross-line quotes and ${VAR:=...}."""
+    out: List[str] = []
+    q = in_quote
+    i = 0
+    n = len(ln)
+    param_assign_re = re.compile(r"\$\{" + re.escape(var_name) + r":?=")
+    saw_param_assign = False
+    while i < n:
+        ch = ln[i]
+        if q == "'":
+            if ch == "'":
+                q = ""
+                out.append("Q")
+            i += 1
+            continue
+        if q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and param_assign_re.match(ln, i):
+                saw_param_assign = True
+            if ch == '"':
+                q = ""
+                out.append("Q")
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append("E")
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            out.append("Q")
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or ln[i - 1] in (" ", "\t", ";", "&", "|", "(", ")")):
+            break
+        if ch == "$" and param_assign_re.match(ln, i):
+            saw_param_assign = True
+        out.append(ch)
+        i += 1
+    return "".join(out), q, saw_param_assign
+
+
+def _find_unquoted_bash_heredocs_ex(ln: str) -> List[Tuple[bool, str, bool]]:
+    """Extract ordered (strip_tabs, delimiter, delimiter_was_quoted) triples for real unquoted Bash heredocs on one line."""
+    heredocs: List[Tuple[bool, str, bool]] = []
+    q = ""
+    arith_depth = 0
+    i = 0
+    n = len(ln)
+    while i < n:
+        ch = ln[i]
+        if q == "'":
+            if ch == "'":
+                q = ""
+            i += 1
+            continue
+        if q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                q = ""
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or ln[i - 1] in (" ", "\t", ";", "&", "|", "(", ")")):
+            break
+        if ln[i : i + 2] == "((":
+            arith_depth += 1
+            i += 2
+            continue
+        if arith_depth > 0 and ln[i : i + 2] == "))":
+            arith_depth -= 1
+            i += 2
+            continue
+        if arith_depth == 0 and ln[i : i + 2] == "<<":
+            if (i > 0 and ln[i - 1] == "<") or (i + 2 < n and ln[i + 2] == "<"):
+                while i < n and ln[i] == "<":
+                    i += 1
+                continue
+            j = i + 2
+            strip_tabs = False
+            if j < n and ln[j] == "-":
+                strip_tabs = True
+                j += 1
+            while j < n and ln[j] in (" ", "\t"):
+                j += 1
+            delim_chars: List[str] = []
+            dq = ""
+            was_quoted = False
+            while j < n:
+                c = ln[j]
+                if dq == "'":
+                    if c == "'":
+                        dq = ""
+                    else:
+                        delim_chars.append(c)
+                    j += 1
+                    continue
+                if dq == '"':
+                    if c == '"':
+                        dq = ""
+                        j += 1
+                        continue
+                    if c == "\\" and j + 1 < n and ln[j + 1] in ('"', "\\", "$", "`"):
+                        delim_chars.append(ln[j + 1])
+                        j += 2
+                        continue
+                    delim_chars.append(c)
+                    j += 1
+                    continue
+                if c in (" ", "\t", "\r", ";", "&", "|", "(", ")", "<", ">"):
+                    break
+                if c in ("'", '"'):
+                    was_quoted = True
+                    dq = c
+                    j += 1
+                    continue
+                if c == "\\" and j + 1 < n:
+                    was_quoted = True
+                    delim_chars.append(ln[j + 1])
+                    j += 2
+                    continue
+                delim_chars.append(c)
+                j += 1
+            if delim_chars and dq == "":
+                heredocs.append((strip_tabs, "".join(delim_chars), was_quoted))
+            i = j
+            continue
+        i += 1
+    return heredocs
+
+
+def _find_unquoted_bash_heredocs(ln: str) -> List[Tuple[bool, str]]:
+    return [(st, dl) for st, dl, _ in _find_unquoted_bash_heredocs_ex(ln)]
+
+
+def _detect_noncanonical_builtin_var_mutation(script_text: str, var_name: str) -> Optional[str]:
+    """Detect export/declare/typeset/readonly/local/eval/let/unset/printf/read mutations of var_name even when quoted."""
+    folded = _fold_bash_continuations_and_strip_comments(script_text)
+    s, _ = _strip_bash_heredoc_bodies_with_subscripts(folded)
+    cmds: List[List[Tuple[str, str, bool]]] = []
+    cur: List[Tuple[str, str, bool]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch in ("\n", ";", "(", ")"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 1
+            continue
+        if ch == "|":
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 2 if (i + 1 < n and s[i + 1] in ("|", "&")) else 1
+            continue
+        if ch == "&" and not (i + 1 < n and s[i + 1] == ">"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 2 if (i + 1 < n and s[i + 1] == "&") else 1
+            continue
+        m_red = _BASH_REDIR_OP_RE.match(s[i:])
+        if m_red:
+            i += m_red.end()
+            while i < n and s[i] in (" ", "\t"):
+                i += 1
+            if i < n and s[i] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+                i, _, _ = _consume_shell_word_span(s, i)
+            continue
+        next_i, w_txt, had_q = _consume_shell_word_span(s, i)
+        if next_i <= i:
+            i += 1
+            continue
+        cur.append((w_txt, s[i:next_i], had_q))
+        i = next_i
+    if cur:
+        cmds.append(cur)
+
+    kw_skip = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}"}
+    decl_builtins = {"export", "declare", "typeset", "readonly", "local"}
+    var_idx_re = re.compile(r"^" + re.escape(var_name) + r"(?:\[.*\])?(?:\+?=|$)")
+    for c_words in cmds:
+        idx = 0
+        while idx < len(c_words):
+            w_txt, raw_w, had_q = c_words[idx]
+            if not had_q and w_txt in kw_skip:
+                idx += 1
+                continue
+            if _BASH_UNQUOTED_ASSIGN_PREFIX_RE.match(raw_w):
+                idx += 1
+                continue
+            bname = pathlib.Path(w_txt).name
+            if bname in ("builtin", "command"):
+                idx += 1
+                while idx < len(c_words) and c_words[idx][0].startswith("-") and c_words[idx][0] != "--":
+                    if "v" in c_words[idx][0][1:] or "V" in c_words[idx][0][1:]:
+                        idx = len(c_words)
+                        break
+                    idx += 1
+                if idx < len(c_words) and c_words[idx][0] == "--":
+                    idx += 1
+                continue
+            break
+        if idx >= len(c_words):
+            continue
+        cmd_name = pathlib.Path(c_words[idx][0]).name
+        args_w = [x[0] for x in c_words[idx + 1 :]]
+        if cmd_name in decl_builtins:
+            for aw in args_w:
+                if var_idx_re.match(aw):
+                    return f"Non-canonical {cmd_name} mutation of {var_name} detected"
+        elif cmd_name in ("eval", "let"):
+            joined_a = " ".join(args_w)
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"(?![A-Za-z0-9_])", joined_a):
+                return f"Non-canonical {cmd_name} mutation of {var_name} detected"
+        elif cmd_name == "unset":
+            for aw in args_w:
+                if aw == var_name or aw.startswith(var_name + "["):
+                    return f"Non-canonical unset of {var_name} detected"
+        elif cmd_name == "printf":
+            for ai, aw in enumerate(args_w):
+                if aw == "--":
+                    break
+                if aw == "-v" and ai + 1 < len(args_w) and (
+                    args_w[ai + 1] == var_name or args_w[ai + 1].startswith(var_name + "[")
+                ):
+                    return f"Non-canonical indirect assignment to {var_name} detected"
+                if aw.startswith("-") and not aw.startswith("--") and "v" in aw[1:]:
+                    v_pos = aw.find("v", 1)
+                    attached = aw[v_pos + 1 :]
+                    if attached:
+                        if attached == var_name or attached.startswith(var_name + "["):
+                            return f"Non-canonical indirect assignment to {var_name} detected"
+                    elif ai + 1 < len(args_w) and (
+                        args_w[ai + 1] == var_name or args_w[ai + 1].startswith(var_name + "[")
+                    ):
+                        return f"Non-canonical indirect assignment to {var_name} detected"
+        elif cmd_name in ("read", "mapfile", "readarray"):
+            for aw in args_w:
+                if aw == var_name or aw.startswith(var_name + "["):
+                    return f"Non-canonical indirect assignment to {var_name} detected"
+    return None
+
+
+def _fold_bash_logical_lines_preserving_heredocs(script_text: str) -> List[Tuple[str, bool]]:
+    """Join Bash backslash-newline continuations outside single quotes and heredoc bodies, returning `(logical_line, had_continuation)`."""
+    raw_lines = script_text.split("\n")
+    logical_out: List[Tuple[str, bool]] = []
+    in_q = ""
+    hd_q: List[Tuple[bool, str]] = []
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        ln = raw_lines[idx]
+        if hd_q:
+            strip_t, h_delim = hd_q[0]
+            chk = ln.lstrip("\t") if strip_t else ln
+            if chk.rstrip("\r") == h_delim:
+                hd_q.pop(0)
+            logical_out.append((ln, False))
+            idx += 1
+            continue
+        buf: List[str] = []
+        had_cont = False
+        was_in_q = bool(in_q)
+        while True:
+            cur_ln = raw_lines[idx]
+            i = 0
+            n = len(cur_ln)
+            cont_here = False
+            while i < n:
+                ch = cur_ln[i]
+                if in_q == "'":
+                    if ch == "'":
+                        in_q = ""
+                    i += 1
+                    continue
+                if in_q == '"':
+                    if ch == "\\":
+                        if i + 1 == n and idx + 1 < total:
+                            buf.append(cur_ln[:i])
+                            cont_here = True
+                            break
+                        if i + 2 == n and cur_ln[i + 1] == "\r" and idx + 1 < total:
+                            buf.append(cur_ln[:i])
+                            cont_here = True
+                            break
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_q = ""
+                    i += 1
+                    continue
+                if ch == "#" and (i == 0 or cur_ln[i - 1] in (" ", "\t", ";", "&", "|", "(", ")")):
+                    break
+                if ch == "\\":
+                    if i + 1 == n and idx + 1 < total:
+                        buf.append(cur_ln[:i])
+                        cont_here = True
+                        break
+                    if i + 2 == n and cur_ln[i + 1] == "\r" and idx + 1 < total:
+                        buf.append(cur_ln[:i])
+                        cont_here = True
+                        break
+                    i += 2
+                    continue
+                if ch in ("'", '"'):
+                    in_q = ch
+                i += 1
+            if cont_here:
+                had_cont = True
+                idx += 1
+                continue
+            buf.append(cur_ln)
+            break
+        full_ln = "".join(buf)
+        if not was_in_q and in_q == "":
+            hd_q.extend(_find_unquoted_bash_heredocs(full_ln))
+        logical_out.append((full_ln, had_cont))
+        idx += 1
+    return logical_out
+
+
+def inspect_bash_var_assignments(
+    script_text: str,
+    var_name: str,
+    allow_empty: bool = False,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if "\x00" in script_text:
+        return None, None, f"Embedded NUL byte in script affecting {var_name}"
+    any_assign_re = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"\+?=")
+    idx_assign_re = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"\[[^\n\r]*\]\+?=")
+    unset_re = re.compile(r"(?:^|[;&|()\s])unset[ \t]+[^;&|\n\r]*\b" + re.escape(var_name) + r"\b")
+    printf_v_re = re.compile(r"(?:^|[;&|()\s])printf[ \t]+[^;&|\n\r]*-v[ \t]*" + re.escape(var_name) + r"(?:\[|\b)")
+    read_var_re = re.compile(r"(?:^|[;&|()\s])(?:read|mapfile|readarray)[ \t]+(?:-[A-Za-z0-9]+[ \t]+)*" + re.escape(var_name) + r"(?:\[|$|[ \t;&|)])")
+    placeholder_re = re.compile(
+        r"^" + re.escape(var_name) + r'="<Initializer Agent [^"\n\r]*>"(?:[ \t]+#[^\n\r]*)?[ \t]*$'
+    )
+    cand_lines: List[str] = []
+    in_quote = ""
+    heredoc_queue: List[Tuple[bool, str]] = []
+
+    for ln, had_cont in _fold_bash_logical_lines_preserving_heredocs(script_text):
+        if heredoc_queue:
+            strip_t, h_delim = heredoc_queue[0]
+            chk = ln.lstrip("\t") if strip_t else ln
+            if chk.rstrip("\r") == h_delim:
+                heredoc_queue.pop(0)
+            continue
+        was_in_quote = bool(in_quote)
+        masked, in_quote, saw_param_assign = _mask_bash_quotes_and_comments_line(ln, in_quote, var_name)
+        if saw_param_assign:
+            return None, None, f"Non-canonical parameter default mutation of {var_name} detected"
+        if not was_in_quote and in_quote == "":
+            heredoc_queue.extend(_find_unquoted_bash_heredocs(ln))
+        if idx_assign_re.search(masked):
+            return None, None, f"Non-canonical indexed assignment to {var_name} detected"
+        if unset_re.search(masked):
+            return None, None, f"Non-canonical unset of {var_name} detected"
+        if printf_v_re.search(masked) or read_var_re.search(masked):
+            return None, None, f"Non-canonical indirect assignment to {var_name} detected"
+        assign_hits = list(any_assign_re.finditer(masked))
+        if assign_hits:
+            if had_cont or len(assign_hits) > 1 or was_in_quote or in_quote != "":
+                return None, None, f"{var_name} assignment could not be parsed canonically"
+            cand_lines.append(ln)
+
+    if heredoc_queue:
+        return None, None, f"Unclosed heredoc ({heredoc_queue[0][1]!r}) in script affecting {var_name}"
+    if in_quote != "":
+        return None, None, f"Unclosed quote in script affecting {var_name}"
+    builtin_mut_err = _detect_noncanonical_builtin_var_mutation(script_text, var_name)
+    if builtin_mut_err is not None:
+        return None, None, builtin_mut_err
+
+    if not cand_lines:
+        return None, None, None
+    if len(cand_lines) == 1 and placeholder_re.match(cand_lines[0]):
+        return None, None, None
+    if len(cand_lines) > 1:
+        return None, None, f"Ambiguous multiple {var_name}=... assignments ({len(cand_lines)} found)"
+    ln = cand_lines[0]
+    if "\r" in ln:
+        return None, None, f"{var_name} assignment contains CR/CRLF byte and could not be parsed canonically"
     pat = re.compile(
         r"^("
         + re.escape(var_name)
-        + r"""=(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s"'#]*)))(?:[ \t]+#[^\n]*)?[ \t]*$""",
-        re.M,
+        + r"""=(?:"((?:\\[^\n\r]|[^"\\\n\r])*)"|'([^'\n\r]*)'|([^\s"'#;|&()<>]*)))(?:[ \t]+#[^\n\r]*)?[ \t]*$"""
     )
-    m = pat.search(script_text)
+    m = pat.match(ln)
     if not m:
-        return None, None
+        return None, None, f"{var_name} assignment could not be parsed canonically"
     raw_assign = m.group(1)
     if m.group(2) is not None:
         val = unescape_bash_double_quoted(m.group(2))
@@ -299,9 +1380,3191 @@ def extract_bash_assignment(script_text: str, var_name: str) -> Tuple[Optional[s
         val = m.group(3)
     else:
         val = m.group(4) or ""
-    if "<Initializer Agent" in val:
-        return None, None
-    return raw_assign, val
+    if allow_empty:
+        if val != "" and val.strip() == "":
+            return None, None, f"Existing {var_name} cannot be whitespace-only"
+    elif val.strip() == "":
+        return None, None, f"Existing {var_name} is empty"
+    return raw_assign, val, None
+
+
+_YAML_DBL_ESCAPE_MAP: Dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+
+def _unescape_yaml_double_quoted_inner(inner: str) -> Optional[str]:
+    out: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = inner[i + 1]
+            if nxt == "\n":
+                i += 2
+                while i < n and inner[i] in (" ", "\t"):
+                    i += 1
+                continue
+            if nxt == "\r":
+                i += 3 if (i + 2 < n and inner[i + 2] == "\n") else 2
+                while i < n and inner[i] in (" ", "\t"):
+                    i += 1
+                continue
+            if nxt in _YAML_DBL_ESCAPE_MAP:
+                out.append(_YAML_DBL_ESCAPE_MAP[nxt])
+                i += 2
+                continue
+            if nxt in ("x", "u", "U"):
+                hlen = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                hstr = inner[i + 2 : i + 2 + hlen]
+                if len(hstr) != hlen or not re.fullmatch(r"[0-9A-Fa-f]+", hstr):
+                    return None
+                cp = int(hstr, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    return None
+                out.append(chr(cp))
+                i += 2 + hlen
+                continue
+            return None
+        if ch == "\n":
+            j = i + 1
+            empty_breaks = 0
+            while j < n:
+                while j < n and inner[j] in (" ", "\t"):
+                    j += 1
+                if j < n and inner[j] == "\n":
+                    empty_breaks += 1
+                    j += 1
+                else:
+                    break
+            while out and out[-1] in (" ", "\t"):
+                out.pop()
+            out.append("\n" * empty_breaks if empty_breaks > 0 else " ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _fold_yaml_multiline_flow_text(lines_seg: List[str]) -> str:
+    if not lines_seg:
+        return ""
+    out: List[str] = [lines_seg[0].rstrip(" \t")]
+    empty_run = 0
+    for seg in lines_seg[1:]:
+        st = seg.strip(" \t")
+        if st == "":
+            empty_run += 1
+        else:
+            out.append(("\n" * empty_run if empty_run > 0 else " ") + st)
+            empty_run = 0
+    return "".join(out)
+
+
+def _strip_yaml_line_comment(raw_line: str) -> str:
+    q = ""
+    in_plain = False
+    i = 0
+    n = len(raw_line)
+    while i < n:
+        ch = raw_line[i]
+        if q:
+            if q == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if q == "'" and ch == "'" and i + 1 < n and raw_line[i + 1] == "'":
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+                in_plain = False
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or raw_line[i - 1] in (" ", "\t")):
+            return raw_line[:i].rstrip()
+        if ch in (" ", "\t", "\r", "\n"):
+            i += 1
+            continue
+        if ch in ('"', "'") and not in_plain:
+            q = ch
+            i += 1
+            continue
+        if ch in (",", "[", "]", "{", "}"):
+            in_plain = False
+            i += 1
+            continue
+        if ch in ("-", "?") and not in_plain and (i + 1 >= n or raw_line[i + 1] in (" ", "\t", "\r", "\n")):
+            i += 1
+            continue
+        if ch == ":" and (not in_plain or i + 1 >= n or raw_line[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+            in_plain = False
+            i += 1
+            continue
+        in_plain = True
+        i += 1
+    return raw_line.rstrip()
+
+
+def _strip_yaml_inline_comment_and_quotes(raw_val: str) -> str:
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        i = 1
+        inner_chars: List[str] = []
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s):
+                inner_chars.append(s[i])
+                inner_chars.append(s[i + 1])
+                i += 2
+                continue
+            if s[i] == q:
+                if q == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    inner_chars.append("'")
+                    i += 2
+                    continue
+                tail = s[i + 1 :].strip()
+                if tail and not tail.startswith("#"):
+                    return ""
+                raw_inner = "".join(inner_chars)
+                if q == '"':
+                    dec = _unescape_yaml_double_quoted_inner(raw_inner)
+                    return dec.strip() if dec is not None else ""
+                lines_sq = raw_inner.split("\n")
+                return _fold_yaml_multiline_flow_text(lines_sq).strip()
+            inner_chars.append(s[i])
+            i += 1
+        return ""
+    s = _fold_yaml_multiline_flow_text([_strip_yaml_line_comment(ln_s) for ln_s in s.split("\n")]).strip()
+    return s
+
+
+def _yaml_line_indent(raw_ln: str) -> int:
+    return len(raw_ln[: len(raw_ln) - len(raw_ln.lstrip())].expandtabs(2))
+
+
+def _consume_yaml_scalar(
+    raw_lines: List[str],
+    start_idx: int,
+    parent_ind: int,
+    first_rest_raw: str,
+) -> Tuple[str, int]:
+    """Consume a YAML scalar (block |/>, quoted '...' / \"...\" single or multiline, wrapped next-line, or multiline plain)."""
+    n = len(raw_lines)
+    first_no_cmt = _strip_yaml_line_comment(first_rest_raw).strip()
+
+    if first_no_cmt == "":
+        j = start_idx + 1
+        while j < n:
+            rln = raw_lines[j]
+            if not rln.strip() or rln.lstrip().startswith("#"):
+                j += 1
+                continue
+            j_ind = _yaml_line_indent(rln)
+            if j_ind <= parent_ind:
+                return "", j
+            j_str = rln.strip()
+            if j_str.startswith(("[", "{")) or j_str == "-" or j_str.startswith(("- ", "-\t")):
+                return "", j
+            if re.match(r"""^(?:'[^']+'|"[^"]+"|[A-Za-z0-9_.-]+)\s*:(?:\s|$)""", _strip_yaml_line_comment(j_str)):
+                return "", j
+            return _consume_yaml_scalar(raw_lines, j, parent_ind, j_str)
+        return "", n
+
+    m_blk = re.match(r"^([|>])([+-]?|[1-9][+-]?|[+-][1-9])(?:\s+#.*)?$", first_rest_raw.strip())
+    if m_blk:
+        style = m_blk.group(1)
+        mods = m_blk.group(2)
+        chomp = "+" if "+" in mods else ("-" if "-" in mods else "")
+        exp_digits = [c for c in mods if c.isdigit()]
+        explicit_ind = (parent_ind + int(exp_digits[0])) if exp_digits else None
+        blk_lines: List[str] = []
+        j = start_idx + 1
+        content_ind: Optional[int] = explicit_ind
+        while j < n:
+            rln = raw_lines[j]
+            exp_rln = rln.expandtabs(2)
+            if exp_rln.strip() == "":
+                blk_lines.append(exp_rln)
+                j += 1
+                continue
+            l_ind = len(exp_rln) - len(exp_rln.lstrip(" "))
+            if l_ind <= parent_ind:
+                break
+            if content_ind is None:
+                content_ind = l_ind
+            if l_ind < content_ind:
+                break
+            blk_lines.append(exp_rln)
+            j += 1
+        if content_ind is None:
+            return "", j
+        stripped_blk = [ln[content_ind:] if len(ln) >= content_ind else "" for ln in blk_lines]
+        trail_empty = 0
+        while stripped_blk and stripped_blk[-1] == "":
+            stripped_blk.pop()
+            trail_empty += 1
+        if style == "|":
+            body = "\n".join(stripped_blk)
+        else:
+            folded_parts: List[str] = []
+            idx_b = 0
+            while idx_b < len(stripped_blk):
+                cur_b = stripped_blk[idx_b]
+                if cur_b == "" or cur_b.startswith((" ", "\t")):
+                    folded_parts.append(cur_b)
+                    idx_b += 1
+                    continue
+                para = [cur_b]
+                idx_b += 1
+                while idx_b < len(stripped_blk) and stripped_blk[idx_b] != "" and not stripped_blk[idx_b].startswith((" ", "\t")):
+                    para.append(stripped_blk[idx_b])
+                    idx_b += 1
+                folded_parts.append(" ".join(para))
+            body = "\n".join(folded_parts)
+        if not body and trail_empty == 0:
+            return "", j
+        if chomp == "-":
+            return body, j
+        if chomp == "+":
+            return body + ("\n" * (1 + trail_empty)), j
+        return (body + "\n") if body else "", j
+
+    s_lead = first_rest_raw.lstrip()
+    if s_lead and s_lead[0] in ('"', "'"):
+        q = s_lead[0]
+        acc = s_lead[1:]
+        j = start_idx
+        while True:
+            i = 0
+            while i < len(acc):
+                if q == '"' and acc[i] == "\\" and i + 1 < len(acc):
+                    i += 2
+                    continue
+                if acc[i] == q:
+                    if q == "'" and i + 1 < len(acc) and acc[i + 1] == "'":
+                        i += 2
+                        continue
+                    tail = acc[i + 1 :].strip()
+                    if tail and not tail.startswith("#"):
+                        return "", j + 1
+                    raw_inner = acc[:i]
+                    if q == '"':
+                        dec = _unescape_yaml_double_quoted_inner(raw_inner)
+                        return (dec if dec is not None else ""), j + 1
+                    raw_sq = raw_inner.replace("''", "'")
+                    return _fold_yaml_multiline_flow_text(raw_sq.split("\n")), j + 1
+                i += 1
+            if q == '"' and acc.endswith("\\"):
+                pass
+            j += 1
+            if j >= n:
+                return "", n
+            nxt_raw = raw_lines[j]
+            if nxt_raw.strip() != "" and _yaml_line_indent(nxt_raw) <= parent_ind:
+                return "", j
+            acc += "\n" + nxt_raw
+
+    if first_no_cmt in ("~", "null"):
+        return "", start_idx + 1
+
+    plain_parts: List[str] = [first_no_cmt]
+    j = start_idx + 1
+    while j < n:
+        rln = raw_lines[j]
+        if rln.lstrip().startswith("#"):
+            j += 1
+            continue
+        if rln.strip() == "":
+            peek = j + 1
+            while peek < n and (raw_lines[peek].strip() == "" or raw_lines[peek].lstrip().startswith("#")):
+                peek += 1
+            if peek >= n or _yaml_line_indent(raw_lines[peek]) <= parent_ind:
+                break
+            pk_clean = _strip_yaml_line_comment(raw_lines[peek]).strip()
+            if pk_clean == "-" or pk_clean.startswith(("- ", "-\t")) or re.match(
+                r"""^(?:'[^']+'|"[^"]+"|[A-Za-z0-9_.-]+)\s*:(?:\s|$)""", pk_clean
+            ):
+                break
+            plain_parts.append("")
+            j += 1
+            continue
+        if _yaml_line_indent(rln) <= parent_ind:
+            break
+        cln = _strip_yaml_line_comment(rln).strip()
+        if not cln:
+            j += 1
+            continue
+        if cln == "-" or cln.startswith(("- ", "-\t")) or re.match(
+            r"""^(?:'[^']+'|"[^"]+"|[A-Za-z0-9_.-]+)\s*:(?:\s|$)""", cln
+        ):
+            break
+        plain_parts.append(cln)
+        j += 1
+    return _fold_yaml_multiline_flow_text(plain_parts).strip(), j
+
+
+def _split_yaml_top_level(inner: str, sep: str = ",") -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    q = ""
+    in_plain = False
+    b_depth = 0
+    c_depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if q:
+            if q == '"' and ch == "\\" and i + 1 < n:
+                cur.append(ch)
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if q == "'" and ch == "'" and i + 1 < n and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+                in_plain = False
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == sep and b_depth == 0 and c_depth == 0 and (
+            sep != ":" or not in_plain or i + 1 >= n or inner[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")
+        ):
+            parts.append("".join(cur))
+            cur = []
+            in_plain = False
+            i += 1
+            continue
+        if ch in ('"', "'") and not in_plain:
+            q = ch
+            cur.append(ch)
+        elif ch == "[":
+            b_depth += 1
+            in_plain = False
+            cur.append(ch)
+        elif ch == "]":
+            b_depth -= 1
+            in_plain = False
+            cur.append(ch)
+        elif ch == "{":
+            c_depth += 1
+            in_plain = False
+            cur.append(ch)
+        elif ch == "}":
+            c_depth -= 1
+            in_plain = False
+            cur.append(ch)
+        elif ch == ",":
+            in_plain = False
+            cur.append(ch)
+        elif ch == ":" and (not in_plain or i + 1 >= n or inner[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+            in_plain = False
+            cur.append(ch)
+        else:
+            if ch not in (" ", "\t", "\r", "\n"):
+                in_plain = True
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _strip_yaml_node_props(raw_val: str) -> Tuple[Optional[str], str]:
+    """Strip leading YAML 1.2 node properties (`&anchor` and `!<tag>`) from a value expression."""
+    s = raw_val.lstrip()
+    anchor_name: Optional[str] = None
+    for _ in range(2):
+        if s.startswith("&"):
+            m_a = re.match(r"^&([^\s,\[\]\{\}]+)(?:[ \t]+(.*))?$", s, flags=re.S)
+            if not m_a:
+                break
+            anchor_name = m_a.group(1)
+            s = (m_a.group(2) or "").lstrip()
+        elif s.startswith("!") and not s.startswith("!="):
+            m_t = re.match(r"^!(?:![A-Za-z0-9_-]+|<[^>]+>|[A-Za-z0-9_.-]*)(?:[ \t]+(.*))?$", s, flags=re.S)
+            if not m_t:
+                break
+            s = (m_t.group(1) or "").lstrip()
+        else:
+            break
+    return anchor_name, s
+
+
+def _extract_yaml_alias_name(raw_val: str) -> Optional[str]:
+    s = _strip_yaml_line_comment(raw_val).strip()
+    if s.startswith("*"):
+        m_al = re.match(r"^\*([^\s,\[\]\{\}#]+)$", s)
+        if m_al:
+            return m_al.group(1)
+    return None
+
+
+def _split_yaml_flow_seq(inner: str, anchors: Optional[Dict[str, object]] = None) -> List[str]:
+    items: List[str] = []
+    for raw_part in _split_yaml_top_level(inner, ","):
+        p_strip = raw_part.strip()
+        if not p_strip:
+            continue
+        al_nm = _extract_yaml_alias_name(p_strip)
+        if al_nm and anchors is not None and al_nm in anchors:
+            av = anchors[al_nm]
+            if isinstance(av, list):
+                items.extend(str(x) for x in av if str(x))
+                continue
+            if isinstance(av, str) and av:
+                items.append(av)
+                continue
+        anch_nm, rest_part = _strip_yaml_node_props(p_strip)
+        tok = _strip_yaml_inline_comment_and_quotes(rest_part)
+        if anch_nm and anchors is not None and tok:
+            anchors[anch_nm] = tok
+        if tok:
+            items.append(tok)
+    return items
+
+
+def _consume_balanced_yaml_flow(
+    lines: List[str],
+    start_idx: int,
+    first_rest: str,
+    open_ch: str,
+    close_ch: str,
+) -> Tuple[Optional[str], int]:
+    buf: List[str] = []
+    q = ""
+    in_plain = False
+    depth = 0
+    started = False
+    idx = start_idx
+    n = len(lines)
+    while idx < n:
+        seg = first_rest if idx == start_idx else lines[idx]
+        i = 0
+        while i < len(seg):
+            ch = seg[i]
+            if q:
+                if q == '"' and ch == "\\" and i + 1 < len(seg):
+                    buf.append(ch)
+                    buf.append(seg[i + 1])
+                    i += 2
+                    continue
+                if q == "'" and ch == "'" and i + 1 < len(seg) and seg[i + 1] == "'":
+                    buf.append("''")
+                    i += 2
+                    continue
+                if ch == q:
+                    q = ""
+                    in_plain = False
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or seg[i - 1] in (" ", "\t")):
+                break
+            if ch in ('"', "'") and not in_plain:
+                q = ch
+                if started:
+                    buf.append(ch)
+            elif ch == open_ch:
+                depth += 1
+                started = True
+                in_plain = False
+                if depth > 1:
+                    buf.append(ch)
+            elif ch == close_ch:
+                depth -= 1
+                in_plain = False
+                if depth < 0:
+                    return None, n
+                if depth == 0 and started:
+                    trailing = _strip_yaml_line_comment(seg[i + 1 :]).strip()
+                    if trailing:
+                        return None, n
+                    return "".join(buf), idx + 1
+                buf.append(ch)
+            elif ch in (",", "[", "]", "{", "}"):
+                in_plain = False
+                if started:
+                    buf.append(ch)
+            elif ch == ":" and (not in_plain or i + 1 >= len(seg) or seg[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+                in_plain = False
+                if started:
+                    buf.append(ch)
+            else:
+                if ch not in (" ", "\t", "\r", "\n"):
+                    in_plain = True
+                if started:
+                    buf.append(ch)
+            i += 1
+        if started:
+            buf.append("\n")
+        idx += 1
+    return None, n
+
+
+def _parse_yaml_flow_map_entries(flow_inner: str) -> Optional[List[Tuple[str, str]]]:
+    entries: List[Tuple[str, str]] = []
+    for entry in _split_yaml_top_level(flow_inner, ","):
+        s = _strip_yaml_line_comment(entry).strip()
+        if not s:
+            continue
+        parts = _split_yaml_top_level(s, ":")
+        if len(parts) < 2:
+            _, s_clean = _strip_yaml_node_props(s)
+            key = _strip_yaml_inline_comment_and_quotes(s_clean)
+            if not key or any(c in key for c in ("{", "}", "[", "]")):
+                return None
+            entries.append((key, "~"))
+            continue
+        raw_k = parts[0].strip()
+        val_raw = ":".join(parts[1:]).strip()
+        _, raw_k_clean = _strip_yaml_node_props(raw_k)
+        key = _strip_yaml_inline_comment_and_quotes(raw_k_clean)
+        if not key:
+            return None
+        entries.append((key, val_raw))
+    return entries
+
+
+def _parse_flow_map_push_filters(
+    flow_inner: str,
+    anchors: Optional[Dict[str, object]] = None,
+) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
+    saw_tags = False
+    saw_ignore = False
+    saw_branches = False
+    tag_pats: List[str] = []
+    ignore_pats: List[str] = []
+    parsed_entries = _parse_yaml_flow_map_entries(flow_inner)
+    if parsed_entries is None:
+        return False, False, False, False, [], []
+    for key, val_raw_orig in parsed_entries:
+        if key == "<<":
+            al_m = _extract_yaml_alias_name(val_raw_orig)
+            if al_m and anchors and isinstance(anchors.get(al_m), dict):
+                for mk, mv in anchors[al_m].items():  # type: ignore[union-attr]
+                    if mk in ("branches", "branches-ignore"):
+                        saw_branches = True
+                    elif mk == "tags" and isinstance(mv, list):
+                        saw_tags = True
+                        tag_pats.extend(str(x) for x in mv)
+                    elif mk == "tags-ignore" and isinstance(mv, list):
+                        saw_ignore = True
+                        ignore_pats.extend(str(x) for x in mv)
+            continue
+        if key in ("branches", "branches-ignore"):
+            saw_branches = True
+            continue
+        if key not in ("tags", "tags-ignore"):
+            continue
+        if key == "tags":
+            saw_tags = True
+            dest = tag_pats
+        else:
+            saw_ignore = True
+            dest = ignore_pats
+        al_nm = _extract_yaml_alias_name(val_raw_orig)
+        if al_nm and anchors is not None and al_nm in anchors:
+            av = anchors[al_nm]
+            if isinstance(av, list):
+                dest.extend(str(x) for x in av if str(x))
+                continue
+            if isinstance(av, str) and av:
+                dest.append(av)
+                continue
+        anch_nm, val_raw = _strip_yaml_node_props(val_raw_orig)
+        if val_raw.startswith("["):
+            inner_seq, _ = _consume_balanced_yaml_flow([val_raw], 0, val_raw, "[", "]")
+            if inner_seq is None:
+                return False, False, False, False, [], []
+            seq_vals = _split_yaml_flow_seq(inner_seq, anchors)
+            if anch_nm and anchors is not None:
+                anchors[anch_nm] = list(seq_vals)
+            dest.extend(seq_vals)
+        elif val_raw and val_raw not in ("~", "null"):
+            tok = _strip_yaml_inline_comment_and_quotes(val_raw)
+            if anch_nm and anchors is not None and tok:
+                anchors[anch_nm] = tok
+            if tok:
+                dest.append(tok)
+    if saw_tags and saw_ignore:
+        return False, False, False, False, [], []
+    if saw_tags or saw_ignore:
+        return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+    if saw_branches:
+        return False, False, False, False, [], []
+    return True, True, False, False, [], []
+
+
+def _parse_on_flow_map(
+    on_inner: str,
+    anchors: Optional[Dict[str, object]] = None,
+) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
+    parsed_entries = _parse_yaml_flow_map_entries(on_inner)
+    if parsed_entries is None:
+        return False, False, False, False, [], []
+    for key, p_val_orig in parsed_entries:
+        if key == "push":
+            al_nm = _extract_yaml_alias_name(p_val_orig)
+            if al_nm and anchors is not None and al_nm in anchors:
+                av = anchors[al_nm]
+                if av in ("", "~", "null"):
+                    return True, True, False, False, [], []
+                if isinstance(av, str) and av.startswith("{"):
+                    p_inner, _ = _consume_balanced_yaml_flow([av], 0, av, "{", "}")
+                    return _parse_flow_map_push_filters(p_inner, anchors) if p_inner is not None else (False, False, False, False, [], [])
+            _, p_val = _strip_yaml_node_props(p_val_orig)
+            if p_val in ("", "~", "null"):
+                return True, True, False, False, [], []
+            if p_val.startswith("{"):
+                p_inner, _ = _consume_balanced_yaml_flow([p_val], 0, p_val, "{", "}")
+                if p_inner is None:
+                    return False, False, False, False, [], []
+                return _parse_flow_map_push_filters(p_inner, anchors)
+            return False, False, False, False, [], []
+    return False, False, False, False, [], []
+
+
+def _match_yaml_key_line(clean_str: str) -> Optional[Tuple[str, str]]:
+    s = clean_str.strip()
+    if not s or s == "-" or s.startswith(("- ", "-\t", "{", "[")):
+        return None
+    if s[0] in ('"', "'"):
+        q = s[0]
+        i = 1
+        while i < len(s):
+            if q == '"' and s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if s[i] == q:
+                if q == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                after_q = s[i + 1 :].lstrip()
+                if not after_q.startswith(":"):
+                    return None
+                rest = after_q[1:]
+                if rest and not rest[0].isspace():
+                    return None
+                key = _strip_yaml_inline_comment_and_quotes(s[: i + 1])
+                return (key, rest.strip()) if key else None
+            i += 1
+        return None
+    m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?:\s+(.*))?$", s)
+    if not m:
+        return None
+    return m.group(1), (m.group(2) or "").strip()
+
+
+def _raw_after_colon_without_props(raw_line: str, fallback_clean: str) -> str:
+    if ":" not in raw_line:
+        _, s = _strip_yaml_node_props(fallback_clean)
+        return s
+    q = ""
+    for ci, ch in enumerate(raw_line):
+        if q:
+            if q == '"' and ch == "\\":
+                continue
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            continue
+        if ch == ":" and (ci + 1 >= len(raw_line) or raw_line[ci + 1].isspace()):
+            after_c = raw_line[ci + 1 :].strip()
+            _, stripped_p = _strip_yaml_node_props(after_c)
+            return stripped_p
+    _, s = _strip_yaml_node_props(fallback_clean)
+    return s
+
+
+def _collect_yaml_anchors(raw_lines: List[str]) -> Dict[str, object]:
+    """Collect YAML anchors (`&name`) for scalars, flow sequences/mappings, and block sequences/mappings outside block scalars."""
+    anchors: Dict[str, object] = {}
+    n = len(raw_lines)
+    idx = 0
+    while idx < n:
+        rln = raw_lines[idx]
+        if not rln.strip() or rln.lstrip().startswith("#"):
+            idx += 1
+            continue
+        ind = _yaml_line_indent(rln)
+        cln = _strip_yaml_line_comment(rln).strip()
+        if not cln:
+            idx += 1
+            continue
+        val_part = ""
+        raw_val_part = ""
+        kv = _match_yaml_key_line(cln)
+        if kv:
+            val_part = kv[1]
+            if ":" in rln:
+                raw_val_part = rln.split(":", 1)[1].strip()
+        elif cln == "-" or cln.startswith(("- ", "-\t")):
+            val_part = cln[1:].strip()
+            raw_val_part = rln.lstrip()[1:].strip()
+        else:
+            val_part = cln
+            raw_val_part = rln.strip()
+
+        if val_part and (val_part.startswith(("|", ">")) or re.match(r"^[&!][^\s]+[ \t]+[|>]", val_part)):
+            anch_b, after_p = _strip_yaml_node_props(val_part)
+            if after_p.startswith(("|", ">")):
+                _, raw_after_p = _strip_yaml_node_props(raw_val_part)
+                sc_val, next_i = _consume_yaml_scalar(raw_lines, idx, ind, raw_after_p)
+                if anch_b:
+                    anchors[anch_b] = sc_val
+                idx = max(idx + 1, next_i)
+                continue
+
+        anch_nm, rest_clean = _strip_yaml_node_props(val_part)
+        if not anch_nm:
+            idx += 1
+            continue
+        if rest_clean.startswith("["):
+            seq_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, rest_clean, "[", "]")
+            if seq_in is not None:
+                anchors[anch_nm] = _split_yaml_flow_seq(seq_in, anchors)
+                idx = max(idx + 1, next_i)
+                continue
+        elif rest_clean.startswith("{"):
+            fl_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, rest_clean, "{", "}")
+            if fl_in is not None:
+                mp: Dict[str, object] = {}
+                for ek, ev in _parse_yaml_flow_map_entries(fl_in) or []:
+                    _, ev_c = _strip_yaml_node_props(ev)
+                    if ev_c.startswith("["):
+                        si, _ = _consume_balanced_yaml_flow([ev_c], 0, ev_c, "[", "]")
+                        mp[ek] = _split_yaml_flow_seq(si, anchors) if si is not None else []
+                    else:
+                        mp[ek] = "" if ev_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(ev_c)
+                anchors[anch_nm] = mp
+                idx = max(idx + 1, next_i)
+                continue
+        elif rest_clean:
+            _, raw_after_p = _strip_yaml_node_props(raw_val_part)
+            sc_v, next_i = _consume_yaml_scalar(raw_lines, idx, ind, raw_after_p)
+            anchors[anch_nm] = sc_v.strip()
+            idx = max(idx + 1, next_i)
+            continue
+        else:
+            pk = idx + 1
+            while pk < n and (not raw_lines[pk].strip() or raw_lines[pk].lstrip().startswith("#")):
+                pk += 1
+            if pk < n:
+                pk_raw = raw_lines[pk]
+                pk_ind = _yaml_line_indent(pk_raw)
+                pk_clean = _strip_yaml_line_comment(pk_raw).strip()
+                if pk_ind > ind or (pk_ind == ind and (pk_clean == "-" or pk_clean.startswith(("- ", "-\t"))) and kv is not None):
+                    if pk_clean.startswith("["):
+                        seq_in, next_i = _consume_balanced_yaml_flow(raw_lines, pk, pk_clean, "[", "]")
+                        if seq_in is not None:
+                            anchors[anch_nm] = _split_yaml_flow_seq(seq_in, anchors)
+                            idx = max(pk + 1, next_i)
+                            continue
+                    if pk_clean.startswith("{"):
+                        fl_in, next_i = _consume_balanced_yaml_flow(raw_lines, pk, pk_clean, "{", "}")
+                        if fl_in is not None:
+                            anchors[anch_nm] = "{" + fl_in + "}"
+                            idx = max(pk + 1, next_i)
+                            continue
+                    if pk_clean == "-" or pk_clean.startswith(("- ", "-\t")):
+                        seq_items: List[str] = []
+                        si_idx = pk
+                        seq_base = pk_ind
+                        while si_idx < n:
+                            sl_r = raw_lines[si_idx]
+                            if not sl_r.strip() or sl_r.lstrip().startswith("#"):
+                                si_idx += 1
+                                continue
+                            sl_i = _yaml_line_indent(sl_r)
+                            sl_c = _strip_yaml_line_comment(sl_r).strip()
+                            sl_dash = sl_c == "-" or sl_c.startswith(("- ", "-\t"))
+                            if sl_i < seq_base or (sl_i == seq_base and not sl_dash):
+                                break
+                            if sl_dash and sl_i == seq_base:
+                                raw_it = sl_r.lstrip()[1:].strip()
+                                it_al = _extract_yaml_alias_name(raw_it)
+                                if it_al and it_al in anchors:
+                                    av = anchors[it_al]
+                                    if isinstance(av, list):
+                                        seq_items.extend(str(x) for x in av)
+                                    elif isinstance(av, str) and av:
+                                        seq_items.append(av)
+                                    si_idx += 1
+                                else:
+                                    it_anch, raw_it_np = _strip_yaml_node_props(raw_it)
+                                    v_it, nx_si = _consume_yaml_scalar(raw_lines, si_idx, sl_i, raw_it_np)
+                                    if v_it.strip():
+                                        if it_anch:
+                                            anchors[it_anch] = v_it.strip()
+                                        seq_items.append(v_it.strip())
+                                    si_idx = max(si_idx + 1, nx_si)
+                            else:
+                                si_idx += 1
+                        anchors[anch_nm] = seq_items
+                        idx = pk
+                        continue
+                    if _match_yaml_key_line(pk_clean) is not None:
+                        blk_map: Dict[str, object] = {}
+                        mi = pk
+                        map_ind = pk_ind
+                        while mi < n:
+                            ml_r = raw_lines[mi]
+                            if not ml_r.strip() or ml_r.lstrip().startswith("#"):
+                                mi += 1
+                                continue
+                            ml_i = _yaml_line_indent(ml_r)
+                            if ml_i < map_ind:
+                                break
+                            if ml_i > map_ind:
+                                mi += 1
+                                continue
+                            ml_c = _strip_yaml_line_comment(ml_r).strip()
+                            mkv = _match_yaml_key_line(ml_c)
+                            if not mkv:
+                                break
+                            mk_k, mk_rest_orig = mkv
+                            _, mk_rest = _strip_yaml_node_props(mk_rest_orig)
+                            if mk_rest.startswith("["):
+                                si, nx_m = _consume_balanced_yaml_flow(raw_lines, mi, mk_rest, "[", "]")
+                                blk_map[mk_k] = _split_yaml_flow_seq(si, anchors) if si is not None else []
+                                mi = max(mi + 1, nx_m)
+                            elif mk_rest.startswith("{"):
+                                fi, nx_m = _consume_balanced_yaml_flow(raw_lines, mi, mk_rest, "{", "}")
+                                if fi is not None:
+                                    sub_d: Dict[str, str] = {}
+                                    for wk, wv in _parse_yaml_flow_map_entries(fi) or []:
+                                        _, wv_c = _strip_yaml_node_props(wv)
+                                        sub_d[wk] = "" if wv_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(wv_c)
+                                    blk_map[mk_k] = sub_d
+                                mi = max(mi + 1, nx_m)
+                            else:
+                                raw_m_after = _raw_after_colon_without_props(ml_r, mk_rest_orig)
+                                if raw_m_after:
+                                    mv_s, nx_m = _consume_yaml_scalar(raw_lines, mi, ml_i, raw_m_after)
+                                    blk_map[mk_k] = mv_s
+                                    mi = max(mi + 1, nx_m)
+                                else:
+                                    mi += 1
+                        anchors[anch_nm] = blk_map
+                        idx = pk
+                        continue
+        idx += 1
+    return anchors
+
+
+def _extract_on_push_tag_filters(
+    raw_lines: List[str],
+    anchors: Optional[Dict[str, object]] = None,
+) -> Tuple[bool, bool, bool, bool, List[str], List[str]]:
+    if anchors is None:
+        anchors = _collect_yaml_anchors(raw_lines)
+    no_match: Tuple[bool, bool, bool, bool, List[str], List[str]] = (False, False, False, False, [], [])
+    unrestricted: Tuple[bool, bool, bool, bool, List[str], List[str]] = (True, True, False, False, [], [])
+    n = len(raw_lines)
+    idx = 0
+    while idx < n:
+        rln = raw_lines[idx]
+        if not rln.strip() or rln.lstrip().startswith("#"):
+            idx += 1
+            continue
+        if _yaml_line_indent(rln) == 0:
+            cln = _strip_yaml_line_comment(rln)
+            kv = _match_yaml_key_line(cln)
+            if kv and kv[0] == "on":
+                rest_orig = kv[1]
+                on_al = _extract_yaml_alias_name(rest_orig)
+                if on_al and on_al in anchors:
+                    av_on = anchors[on_al]
+                    if av_on == "push":
+                        return unrestricted
+                    if isinstance(av_on, list):
+                        return unrestricted if "push" in av_on else no_match
+                _, rest = _strip_yaml_node_props(rest_orig)
+                if rest == "push":
+                    return unrestricted
+                if rest.startswith("["):
+                    seq_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, rest, "[", "]")
+                    if seq_inner is None:
+                        return no_match
+                    events = _split_yaml_flow_seq(seq_inner, anchors)
+                    return unrestricted if "push" in events else no_match
+                if rest.startswith("{"):
+                    on_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, rest, "{", "}")
+                    return _parse_on_flow_map(on_inner, anchors) if on_inner is not None else no_match
+                if rest:
+                    raw_on_after = _raw_after_colon_without_props(rln, rest_orig)
+                    ev_sc, _ = _consume_yaml_scalar(raw_lines, idx, 0, raw_on_after)
+                    return unrestricted if ev_sc.strip() == "push" else no_match
+                idx += 1
+                on_child_ind: Optional[int] = None
+                on_is_seq = False
+                while idx < n:
+                    sub_raw = raw_lines[idx]
+                    if not sub_raw.strip() or sub_raw.lstrip().startswith("#"):
+                        idx += 1
+                        continue
+                    sub_ind = _yaml_line_indent(sub_raw)
+                    sub_clean = _strip_yaml_line_comment(sub_raw).strip()
+                    if not sub_clean:
+                        idx += 1
+                        continue
+                    sub_is_dash = sub_clean == "-" or sub_clean.startswith(("- ", "-\t"))
+                    if sub_ind == 0 and not sub_is_dash:
+                        break
+                    if on_child_ind is None:
+                        _, sub_np = _strip_yaml_node_props(sub_clean)
+                        if sub_np.startswith("{"):
+                            on_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, sub_np, "{", "}")
+                            return _parse_on_flow_map(on_inner, anchors) if on_inner is not None else no_match
+                        if sub_np.startswith("["):
+                            seq_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, sub_np, "[", "]")
+                            if seq_inner is None:
+                                return no_match
+                            return unrestricted if "push" in _split_yaml_flow_seq(seq_inner, anchors) else no_match
+                        if not sub_is_dash and _match_yaml_key_line(sub_clean) is None:
+                            _, raw_sub_np = _strip_yaml_node_props(sub_raw.strip())
+                            scalar_on, _ = _consume_yaml_scalar(raw_lines, idx, 0, raw_sub_np)
+                            return unrestricted if scalar_on.strip() == "push" else no_match
+                        on_child_ind = sub_ind
+                        on_is_seq = sub_is_dash
+                    if sub_ind < on_child_ind:
+                        break
+                    if on_is_seq and sub_ind == on_child_ind and not sub_is_dash:
+                        break
+                    if sub_ind > on_child_ind:
+                        idx += 1
+                        continue
+                    if sub_is_dash:
+                        raw_dash_rest = sub_raw.lstrip()[1:]
+                        _, raw_dash_np = _strip_yaml_node_props(raw_dash_rest)
+                        ev_tok, next_i = _consume_yaml_scalar(raw_lines, idx, sub_ind, raw_dash_np)
+                        if ev_tok.strip() == "push":
+                            return unrestricted
+                        idx = max(idx + 1, next_i)
+                        continue
+                    p_kv = _match_yaml_key_line(sub_clean)
+                    if p_kv and p_kv[0] == "push":
+                        push_ind = sub_ind
+                        push_rest_orig = p_kv[1]
+                        push_al = _extract_yaml_alias_name(push_rest_orig)
+                        if push_al and push_al in anchors:
+                            av_p = anchors[push_al]
+                            if av_p in ("", "~", "null"):
+                                return unrestricted
+                            if isinstance(av_p, dict):
+                                s_t = "tags" in av_p
+                                s_i = "tags-ignore" in av_p
+                                s_b = "branches" in av_p or "branches-ignore" in av_p
+                                if s_t and s_i:
+                                    return no_match
+                                t_p = [str(x) for x in av_p.get("tags", [])] if isinstance(av_p.get("tags"), list) else ([str(av_p["tags"])] if s_t else [])
+                                i_p = [str(x) for x in av_p.get("tags-ignore", [])] if isinstance(av_p.get("tags-ignore"), list) else ([str(av_p["tags-ignore"])] if s_i else [])
+                                if s_t or s_i:
+                                    return True, False, s_t, s_i, t_p, i_p
+                                return no_match if s_b else unrestricted
+                        _, push_rest = _strip_yaml_node_props(push_rest_orig)
+                        if push_rest in ("~", "null"):
+                            return unrestricted
+                        if push_rest.startswith("{"):
+                            p_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, push_rest, "{", "}")
+                            return _parse_flow_map_push_filters(p_inner, anchors) if p_inner is not None else no_match
+                        if push_rest:
+                            return no_match
+                        saw_tags = False
+                        saw_ignore = False
+                        saw_branches = False
+                        tag_pats: List[str] = []
+                        ignore_pats: List[str] = []
+                        push_child_ind: Optional[int] = None
+                        idx += 1
+                        while idx < n:
+                            pln_raw = raw_lines[idx]
+                            if not pln_raw.strip() or pln_raw.lstrip().startswith("#"):
+                                idx += 1
+                                continue
+                            p_ind = _yaml_line_indent(pln_raw)
+                            if p_ind <= push_ind:
+                                break
+                            p_clean = _strip_yaml_line_comment(pln_raw).strip()
+                            if not p_clean:
+                                idx += 1
+                                continue
+                            if push_child_ind is None:
+                                _, p_np = _strip_yaml_node_props(p_clean)
+                                if p_np.startswith("{"):
+                                    p_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, p_np, "{", "}")
+                                    return _parse_flow_map_push_filters(p_inner, anchors) if p_inner is not None else no_match
+                                push_child_ind = p_ind
+                            if p_ind != push_child_ind:
+                                idx += 1
+                                continue
+                            f_kv = _match_yaml_key_line(p_clean)
+                            if not f_kv:
+                                idx += 1
+                                continue
+                            key, k_rest_orig = f_kv
+                            if key == "<<":
+                                al_m = _extract_yaml_alias_name(k_rest_orig)
+                                if al_m and isinstance(anchors.get(al_m), dict):
+                                    for mk, mv in anchors[al_m].items():  # type: ignore[union-attr]
+                                        if mk in ("branches", "branches-ignore"):
+                                            saw_branches = True
+                                        elif mk == "tags":
+                                            saw_tags = True
+                                            tag_pats.extend([str(x) for x in mv] if isinstance(mv, list) else [str(mv)])
+                                        elif mk == "tags-ignore":
+                                            saw_ignore = True
+                                            ignore_pats.extend([str(x) for x in mv] if isinstance(mv, list) else [str(mv)])
+                                idx += 1
+                                continue
+                            if key in ("branches", "branches-ignore"):
+                                saw_branches = True
+                                idx += 1
+                                continue
+                            if key not in ("tags", "tags-ignore"):
+                                idx += 1
+                                continue
+                            if key == "tags":
+                                saw_tags = True
+                                dest = tag_pats
+                            else:
+                                saw_ignore = True
+                                dest = ignore_pats
+                            k_al = _extract_yaml_alias_name(k_rest_orig)
+                            if k_al and k_al in anchors:
+                                av_k = anchors[k_al]
+                                if isinstance(av_k, list):
+                                    dest.extend(str(x) for x in av_k if str(x))
+                                elif isinstance(av_k, str) and av_k:
+                                    dest.append(av_k)
+                                idx += 1
+                                continue
+                            _, k_rest = _strip_yaml_node_props(k_rest_orig)
+                            if k_rest.startswith("["):
+                                seq_inner, next_i = _consume_balanced_yaml_flow(raw_lines, idx, k_rest, "[", "]")
+                                if seq_inner is None:
+                                    return no_match
+                                dest.extend(_split_yaml_flow_seq(seq_inner, anchors))
+                                idx = next_i
+                            elif k_rest:
+                                raw_k_after = _raw_after_colon_without_props(pln_raw, k_rest_orig)
+                                v, next_i = _consume_yaml_scalar(raw_lines, idx, p_ind, raw_k_after)
+                                if v.strip():
+                                    dest.append(v.strip())
+                                idx = max(idx + 1, next_i)
+                            else:
+                                idx += 1
+                                peek_i = idx
+                                while peek_i < n and (not raw_lines[peek_i].strip() or raw_lines[peek_i].lstrip().startswith("#")):
+                                    peek_i += 1
+                                if peek_i < n:
+                                    pk_raw = raw_lines[peek_i]
+                                    pk_ind = _yaml_line_indent(pk_raw)
+                                    pk_clean = _strip_yaml_line_comment(pk_raw).strip()
+                                    pk_al = _extract_yaml_alias_name(pk_clean)
+                                    if pk_ind > p_ind and pk_al and pk_al in anchors:
+                                        av_pk = anchors[pk_al]
+                                        if isinstance(av_pk, list):
+                                            dest.extend(str(x) for x in av_pk if str(x))
+                                        elif isinstance(av_pk, str) and av_pk:
+                                            dest.append(av_pk)
+                                        idx = peek_i + 1
+                                        continue
+                                    _, pk_np = _strip_yaml_node_props(pk_clean)
+                                    if pk_ind > p_ind and pk_np.startswith("["):
+                                        seq_inner, next_i = _consume_balanced_yaml_flow(raw_lines, peek_i, pk_np, "[", "]")
+                                        if seq_inner is None:
+                                            return no_match
+                                        dest.extend(_split_yaml_flow_seq(seq_inner, anchors))
+                                        idx = next_i
+                                        continue
+                                    pk_is_dash = pk_clean == "-" or pk_clean.startswith(("- ", "-\t"))
+                                    if pk_ind > p_ind and not pk_is_dash and _match_yaml_key_line(pk_clean) is None:
+                                        _, pk_raw_np = _strip_yaml_node_props(pk_raw.strip())
+                                        v_sc, next_i = _consume_yaml_scalar(raw_lines, peek_i, p_ind, pk_raw_np)
+                                        if v_sc.strip():
+                                            dest.append(v_sc.strip())
+                                        idx = max(peek_i + 1, next_i)
+                                        continue
+                                while idx < n:
+                                    sln_raw = raw_lines[idx]
+                                    if not sln_raw.strip() or sln_raw.lstrip().startswith("#"):
+                                        idx += 1
+                                        continue
+                                    s_ind = _yaml_line_indent(sln_raw)
+                                    s_clean = _strip_yaml_line_comment(sln_raw).strip()
+                                    s_is_dash = s_clean == "-" or s_clean.startswith(("- ", "-\t"))
+                                    if s_ind < p_ind or (s_ind == p_ind and not s_is_dash):
+                                        break
+                                    if s_is_dash:
+                                        raw_item_rest = sln_raw.lstrip()[1:]
+                                        it_al = _extract_yaml_alias_name(raw_item_rest)
+                                        if it_al and it_al in anchors:
+                                            av_it = anchors[it_al]
+                                            if isinstance(av_it, list):
+                                                dest.extend(str(x) for x in av_it if str(x))
+                                            elif isinstance(av_it, str) and av_it:
+                                                dest.append(av_it)
+                                            idx += 1
+                                            continue
+                                        _, raw_item_np = _strip_yaml_node_props(raw_item_rest)
+                                        v, next_i = _consume_yaml_scalar(raw_lines, idx, s_ind, raw_item_np)
+                                        if v.strip():
+                                            dest.append(v.strip())
+                                        idx = max(idx + 1, next_i)
+                                    else:
+                                        break
+                        if saw_tags and saw_ignore:
+                            return no_match
+                        if saw_tags or saw_ignore:
+                            return True, False, saw_tags, saw_ignore, tag_pats, ignore_pats
+                        if saw_branches:
+                            return no_match
+                        return unrestricted
+                    idx += 1
+                return no_match
+        idx += 1
+    return no_match
+
+
+def _gh_ref_pattern_match(tag: str, pat: str) -> bool:
+    atoms: List[str] = []
+    quantifiable: List[bool] = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        if i == 0 and pat.startswith("**/"):
+            atoms.append("(?:.*/)?")
+            quantifiable.append(False)
+            i += 3
+        elif pat.startswith("/**/", i):
+            atoms.append("/(?:.*/)?")
+            quantifiable.append(False)
+            i += 4
+        elif pat.startswith("**", i):
+            atoms.append(".*")
+            quantifiable.append(False)
+            i += 2
+        elif pat[i] == "*":
+            atoms.append("[^/]*")
+            quantifiable.append(False)
+            i += 1
+        elif pat[i] in ("?", "+"):
+            if atoms and quantifiable[-1]:
+                atoms[-1] = atoms[-1] + pat[i]
+                quantifiable[-1] = False
+            else:
+                atoms.append("[^/]?" if pat[i] == "?" else re.escape("+"))
+                quantifiable.append(False)
+            i += 1
+        elif pat[i] == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                inner = pat[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                inner_safe = inner.replace("\\", "\\\\")
+                cls_expr = f"[{inner_safe}]"
+                try:
+                    re.compile(cls_expr)
+                    atoms.append(cls_expr)
+                    quantifiable.append(True)
+                    i = j + 1
+                    continue
+                except re.error:
+                    pass
+            atoms.append(re.escape("["))
+            quantifiable.append(True)
+            i += 1
+        elif pat[i] == "\\" and i + 1 < n:
+            atoms.append(re.escape(pat[i + 1]))
+            quantifiable.append(True)
+            i += 2
+        else:
+            atoms.append(re.escape(pat[i]))
+            quantifiable.append(True)
+            i += 1
+    rx = "^" + "".join(atoms) + "$"
+    return re.match(rx, tag) is not None
+
+
+def _split_gh_expr_top(expr: str, op: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    q = ""
+    p_depth = 0
+    i = 0
+    n = len(expr)
+    op_len = len(op)
+    while i < n:
+        ch = expr[i]
+        if q:
+            cur.append(ch)
+            if q == "'" and ch == "'" and i + 1 < n and expr[i + 1] == "'":
+                cur.append("'")
+                i += 2
+                continue
+            if q == '"' and ch == "\\" and i + 1 < n:
+                cur.append(expr[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            cur.append(ch)
+            i += 1
+        elif ch == "(":
+            p_depth += 1
+            cur.append(ch)
+            i += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+            cur.append(ch)
+            i += 1
+        elif p_depth == 0 and expr.startswith(op, i):
+            parts.append("".join(cur))
+            cur = []
+            i += op_len
+        else:
+            cur.append(ch)
+            i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _unwrap_gh_expr(raw_expr: str) -> str:
+    s = raw_expr.strip()
+    if s.startswith("${{") and s.endswith("}}"):
+        mid = s[3:-2]
+        if "${{" not in mid and "}}" not in mid:
+            s = mid.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        q = ""
+        matched_outer = True
+        for idx, ch in enumerate(s):
+            if q:
+                if ch == q:
+                    q = ""
+                continue
+            if ch in ("'", '"'):
+                q = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matched_outer = False
+                    break
+        if matched_outer and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _parse_gh_expr_str_lit(tok: str) -> Optional[str]:
+    s = tok.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        inner = s[1:-1]
+        if "'" not in inner.replace("''", ""):
+            return inner.replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        dec = _unescape_yaml_double_quoted_inner(s[1:-1])
+        if dec is not None:
+            return dec
+    return None
+
+
+def _norm_gh_ctx_ref(raw_tok: str) -> str:
+    s = _unwrap_gh_expr(raw_tok)
+    s = re.sub(
+        r"""\[\s*(?:'([^']*(?:''[^']*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)")\s*\]""",
+        lambda m: "." + (
+            m.group(1).replace("''", "'")
+            if m.group(1) is not None
+            else (_unescape_yaml_double_quoted_inner(m.group(2)) or m.group(2))
+        ),
+        s,
+    )
+    s = re.sub(r"\s*\.\s*", ".", s)
+    return s.strip().lower()
+
+
+def _resolve_gha_template_str(
+    raw_s: str,
+    norm_tag: str,
+    allow_repo_placeholder: bool = False,
+    repo_slug: str = "",
+) -> Tuple[str, bool]:
+    """Expand deterministic `${{ ... }}` tag-push expressions; replace unknown ones with `__GHA_EXPR__`."""
+    if "${{" not in raw_s:
+        return raw_s, False
+    ctx_always = {
+        "github.event_name": "push",
+        "github.ref_type": "tag",
+        "github.base_ref": "",
+        "github.head_ref": "",
+    }
+    ctx_tag = {
+        "github.ref": f"refs/tags/{norm_tag}",
+        "github.event.ref": f"refs/tags/{norm_tag}",
+        "github.ref_name": norm_tag,
+    }
+    slug_clean = repo_slug.strip().strip("/")
+    if "/" in slug_clean:
+        cur_owner, cur_repo_nm = slug_clean.split("/", 1)
+        cur_full_repo = f"{cur_owner}/{cur_repo_nm}"
+    else:
+        cur_owner = "__CURRENT_OWNER__"
+        cur_repo_nm = "__CURRENT_REPO_NAME__"
+        cur_full_repo = "__CURRENT_REPO__"
+    out: List[str] = []
+    has_unknown = False
+    i = 0
+    n = len(raw_s)
+    while i < n:
+        pos = raw_s.find("${{", i)
+        if pos == -1:
+            out.append(raw_s[i:])
+            break
+        out.append(raw_s[i:pos])
+        j = pos + 3
+        eq = ""
+        found_close = False
+        while j < n:
+            ec = raw_s[j]
+            if eq:
+                if eq == "'" and ec == "'" and j + 1 < n and raw_s[j + 1] == "'":
+                    j += 2
+                    continue
+                if eq == '"' and ec == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ec == eq:
+                    eq = ""
+                j += 1
+                continue
+            if ec in ("'", '"'):
+                eq = ec
+                j += 1
+                continue
+            if raw_s.startswith("}}", j):
+                inner_expr = raw_s[pos + 3 : j]
+                unwrapped_in = _unwrap_gh_expr(inner_expr)
+                norm_k = _norm_gh_ctx_ref(inner_expr)
+                lit_v = _parse_gh_expr_str_lit(unwrapped_in)
+                if norm_k in ctx_always:
+                    out.append(ctx_always[norm_k])
+                elif norm_k in ctx_tag and norm_tag:
+                    out.append(ctx_tag[norm_k])
+                elif lit_v is not None:
+                    out.append(lit_v)
+                elif re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", unwrapped_in):
+                    out.append(unwrapped_in)
+                elif unwrapped_in.lower() in ("null", "true", "false"):
+                    out.append("" if unwrapped_in.lower() == "null" else unwrapped_in.lower())
+                elif allow_repo_placeholder and norm_k in ("github.repository", "github.event.repository.full_name"):
+                    out.append(cur_full_repo)
+                elif allow_repo_placeholder and norm_k in ("github.repository_owner", "github.event.repository.owner.login", "github.event.repository.owner.name", "github.actor"):
+                    out.append(cur_owner if norm_k != "github.actor" else "octocat")
+                elif allow_repo_placeholder and norm_k == "github.event.repository.name":
+                    out.append(cur_repo_nm)
+                else:
+                    out.append("__GHA_EXPR__")
+                    has_unknown = True
+                i = j + 2
+                found_close = True
+                break
+            j += 1
+        if not found_close:
+            out.append("__GHA_EXPR__")
+            has_unknown = True
+            break
+    return "".join(out), has_unknown
+
+
+def _eval_gh_if_tri_on_tag_push(raw_expr: str, tag: str) -> Optional[bool]:
+    """Return True/False when GitHub Actions `if:` statically evaluates to truthy/falsy on a push of `tag`, else None."""
+    s = _unwrap_gh_expr(raw_expr)
+    if not s:
+        return None
+    if "${{" in s:
+        if s.count("${{") == 1 and s.startswith("${{") and s.endswith("}}"):
+            s = _unwrap_gh_expr(s)
+        else:
+            s_clean = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", r"(\1)", s)
+            if "${{" not in s_clean and "}}" not in s_clean:
+                s = _unwrap_gh_expr(s_clean)
+
+    or_parts = _split_gh_expr_top(s, "||")
+    if len(or_parts) > 1:
+        vals = [_eval_gh_if_tri_on_tag_push(p, tag) for p in or_parts]
+        if any(v is True for v in vals):
+            return True
+        if all(v is False for v in vals):
+            return False
+        return None
+
+    and_parts = _split_gh_expr_top(s, "&&")
+    if len(and_parts) > 1:
+        vals = [_eval_gh_if_tri_on_tag_push(p, tag) for p in and_parts]
+        if any(v is False for v in vals):
+            return False
+        if all(v is True for v in vals):
+            return True
+        return None
+
+    if s.startswith("!") and not s.startswith("!="):
+        sub_v = _eval_gh_if_tri_on_tag_push(s[1:], tag)
+        return (not sub_v) if sub_v is not None else None
+
+    low = s.lower()
+    if low in ("false", "0", "null"):
+        return False
+    if low in ("true", "always()", "success()"):
+        return True
+    lit_self = _parse_gh_expr_str_lit(s)
+    if lit_self is not None:
+        return bool(lit_self)
+
+    ctx = {
+        "github.event_name": "push",
+        "github.ref_type": "tag",
+        "github.ref": f"refs/tags/{tag}",
+        "github.event.ref": f"refs/tags/{tag}",
+        "github.ref_name": tag,
+        "github.base_ref": "",
+        "github.head_ref": "",
+    }
+    s_ctx_norm = _norm_gh_ctx_ref(s)
+    if s_ctx_norm in ctx:
+        return bool(ctx[s_ctx_norm])
+
+    for fn_name in ("startswith", "endswith", "contains"):
+        if low.startswith(fn_name + "(") and s.endswith(")"):
+            arg_inner = s[len(fn_name) + 1 : -1]
+            args = _split_gh_expr_top(arg_inner, ",")
+            if len(args) == 2:
+                a0 = _norm_gh_ctx_ref(args[0])
+                a1 = _parse_gh_expr_str_lit(_unwrap_gh_expr(args[1]))
+                if a0 in ctx and a1 is not None:
+                    hay = ctx[a0].lower()
+                    ndl = a1.lower()
+                    if fn_name == "startswith":
+                        return hay.startswith(ndl)
+                    if fn_name == "endswith":
+                        return hay.endswith(ndl)
+                    return ndl in hay
+
+    for op in ("==", "!="):
+        cmp_parts = _split_gh_expr_top(s, op)
+        if len(cmp_parts) == 2:
+            lhs = _unwrap_gh_expr(cmp_parts[0])
+            rhs = _unwrap_gh_expr(cmp_parts[1])
+            lhs_l = _norm_gh_ctx_ref(lhs)
+            rhs_l = _norm_gh_ctx_ref(rhs)
+            lhs_lit = _parse_gh_expr_str_lit(lhs)
+            rhs_lit = _parse_gh_expr_str_lit(rhs)
+            if lhs_l in ctx and rhs_lit is not None:
+                eq = ctx[lhs_l].lower() == rhs_lit.lower()
+                return eq if op == "==" else (not eq)
+            if rhs_l in ctx and lhs_lit is not None:
+                eq = ctx[rhs_l].lower() == lhs_lit.lower()
+                return eq if op == "==" else (not eq)
+    return None
+
+
+def _gh_if_excludes_tag_push(if_expr: str, tag: str) -> bool:
+    if not if_expr or not if_expr.strip():
+        return False
+    return _eval_gh_if_tri_on_tag_push(if_expr, tag) is False
+
+
+def _fold_shell_line_continuations(script: str) -> str:
+    out: List[str] = []
+    q = ""
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if q == "'":
+            out.append(ch)
+            if ch == "'":
+                q = ""
+            i += 1
+            continue
+        if not q and ch == "#" and (not out or out[-1] in (" ", "\t", "\n", "\r", ";", "&", "|", "(", ")")):
+            while i < n and script[i] != "\n":
+                out.append(script[i])
+                i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n and script[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and script[i + 1] == "\r" and script[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(script[i + 1])
+                i += 2
+                continue
+        if ch in ("'", '"') and not q:
+            q = ch
+        elif ch == '"' and q == '"':
+            q = ""
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_balanced_cmd_subst(s: str, open_idx: int) -> Tuple[str, int]:
+    """Given `s` with `$(` at `open_idx`, return `(inner_script, next_idx_after_close_paren)`."""
+    depth = 1
+    q = ""
+    i = open_idx + 2
+    n = len(s)
+    buf: List[str] = []
+    while i < n:
+        ch = s[i]
+        if q == "'":
+            buf.append(ch)
+            if ch == "'":
+                q = ""
+            i += 1
+            continue
+        if q == '"':
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                q = ""
+            elif s.startswith("$(", i) and not s.startswith("$((", i):
+                _, next_i = _extract_balanced_cmd_subst(s, i)
+                buf.append(s[i:next_i])
+                i = next_i
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(s[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or s[i - 1] in (" ", "\t", "\n", ";", "&", "|", "(")):
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if s.startswith("$(", i):
+            depth += 1
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return "".join(buf), i + 1
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    return "".join(buf), n
+
+
+_LIT_DOLLAR = "\ue010"
+_LIT_BACKTICK = "\ue011"
+_LIT_STAR = "\ue012"
+_LIT_QMARK = "\ue013"
+
+
+def _encode_shell_lit_char(ch: str) -> str:
+    if ch == "$":
+        return _LIT_DOLLAR
+    if ch == "`":
+        return _LIT_BACKTICK
+    if ch == "*":
+        return _LIT_STAR
+    if ch == "?":
+        return _LIT_QMARK
+    return ch
+
+
+def _restore_shell_lit_chars(s: str) -> str:
+    return (
+        s.replace(_LIT_DOLLAR, "$")
+        .replace(_LIT_BACKTICK, "`")
+        .replace(_LIT_STAR, "*")
+        .replace(_LIT_QMARK, "?")
+    )
+
+
+def _parse_git_remote_repo_slug(remote_url: str) -> str:
+    """Extract `owner/repo` from a remote git URL (HTTPS, SSH, SCP-like), ignoring local filesystem paths."""
+    u = remote_url.strip()
+    if not u or u.startswith(("/", "./", "../", "~", "file://")) or re.match(r"^[A-Za-z]:[\\/]", u):
+        return ""
+    path_part = ""
+    if "://" in u:
+        after_scheme = u.split("://", 1)[1]
+        if "/" not in after_scheme:
+            return ""
+        path_part = after_scheme.split("/", 1)[1]
+    elif ":" in u:
+        host_p, rhs_p = u.split(":", 1)
+        if "/" in host_p or not host_p:
+            return ""
+        path_part = rhs_p
+    else:
+        return ""
+    path_part = path_part.strip().strip("/")
+    if path_part.endswith(".git"):
+        path_part = path_part[:-4]
+    segs = [sg for sg in path_part.split("/") if sg]
+    if len(segs) < 2:
+        return ""
+    return f"{segs[-2]}/{segs[-1]}"
+
+
+def _expand_shell_known_vars(tok: str, norm_tag: str, repo_slug: str, env_map: Optional[Dict[str, str]] = None) -> str:
+    res = tok
+    if norm_tag:
+        res = re.sub(r"\$\{GITHUB_REF_NAME\}|\$GITHUB_REF_NAME(?![A-Za-z0-9_])", lambda _: norm_tag, res)
+        res = re.sub(r"\$\{GITHUB_REF\}|\$GITHUB_REF(?![A-Za-z0-9_])", lambda _: f"refs/tags/{norm_tag}", res)
+    rep_full = repo_slug.strip().strip("/") if "/" in repo_slug.strip().strip("/") else "__CURRENT_REPO__"
+    rep_owner = rep_full.split("/", 1)[0] if "/" in rep_full else "__CURRENT_OWNER__"
+    res = re.sub(r"\$\{GITHUB_REPOSITORY\}|\$GITHUB_REPOSITORY(?![A-Za-z0-9_])", lambda _: rep_full, res)
+    res = re.sub(r"\$\{GITHUB_REPOSITORY_OWNER\}|\$GITHUB_REPOSITORY_OWNER(?![A-Za-z0-9_])", lambda _: rep_owner, res)
+    if env_map:
+        for ek, ev in env_map.items():
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ek) and ek not in ("GITHUB_REF_NAME", "GITHUB_REF"):
+                ev_clean = _restore_shell_lit_chars(ev)
+                res = re.sub(
+                    r"\$\{" + re.escape(ek) + r"\}|\$" + re.escape(ek) + r"(?![A-Za-z0-9_])",
+                    lambda _, v=ev_clean: v,
+                    res,
+                )
+    return res
+
+
+def _repo_target_matches_current(
+    raw_target: str,
+    norm_tag: str,
+    repo_slug: str,
+    env_map: Optional[Dict[str, str]] = None,
+) -> bool:
+    if not raw_target:
+        return True
+    t_res, has_unk = _resolve_gha_template_str(raw_target, norm_tag, allow_repo_placeholder=True, repo_slug=repo_slug)
+    if has_unk or "__GHA_EXPR__" in t_res or "__SUBST__" in t_res:
+        return True
+    t_exp = _expand_shell_known_vars(t_res, norm_tag, repo_slug, env_map)
+    if any(mc in t_exp for mc in ("$", "`", "*", "?")):
+        return True
+    t_lit = _restore_shell_lit_chars(t_exp).strip()
+    if not t_lit or t_lit in ("~", "null", "__CURRENT_REPO__", "__CURRENT_OWNER__/__CURRENT_REPO__", "__CURRENT_OWNER__/__CURRENT_REPO_NAME__"):
+        return True
+    if t_lit.endswith(".git"):
+        t_lit = t_lit[:-4]
+    t_segs = [sg for sg in t_lit.strip("/").split("/") if sg]
+    if len(t_segs) >= 2:
+        cand_owner, cand_repo = t_segs[-2], t_segs[-1]
+    else:
+        return True
+    slug_clean = repo_slug.strip().strip("/")
+    if not slug_clean or "/" not in slug_clean:
+        return True
+    cur_owner, cur_repo = slug_clean.split("/", 1)
+    owner_ok = cand_owner == "__CURRENT_OWNER__" or cand_owner.lower() == cur_owner.lower()
+    repo_ok = cand_repo in ("__CURRENT_REPO__", "__CURRENT_REPO_NAME__") or cand_repo.lower() == cur_repo.lower()
+    return owner_ok and repo_ok
+
+
+def _simple_command_is_gh_release_create(
+    words: List[str],
+    norm_tag: str = "",
+    _depth: int = 0,
+    repo_slug: str = "",
+    step_env: Optional[Dict[str, str]] = None,
+) -> bool:
+    idx = 0
+    n = len(words)
+    eff_env: Dict[str, str] = dict(step_env or {})
+    shell_kw_prefix = {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
+    while idx < n:
+        w = words[idx]
+        w_plain = _restore_shell_lit_chars(w)
+        if w_plain in shell_kw_prefix:
+            idx += 1
+            continue
+        m_asg = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", w, flags=re.S)
+        if m_asg:
+            ak, ap, av = m_asg.group(1), m_asg.group(2), m_asg.group(3)
+            av_exp = _restore_shell_lit_chars(_expand_shell_known_vars(av, norm_tag, repo_slug, eff_env))
+            eff_env[ak] = (eff_env.get(ak, "") + av_exp) if ap == "+" else av_exp
+            idx += 1
+            continue
+        bname = pathlib.Path(w_plain).name
+        if bname == "env":
+            idx += 1
+            while idx < n:
+                ew = words[idx]
+                ew_plain = _restore_shell_lit_chars(ew)
+                if ew_plain == "--":
+                    idx += 1
+                    break
+                if ew_plain in ("-i", "-", "--ignore-environment"):
+                    eff_env.clear()
+                    idx += 1
+                    continue
+                if ew_plain in ("-S", "--split-string"):
+                    if idx + 1 >= n:
+                        return False
+                    sp_src = _restore_shell_lit_chars(_expand_shell_known_vars(words[idx + 1], norm_tag, repo_slug, eff_env))
+                    try:
+                        sp_toks = shlex.split(sp_src)
+                    except ValueError:
+                        sp_toks = sp_src.split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 2 :], norm_tag, _depth + 1, repo_slug, eff_env)
+                if ew_plain.startswith("-S") and len(ew_plain) > 2:
+                    sp_src = _restore_shell_lit_chars(_expand_shell_known_vars(ew[2:], norm_tag, repo_slug, eff_env))
+                    try:
+                        sp_toks = shlex.split(sp_src)
+                    except ValueError:
+                        sp_toks = sp_src.split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 1 :], norm_tag, _depth + 1, repo_slug, eff_env)
+                if ew_plain.startswith("--split-string="):
+                    raw_sp = _restore_shell_lit_chars(_expand_shell_known_vars(ew.split("=", 1)[1], norm_tag, repo_slug, eff_env))
+                    try:
+                        sp_toks = shlex.split(raw_sp)
+                    except ValueError:
+                        sp_toks = raw_sp.split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 1 :], norm_tag, _depth + 1, repo_slug, eff_env)
+                if ew_plain in ("-u", "--unset"):
+                    if idx + 1 < n:
+                        eff_env.pop(_restore_shell_lit_chars(words[idx + 1]), None)
+                    idx += 2
+                elif ew_plain in ("-C", "--chdir"):
+                    idx += 2
+                elif re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", ew, flags=re.S):
+                    m_e = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", ew, flags=re.S)
+                    if m_e:
+                        ek, ep, ev = m_e.group(1), m_e.group(2), m_e.group(3)
+                        ev_x = _restore_shell_lit_chars(_expand_shell_known_vars(ev, norm_tag, repo_slug, eff_env))
+                        eff_env[ek] = (eff_env.get(ek, "") + ev_x) if ep == "+" else ev_x
+                    idx += 1
+                elif ew_plain.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if bname == "command":
+            idx += 1
+            saw_query_only = False
+            while idx < n and _restore_shell_lit_chars(words[idx]).startswith("-"):
+                cw = _restore_shell_lit_chars(words[idx])
+                if cw == "--":
+                    idx += 1
+                    break
+                if "v" in cw[1:] or "V" in cw[1:]:
+                    saw_query_only = True
+                idx += 1
+            if saw_query_only:
+                return False
+            continue
+        if bname in ("time", "nohup", "exec", "builtin"):
+            idx += 1
+            while idx < n and _restore_shell_lit_chars(words[idx]).startswith("-"):
+                if _restore_shell_lit_chars(words[idx]) == "--":
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if bname == "nice":
+            idx += 1
+            while idx < n and _restore_shell_lit_chars(words[idx]).startswith("-"):
+                nw = _restore_shell_lit_chars(words[idx])
+                if nw == "--":
+                    idx += 1
+                    break
+                if nw in ("-n", "--adjustment"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if bname == "sudo":
+            idx += 1
+            sudo_two_arg = {"-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t"}
+            while idx < n and _restore_shell_lit_chars(words[idx]).startswith("-"):
+                sw = _restore_shell_lit_chars(words[idx])
+                if sw == "--":
+                    idx += 1
+                    break
+                if sw in sudo_two_arg:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        break
+
+    if idx >= n:
+        return False
+    cmd_bname = pathlib.Path(_restore_shell_lit_chars(words[idx])).name
+    if cmd_bname in ("sh", "bash", "dash", "zsh", "ksh", "ash") and _depth <= 8:
+        k = idx + 1
+        saw_c = False
+        while k < n:
+            opt_s = _restore_shell_lit_chars(words[k])
+            if opt_s == "--":
+                k += 1
+                break
+            if opt_s in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                k += 2
+                continue
+            if opt_s.startswith("--"):
+                k += 1
+                continue
+            if len(opt_s) > 1 and opt_s[0] in ("-", "+"):
+                if opt_s[0] == "-" and "c" in opt_s[1:]:
+                    saw_c = True
+                if ("o" in opt_s[1:] or "O" in opt_s[1:]) and opt_s[-1] in ("o", "O"):
+                    k += 2
+                else:
+                    k += 1
+                continue
+            break
+        if saw_c and k < n:
+            raw_c_arg = words[k]
+            if "__GHA_EXPR__" in raw_c_arg or "__SUBST__" in raw_c_arg:
+                return False
+            c_expanded = _expand_shell_known_vars(raw_c_arg, norm_tag, repo_slug, eff_env)
+            inner_sc = _restore_shell_lit_chars(c_expanded)
+            pos_rest = [_restore_shell_lit_chars(_expand_shell_known_vars(x, norm_tag, repo_slug, eff_env)) for x in words[k + 1 :]]
+            sub_env = dict(eff_env)
+            for p_idx, p_val in enumerate(pos_rest[:10]):
+                sub_env[str(p_idx)] = p_val
+            return _shell_script_runs_gh_release_create(inner_sc, norm_tag, _depth + 1, repo_slug=repo_slug, step_env=sub_env)
+        return False
+
+    if cmd_bname != "gh":
+        return False
+    explicit_repo: Optional[str] = None
+    sub_tokens: List[str] = []
+    j = idx + 1
+    while j < n and len(sub_tokens) < 2:
+        arg_raw = words[j]
+        arg = _restore_shell_lit_chars(arg_raw)
+        if arg in ("-h", "--help", "--version"):
+            return False
+        if arg == "--":
+            j += 1
+            while j < n and len(sub_tokens) < 2:
+                sub_tokens.append(_restore_shell_lit_chars(words[j]))
+                j += 1
+            break
+        if arg in ("-R", "--repo"):
+            if j + 1 >= n:
+                return False
+            explicit_repo = words[j + 1]
+            j += 2
+            continue
+        if arg.startswith("--repo="):
+            explicit_repo = arg_raw.split("=", 1)[1]
+            j += 1
+            continue
+        if arg in ("-H", "--hostname"):
+            j += 2
+            continue
+        if arg.startswith("--"):
+            j += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            consumed_g = False
+            for fi, fc in enumerate(arg[1:]):
+                if fc in ("R", "H"):
+                    if fc == "R":
+                        if fi == len(arg) - 2:
+                            if j + 1 >= n:
+                                return False
+                            explicit_repo = words[j + 1]
+                        else:
+                            explicit_repo = arg_raw[fi + 2 :]
+                    j += 2 if (fi == len(arg) - 2) else 1
+                    consumed_g = True
+                    break
+            if not consumed_g:
+                j += 1
+            continue
+        sub_tokens.append(arg)
+        j += 1
+    if sub_tokens != ["release", "create"]:
+        return False
+
+    create_val_flags = {
+        "-R",
+        "--repo",
+        "-H",
+        "--hostname",
+        "-F",
+        "--notes-file",
+        "-n",
+        "--notes",
+        "-t",
+        "--title",
+        "--target",
+        "--discussion-category",
+        "--notes-start-tag",
+    }
+    create_pos: List[str] = []
+    while j < n:
+        arg_raw = words[j]
+        arg = _restore_shell_lit_chars(arg_raw)
+        if arg in ("-h", "--help"):
+            return False
+        if arg == "--":
+            create_pos.extend(words[j + 1 :])
+            break
+        if arg in ("-R", "--repo"):
+            if j + 1 >= n:
+                return False
+            explicit_repo = words[j + 1]
+            j += 2
+            continue
+        if arg.startswith("--repo="):
+            explicit_repo = arg_raw.split("=", 1)[1]
+            j += 1
+            continue
+        if arg in create_val_flags:
+            j += 2
+            continue
+        if arg.startswith("--"):
+            j += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            consumed_short = False
+            for fi, fc in enumerate(arg[1:]):
+                if fc in ("R", "H", "F", "n", "t"):
+                    if fc == "R":
+                        if fi == len(arg) - 2:
+                            if j + 1 >= n:
+                                return False
+                            explicit_repo = words[j + 1]
+                        else:
+                            explicit_repo = arg_raw[fi + 2 :]
+                    j += 2 if (fi == len(arg) - 2) else 1
+                    consumed_short = True
+                    break
+            if not consumed_short:
+                j += 1
+            continue
+        create_pos.append(arg_raw)
+        j += 1
+
+    eff_repo_target = explicit_repo if explicit_repo is not None else eff_env.get("GH_REPO", "")
+    if eff_repo_target and not _repo_target_matches_current(eff_repo_target, norm_tag, repo_slug, eff_env):
+        return False
+
+    if not create_pos:
+        return False
+    if not norm_tag:
+        return True
+    cand_tag = create_pos[0]
+    if "__GHA_EXPR__" in cand_tag or "__SUBST__" in cand_tag:
+        return True
+    cand_exp = _expand_shell_known_vars(cand_tag, norm_tag, repo_slug, eff_env)
+    if any(mc in cand_exp for mc in ("$", "`", "*", "?")):
+        return True
+    cand_exp = _restore_shell_lit_chars(cand_exp)
+    if cand_exp.startswith("refs/tags/"):
+        cand_exp = cand_exp[10:]
+    return cand_exp == norm_tag
+
+
+def _shell_script_runs_gh_release_create(
+    raw_script: str,
+    norm_tag: str = "",
+    _depth: int = 0,
+    repo_slug: str = "",
+    step_env: Optional[Dict[str, str]] = None,
+) -> bool:
+    if _depth > 8 or not raw_script:
+        return False
+    pre_s, _ = _resolve_gha_template_str(raw_script, norm_tag, allow_repo_placeholder=True, repo_slug=repo_slug)
+    folded = _fold_shell_line_continuations(pre_s)
+    if "gh" not in folded or "release" not in folded or "create" not in folded:
+        return False
+    s, heredoc_subs = _strip_bash_heredoc_bodies_with_subscripts(folded)
+    commands: List[List[str]] = []
+    cur_cmd: List[str] = []
+    cur_word: List[str] = []
+    in_word = False
+    word_has_quotes = False
+    subscripts: List[str] = list(heredoc_subs)
+    i = 0
+    n = len(s)
+
+    def flush_word() -> None:
+        nonlocal cur_word, in_word, word_has_quotes
+        if in_word:
+            cur_cmd.append("".join(cur_word))
+            cur_word = []
+            in_word = False
+            word_has_quotes = False
+
+    def flush_cmd() -> None:
+        nonlocal cur_cmd
+        flush_word()
+        if cur_cmd:
+            commands.append(cur_cmd)
+            cur_cmd = []
+
+    def consume_redir_target(pos: int) -> int:
+        while pos < n and s[pos] in (" ", "\t"):
+            pos += 1
+        rq = ""
+        while pos < n:
+            rch = s[pos]
+            if rq == "'":
+                if rch == "'":
+                    rq = ""
+                pos += 1
+                continue
+            if rq == '"':
+                if rch == "\\" and pos + 1 < n:
+                    pos += 2
+                    continue
+                if s.startswith("$(", pos) and not s.startswith("$((", pos):
+                    sub_s, next_p = _extract_balanced_cmd_subst(s, pos)
+                    subscripts.append(sub_s)
+                    pos = next_p
+                    continue
+                if rch == '"':
+                    rq = ""
+                pos += 1
+                continue
+            if rch in ("'", '"'):
+                rq = rch
+                pos += 1
+                continue
+            if rch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if rch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+                break
+            pos += 1
+        return pos
+
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r"):
+            flush_word()
+            i += 1
+            continue
+        if ch == "&" and not in_word and i + 1 < n and s[i + 1] == ">":
+            i += 3 if (i + 2 < n and s[i + 2] == ">") else 2
+            i = consume_redir_target(i)
+            continue
+        if ch == "\n" or ch in (";", "&", "|", "(", ")"):
+            flush_cmd()
+            i += 1
+            continue
+        if ch == "#" and not in_word:
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if ch in ("<", ">"):
+            if in_word and not word_has_quotes and "".join(cur_word).isdigit():
+                cur_word = []
+                in_word = False
+            else:
+                flush_word()
+            m_rop = re.match(r"^(?:<<-|<<<|<<|<>|<&|>>|>&|>\||<|>)", s[i:])
+            i += m_rop.end() if m_rop else 1
+            i = consume_redir_target(i)
+            continue
+        if ch == "'":
+            in_word = True
+            word_has_quotes = True
+            i += 1
+            while i < n and s[i] != "'":
+                cur_word.append(_encode_shell_lit_char(s[i]))
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            in_word = True
+            word_has_quotes = True
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n:
+                    nxt_c = s[i + 1]
+                    if nxt_c in ('"', "\\", "$", "`"):
+                        cur_word.append(_encode_shell_lit_char(nxt_c))
+                    else:
+                        cur_word.append("\\")
+                        cur_word.append(_encode_shell_lit_char(nxt_c))
+                    i += 2
+                    continue
+                if s.startswith("$(", i) and not s.startswith("$((", i):
+                    sub_s, next_i = _extract_balanced_cmd_subst(s, i)
+                    subscripts.append(sub_s)
+                    cur_word.append("__SUBST__")
+                    i = next_i
+                    continue
+                if s[i] == "`":
+                    j = i + 1
+                    bt_buf: List[str] = []
+                    while j < n and s[j] != "`":
+                        if s[j] == "\\" and j + 1 < n:
+                            bt_buf.append(s[j + 1])
+                            j += 2
+                            continue
+                        bt_buf.append(s[j])
+                        j += 1
+                    subscripts.append("".join(bt_buf))
+                    cur_word.append("__SUBST__")
+                    i = j + 1 if j < n else n
+                    continue
+                if s[i] in ("*", "?"):
+                    cur_word.append(_encode_shell_lit_char(s[i]))
+                else:
+                    cur_word.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if s.startswith("$(", i) and not s.startswith("$((", i):
+            in_word = True
+            sub_s, next_i = _extract_balanced_cmd_subst(s, i)
+            subscripts.append(sub_s)
+            cur_word.append("__SUBST__")
+            i = next_i
+            continue
+        if ch == "`":
+            in_word = True
+            j = i + 1
+            bt_buf2: List[str] = []
+            while j < n and s[j] != "`":
+                if s[j] == "\\" and j + 1 < n:
+                    bt_buf2.append(s[j + 1])
+                    j += 2
+                    continue
+                bt_buf2.append(s[j])
+                j += 1
+            subscripts.append("".join(bt_buf2))
+            cur_word.append("__SUBST__")
+            i = j + 1 if j < n else n
+            continue
+        if ch == "\\" and i + 1 < n:
+            in_word = True
+            word_has_quotes = True
+            cur_word.append(_encode_shell_lit_char(s[i + 1]))
+            i += 2
+            continue
+        in_word = True
+        cur_word.append(ch)
+        i += 1
+    flush_cmd()
+
+    for cmd_words in commands:
+        if _simple_command_is_gh_release_create(cmd_words, norm_tag, _depth, repo_slug=repo_slug, step_env=step_env):
+            return True
+    for sub_sc in subscripts:
+        if _shell_script_runs_gh_release_create(sub_sc, norm_tag, _depth + 1, repo_slug=repo_slug, step_env=step_env):
+            return True
+    return False
+
+
+def _parse_step_flow_map(
+    step_inner: str,
+    anchors: Optional[Dict[str, object]] = None,
+    inherited_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, object]:
+    step_env: Dict[str, str] = dict(inherited_env or {})
+    step_d: Dict[str, object] = {"if": "", "uses": "", "run": "", "with": {}, "env": step_env}
+    entries = _parse_yaml_flow_map_entries(step_inner)
+    if not entries:
+        return step_d
+    for k, v_raw_orig in entries:
+        if k == "<<":
+            al_m = _extract_yaml_alias_name(v_raw_orig)
+            if al_m and anchors and isinstance(anchors.get(al_m), dict):
+                for mk, mv in anchors[al_m].items():  # type: ignore[union-attr]
+                    if mk in ("if", "uses", "run") and isinstance(mv, str):
+                        step_d[mk] = mv
+                    elif mk == "with" and isinstance(mv, dict):
+                        cur_w = dict(step_d.get("with") or {})  # type: ignore[arg-type]
+                        for wk, wv in mv.items():
+                            cur_w[str(wk)] = str(wv)
+                        step_d["with"] = cur_w
+            continue
+        _, v_raw = _strip_yaml_node_props(v_raw_orig)
+        if k in ("if", "uses", "run"):
+            al_v = _extract_yaml_alias_name(v_raw_orig)
+            if al_v and anchors and isinstance(anchors.get(al_v), str):
+                step_d[k] = str(anchors[al_v])
+            else:
+                step_d[k] = _strip_yaml_inline_comment_and_quotes(v_raw) if v_raw not in ("~", "null") else ""
+        elif k in ("with", "env") and v_raw.startswith("{"):
+            w_inner, _ = _consume_balanced_yaml_flow([v_raw], 0, v_raw, "{", "}")
+            if w_inner is not None:
+                w_entries = _parse_yaml_flow_map_entries(w_inner) or []
+                w_dict: Dict[str, str] = {} if k == "with" else step_env
+                for wk, wv in w_entries:
+                    _, wv_c = _strip_yaml_node_props(wv)
+                    w_dict[wk] = "" if wv_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(wv_c)
+                step_d[k] = w_dict
+    return step_d
+
+
+def _parse_steps_flow_seq(
+    seq_inner: str,
+    anchors: Optional[Dict[str, object]] = None,
+    inherited_env: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, object]]:
+    steps: List[Dict[str, object]] = []
+    for item in _split_yaml_top_level(seq_inner, ","):
+        s_orig = item.strip()
+        al_nm = _extract_yaml_alias_name(s_orig)
+        if al_nm and anchors and isinstance(anchors.get(al_nm), dict):
+            am = anchors[al_nm]  # type: ignore[assignment]
+            st_copy: Dict[str, object] = {
+                "if": str(am.get("if") or ""),  # type: ignore[union-attr]
+                "uses": str(am.get("uses") or ""),  # type: ignore[union-attr]
+                "run": str(am.get("run") or ""),  # type: ignore[union-attr]
+                "with": dict(am.get("with") or {}) if isinstance(am.get("with"), dict) else {},  # type: ignore[union-attr]
+                "env": dict(inherited_env or {}),
+            }
+            steps.append(st_copy)
+            continue
+        _, s = _strip_yaml_node_props(s_orig)
+        if s.startswith("{"):
+            st_inner, _ = _consume_balanced_yaml_flow([s], 0, s, "{", "}")
+            if st_inner is not None:
+                steps.append(_parse_step_flow_map(st_inner, anchors, inherited_env))
+    return steps
+
+
+def _extract_top_level_wf_env(raw_lines: List[str], anchors: Dict[str, object]) -> Dict[str, str]:
+    wf_env: Dict[str, str] = {}
+    n = len(raw_lines)
+    idx = 0
+    while idx < n:
+        rln = raw_lines[idx]
+        if not rln.strip() or rln.lstrip().startswith("#"):
+            idx += 1
+            continue
+        if _yaml_line_indent(rln) == 0:
+            cln = _strip_yaml_line_comment(rln)
+            kv = _match_yaml_key_line(cln)
+            if kv and kv[0] == "env":
+                e_orig = kv[1]
+                e_al = _extract_yaml_alias_name(e_orig)
+                if e_al and isinstance(anchors.get(e_al), dict):
+                    for ek, ev in anchors[e_al].items():  # type: ignore[union-attr]
+                        wf_env[str(ek)] = str(ev)
+                    return wf_env
+                _, e_rest = _strip_yaml_node_props(e_orig)
+                if e_rest.startswith("{"):
+                    e_in, _ = _consume_balanced_yaml_flow(raw_lines, idx, e_rest, "{", "}")
+                    if e_in is not None:
+                        for ek, ev in _parse_yaml_flow_map_entries(e_in) or []:
+                            _, ev_c = _strip_yaml_node_props(ev)
+                            wf_env[ek] = "" if ev_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(ev_c)
+                    return wf_env
+                idx += 1
+                e_child: Optional[int] = None
+                while idx < n:
+                    er = raw_lines[idx]
+                    if not er.strip() or er.lstrip().startswith("#"):
+                        idx += 1
+                        continue
+                    ei = _yaml_line_indent(er)
+                    if ei == 0:
+                        break
+                    if e_child is None:
+                        e_child = ei
+                    if ei != e_child:
+                        idx += 1
+                        continue
+                    ec = _strip_yaml_line_comment(er).strip()
+                    ekv = _match_yaml_key_line(ec)
+                    if ekv:
+                        ek_n, ek_r = ekv
+                        raw_ea = _raw_after_colon_without_props(er, ek_r)
+                        ev_s, nxi = _consume_yaml_scalar(raw_lines, idx, ei, raw_ea)
+                        wf_env[ek_n] = ev_s
+                        idx = max(idx + 1, nxi)
+                        continue
+                    idx += 1
+                return wf_env
+        idx += 1
+    return wf_env
+
+
+def _extract_workflow_jobs_steps(
+    raw_lines: List[str],
+    anchors: Optional[Dict[str, object]] = None,
+) -> List[Tuple[str, List[Dict[str, object]]]]:
+    if anchors is None:
+        anchors = _collect_yaml_anchors(raw_lines)
+    wf_env = _extract_top_level_wf_env(raw_lines, anchors)
+    jobs_out: List[Tuple[str, List[Dict[str, object]]]] = []
+    n = len(raw_lines)
+    idx = 0
+    while idx < n:
+        rln = raw_lines[idx]
+        if not rln.strip() or rln.lstrip().startswith("#"):
+            idx += 1
+            continue
+        if _yaml_line_indent(rln) == 0:
+            cln = _strip_yaml_line_comment(rln)
+            kv = _match_yaml_key_line(cln)
+            if kv and kv[0] == "jobs":
+                j_rest = kv[1]
+                if j_rest.startswith("{"):
+                    j_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, j_rest, "{", "}")
+                    if j_inner is not None:
+                        for _, job_v in _parse_yaml_flow_map_entries(j_inner) or []:
+                            if job_v.startswith("{"):
+                                jb_in, _ = _consume_balanced_yaml_flow([job_v], 0, job_v, "{", "}")
+                                if jb_in is not None:
+                                    job_if = ""
+                                    job_steps: List[Dict[str, object]] = []
+                                    for jk, jv in _parse_yaml_flow_map_entries(jb_in) or []:
+                                        if jk == "if" and jv not in ("~", "null"):
+                                            job_if = _strip_yaml_inline_comment_and_quotes(jv)
+                                        elif jk == "steps" and jv.startswith("["):
+                                            st_seq, _ = _consume_balanced_yaml_flow([jv], 0, jv, "[", "]")
+                                            if st_seq is not None:
+                                                job_steps = _parse_steps_flow_seq(st_seq)
+                                    jobs_out.append((job_if, job_steps))
+                    return jobs_out
+
+                idx += 1
+                jobs_child_ind: Optional[int] = None
+                while idx < n:
+                    j_raw = raw_lines[idx]
+                    if not j_raw.strip() or j_raw.lstrip().startswith("#"):
+                        idx += 1
+                        continue
+                    j_ind = _yaml_line_indent(j_raw)
+                    if j_ind == 0:
+                        break
+                    j_clean = _strip_yaml_line_comment(j_raw).strip()
+                    if not j_clean:
+                        idx += 1
+                        continue
+                    if jobs_child_ind is None:
+                        if j_clean.startswith("{"):
+                            j_inner, _ = _consume_balanced_yaml_flow(raw_lines, idx, j_clean, "{", "}")
+                            if j_inner is not None:
+                                for _, job_v in _parse_yaml_flow_map_entries(j_inner) or []:
+                                    if job_v.startswith("{"):
+                                        jb_in, _ = _consume_balanced_yaml_flow([job_v], 0, job_v, "{", "}")
+                                        if jb_in is not None:
+                                            job_if = ""
+                                            job_steps = []
+                                            for jk, jv in _parse_yaml_flow_map_entries(jb_in) or []:
+                                                if jk == "if" and jv not in ("~", "null"):
+                                                    job_if = _strip_yaml_inline_comment_and_quotes(jv)
+                                                elif jk == "steps" and jv.startswith("["):
+                                                    st_seq, _ = _consume_balanced_yaml_flow([jv], 0, jv, "[", "]")
+                                                    if st_seq is not None:
+                                                        job_steps = _parse_steps_flow_seq(st_seq)
+                                            jobs_out.append((job_if, job_steps))
+                            return jobs_out
+                        jobs_child_ind = j_ind
+                    if j_ind < jobs_child_ind:
+                        break
+                    if j_ind > jobs_child_ind:
+                        idx += 1
+                        continue
+                    job_kv = _match_yaml_key_line(j_clean)
+                    if not job_kv:
+                        idx += 1
+                        continue
+                    job_rest = job_kv[1]
+                    if job_rest.startswith("{"):
+                        jb_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, job_rest, "{", "}")
+                        if jb_in is not None:
+                            job_if = ""
+                            job_steps = []
+                            for jk, jv in _parse_yaml_flow_map_entries(jb_in) or []:
+                                if jk == "if" and jv not in ("~", "null"):
+                                    job_if = _strip_yaml_inline_comment_and_quotes(jv)
+                                elif jk == "steps" and jv.startswith("["):
+                                    st_seq, _ = _consume_balanced_yaml_flow([jv], 0, jv, "[", "]")
+                                    if st_seq is not None:
+                                        job_steps = _parse_steps_flow_seq(st_seq)
+                            jobs_out.append((job_if, job_steps))
+                        idx = max(idx + 1, next_i)
+                        continue
+
+                    job_ind = j_ind
+                    job_prop_ind: Optional[int] = None
+                    job_if = ""
+                    job_env: Dict[str, str] = {}
+                    job_steps = []
+                    idx += 1
+                    while idx < n:
+                        jp_raw = raw_lines[idx]
+                        if not jp_raw.strip() or jp_raw.lstrip().startswith("#"):
+                            idx += 1
+                            continue
+                        jp_ind = _yaml_line_indent(jp_raw)
+                        if jp_ind <= job_ind:
+                            break
+                        jp_clean = _strip_yaml_line_comment(jp_raw).strip()
+                        if not jp_clean:
+                            idx += 1
+                            continue
+                        if job_prop_ind is None:
+                            job_prop_ind = jp_ind
+                        if jp_ind != job_prop_ind:
+                            idx += 1
+                            continue
+                        jp_kv = _match_yaml_key_line(jp_clean)
+                        if not jp_kv:
+                            idx += 1
+                            continue
+                        pkey, prest_orig = jp_kv
+                        _, prest = _strip_yaml_node_props(prest_orig)
+                        if pkey == "if":
+                            if_al = _extract_yaml_alias_name(prest_orig)
+                            if if_al and isinstance(anchors.get(if_al), str):
+                                job_if = str(anchors[if_al])
+                                idx += 1
+                                continue
+                            raw_if_after = _raw_after_colon_without_props(jp_raw, prest_orig)
+                            job_if, next_i = _consume_yaml_scalar(raw_lines, idx, jp_ind, raw_if_after)
+                            idx = max(idx + 1, next_i)
+                            continue
+                        if pkey == "env":
+                            env_al = _extract_yaml_alias_name(prest_orig)
+                            if env_al and isinstance(anchors.get(env_al), dict):
+                                for ek, ev in anchors[env_al].items():  # type: ignore[union-attr]
+                                    job_env[str(ek)] = str(ev)
+                                idx += 1
+                                continue
+                            if prest.startswith("{"):
+                                je_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, prest, "{", "}")
+                                if je_in is not None:
+                                    for ek, ev in _parse_yaml_flow_map_entries(je_in) or []:
+                                        _, ev_c = _strip_yaml_node_props(ev)
+                                        job_env[ek] = "" if ev_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(ev_c)
+                                idx = max(idx + 1, next_i)
+                                continue
+                            idx += 1
+                            je_child: Optional[int] = None
+                            while idx < n:
+                                jer = raw_lines[idx]
+                                if not jer.strip() or jer.lstrip().startswith("#"):
+                                    idx += 1
+                                    continue
+                                jei = _yaml_line_indent(jer)
+                                if jei <= jp_ind:
+                                    break
+                                if je_child is None:
+                                    je_child = jei
+                                if jei != je_child:
+                                    idx += 1
+                                    continue
+                                jec = _strip_yaml_line_comment(jer).strip()
+                                jekv = _match_yaml_key_line(jec)
+                                if jekv:
+                                    jek_n, jek_r = jekv
+                                    raw_jea = _raw_after_colon_without_props(jer, jek_r)
+                                    jev_s, nxi = _consume_yaml_scalar(raw_lines, idx, jei, raw_jea)
+                                    job_env[jek_n] = jev_s
+                                    idx = max(idx + 1, nxi)
+                                    continue
+                                idx += 1
+                            continue
+                        if pkey == "steps":
+                            if prest.startswith("["):
+                                st_seq, next_i = _consume_balanced_yaml_flow(raw_lines, idx, prest, "[", "]")
+                                if st_seq is not None:
+                                    job_steps.extend(_parse_steps_flow_seq(st_seq, anchors, {**wf_env, **job_env}))
+                                idx = max(idx + 1, next_i)
+                                continue
+                            idx += 1
+                            peek_s = idx
+                            while peek_s < n and (not raw_lines[peek_s].strip() or raw_lines[peek_s].lstrip().startswith("#")):
+                                peek_s += 1
+                            if peek_s < n and _yaml_line_indent(raw_lines[peek_s]) > jp_ind:
+                                pk_s_clean = _strip_yaml_line_comment(raw_lines[peek_s]).strip()
+                                _, pk_s_np = _strip_yaml_node_props(pk_s_clean)
+                                if pk_s_np.startswith("["):
+                                    st_seq, next_i = _consume_balanced_yaml_flow(raw_lines, peek_s, pk_s_np, "[", "]")
+                                    if st_seq is not None:
+                                        job_steps.extend(_parse_steps_flow_seq(st_seq, anchors, {**wf_env, **job_env}))
+                                    idx = max(peek_s + 1, next_i)
+                                    continue
+                            while idx < n:
+                                st_raw = raw_lines[idx]
+                                if not st_raw.strip() or st_raw.lstrip().startswith("#"):
+                                    idx += 1
+                                    continue
+                                st_ind = _yaml_line_indent(st_raw)
+                                st_clean = _strip_yaml_line_comment(st_raw).strip()
+                                st_is_dash = st_clean == "-" or st_clean.startswith(("- ", "-\t"))
+                                if st_ind < jp_ind or (st_ind == jp_ind and not st_is_dash):
+                                    break
+                                if not st_is_dash:
+                                    break
+                                after_dash_clean = st_clean[1:].strip()
+                                if after_dash_clean.startswith("{"):
+                                    fl_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, after_dash_clean, "{", "}")
+                                    if fl_in is not None:
+                                        job_steps.append(_parse_step_flow_map(fl_in))
+                                    idx = max(idx + 1, next_i)
+                                    continue
+                                if after_dash_clean == "":
+                                    pk_f = idx + 1
+                                    while pk_f < n and (not raw_lines[pk_f].strip() or raw_lines[pk_f].lstrip().startswith("#")):
+                                        pk_f += 1
+                                    if pk_f < n and _yaml_line_indent(raw_lines[pk_f]) > st_ind:
+                                        pk_f_clean = _strip_yaml_line_comment(raw_lines[pk_f]).strip()
+                                        if pk_f_clean.startswith("{"):
+                                            fl_in, next_i = _consume_balanced_yaml_flow(raw_lines, pk_f, pk_f_clean, "{", "}")
+                                            if fl_in is not None:
+                                                job_steps.append(_parse_step_flow_map(fl_in))
+                                            idx = max(pk_f + 1, next_i)
+                                            continue
+
+                                step_d: Dict[str, object] = {"if": "", "uses": "", "run": "", "with": {}, "env": {}}
+                                step_with: Dict[str, str] = {}
+                                step_env_d: Dict[str, str] = {}
+                                step_key_ind: Optional[int] = None
+                                raw_stripped = st_raw.lstrip()
+                                raw_after_dash = raw_stripped[1:]
+                                st_al = _extract_yaml_alias_name(after_dash_clean)
+                                if st_al and anchors and isinstance(anchors.get(st_al), dict):
+                                    am = anchors[st_al]  # type: ignore[assignment]
+                                    job_steps.append({
+                                        "if": str(am.get("if") or ""),  # type: ignore[union-attr]
+                                        "uses": str(am.get("uses") or ""),  # type: ignore[union-attr]
+                                        "run": str(am.get("run") or ""),  # type: ignore[union-attr]
+                                        "with": dict(am.get("with") or {}) if isinstance(am.get("with"), dict) else {},  # type: ignore[union-attr]
+                                        "env": {},
+                                    })
+                                    idx += 1
+                                    continue
+                                _, after_dash_np = _strip_yaml_node_props(after_dash_clean)
+                                if after_dash_np.startswith("{"):
+                                    fl_in, next_i = _consume_balanced_yaml_flow(raw_lines, idx, after_dash_np, "{", "}")
+                                    if fl_in is not None:
+                                        job_steps.append(_parse_step_flow_map(fl_in, anchors))
+                                    idx = max(idx + 1, next_i)
+                                    continue
+                                pad_len = len(raw_after_dash) - len(raw_after_dash.lstrip())
+                                first_prop_raw = raw_after_dash.lstrip()
+                                _, first_prop_np = _strip_yaml_node_props(first_prop_raw)
+                                if after_dash_np:
+                                    inline_ind = st_ind + 1 + len(raw_after_dash[:pad_len].expandtabs(2))
+                                    synth_line = (" " * inline_ind) + first_prop_np
+                                    step_key_ind = inline_ind
+                                    cur_lines = raw_lines[:idx] + [synth_line] + raw_lines[idx + 1 :]
+                                    sk_idx = idx
+                                else:
+                                    cur_lines = raw_lines
+                                    sk_idx = idx + 1
+
+                                while sk_idx < len(cur_lines):
+                                    sk_raw = cur_lines[sk_idx]
+                                    if not sk_raw.strip() or sk_raw.lstrip().startswith("#"):
+                                        sk_idx += 1
+                                        continue
+                                    sk_ind = _yaml_line_indent(sk_raw)
+                                    if sk_idx > idx and sk_ind <= st_ind:
+                                        break
+                                    sk_clean = _strip_yaml_line_comment(sk_raw).strip()
+                                    if not sk_clean:
+                                        sk_idx += 1
+                                        continue
+                                    if step_key_ind is None:
+                                        step_key_ind = sk_ind
+                                    if sk_ind != step_key_ind:
+                                        sk_idx += 1
+                                        continue
+                                    sk_kv = _match_yaml_key_line(sk_clean)
+                                    if not sk_kv:
+                                        sk_idx += 1
+                                        continue
+                                    s_key, s_rest_orig = sk_kv
+                                    if s_key == "<<":
+                                        al_m = _extract_yaml_alias_name(s_rest_orig)
+                                        if al_m and anchors and isinstance(anchors.get(al_m), dict):
+                                            for mk, mv in anchors[al_m].items():  # type: ignore[union-attr]
+                                                if mk in ("if", "uses", "run") and not step_d.get(mk) and isinstance(mv, str):
+                                                    step_d[mk] = mv
+                                                elif mk == "with" and isinstance(mv, dict):
+                                                    for wk, wv in mv.items():
+                                                        step_with.setdefault(str(wk), str(wv))
+                                        sk_idx += 1
+                                        continue
+                                    s_al = _extract_yaml_alias_name(s_rest_orig)
+                                    if s_key in ("if", "uses", "run"):
+                                        if s_al and anchors and isinstance(anchors.get(s_al), str):
+                                            step_d[s_key] = str(anchors[s_al])
+                                            sk_idx += 1
+                                            continue
+                                        raw_s_after = _raw_after_colon_without_props(sk_raw, s_rest_orig)
+                                        val_s, next_si = _consume_yaml_scalar(cur_lines, sk_idx, sk_ind, raw_s_after)
+                                        step_d[s_key] = val_s
+                                        sk_idx = max(sk_idx + 1, next_si)
+                                        continue
+                                    if s_key in ("with", "env"):
+                                        target_map = step_with if s_key == "with" else step_env_d
+                                        if s_al and anchors and isinstance(anchors.get(s_al), dict):
+                                            for wk, wv in anchors[s_al].items():  # type: ignore[union-attr]
+                                                target_map[str(wk)] = str(wv)
+                                            sk_idx += 1
+                                            continue
+                                        _, s_rest = _strip_yaml_node_props(s_rest_orig)
+                                        if s_rest.startswith("{"):
+                                            w_in, next_si = _consume_balanced_yaml_flow(cur_lines, sk_idx, s_rest, "{", "}")
+                                            if w_in is not None:
+                                                for wk, wv in _parse_yaml_flow_map_entries(w_in) or []:
+                                                    _, wv_c = _strip_yaml_node_props(wv)
+                                                    target_map[wk] = "" if wv_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(wv_c)
+                                            sk_idx = max(sk_idx + 1, next_si)
+                                            continue
+                                        sk_idx += 1
+                                        w_child_ind: Optional[int] = None
+                                        while sk_idx < len(cur_lines):
+                                            w_raw = cur_lines[sk_idx]
+                                            if not w_raw.strip() or w_raw.lstrip().startswith("#"):
+                                                sk_idx += 1
+                                                continue
+                                            w_ind = _yaml_line_indent(w_raw)
+                                            if w_ind <= sk_ind:
+                                                break
+                                            w_clean = _strip_yaml_line_comment(w_raw).strip()
+                                            if not w_clean:
+                                                sk_idx += 1
+                                                continue
+                                            if w_child_ind is None:
+                                                _, w_np = _strip_yaml_node_props(w_clean)
+                                                if w_np.startswith("{"):
+                                                    w_in, next_wi = _consume_balanced_yaml_flow(cur_lines, sk_idx, w_np, "{", "}")
+                                                    if w_in is not None:
+                                                        for wk, wv in _parse_yaml_flow_map_entries(w_in) or []:
+                                                            _, wv_c = _strip_yaml_node_props(wv)
+                                                            target_map[wk] = "" if wv_c in ("~", "null") else _strip_yaml_inline_comment_and_quotes(wv_c)
+                                                    sk_idx = max(sk_idx + 1, next_wi)
+                                                    break
+                                                w_child_ind = w_ind
+                                            if w_ind != w_child_ind:
+                                                sk_idx += 1
+                                                continue
+                                            w_kv = _match_yaml_key_line(w_clean)
+                                            if not w_kv:
+                                                sk_idx += 1
+                                                continue
+                                            wk_name, wk_rest_orig = w_kv
+                                            wk_al = _extract_yaml_alias_name(wk_rest_orig)
+                                            if wk_al and anchors and isinstance(anchors.get(wk_al), str):
+                                                target_map[wk_name] = str(anchors[wk_al])
+                                                sk_idx += 1
+                                                continue
+                                            raw_wk_after = _raw_after_colon_without_props(w_raw, wk_rest_orig)
+                                            wv_val, next_wi = _consume_yaml_scalar(cur_lines, sk_idx, w_ind, raw_wk_after)
+                                            target_map[wk_name] = wv_val
+                                            sk_idx = max(sk_idx + 1, next_wi)
+                                        continue
+                                    sk_idx += 1
+                                step_d["with"] = step_with
+                                step_d["env"] = step_env_d
+                                job_steps.append(step_d)
+                                idx = max(idx + 1, sk_idx)
+                            continue
+                        idx += 1
+                    for st_item in job_steps:
+                        merged_e = dict(wf_env)
+                        merged_e.update(job_env)
+                        st_e = st_item.get("env")
+                        if isinstance(st_e, dict):
+                            merged_e.update({str(k): str(v) for k, v in st_e.items()})
+                        st_item["env"] = merged_e
+                    jobs_out.append((job_if, job_steps))
+                return jobs_out
+        idx += 1
+    return jobs_out
+
+
+def _action_tag_input_matches(raw_tn: str, norm_tag: str, expand_tauri_ver: bool = False, repo_slug: str = "") -> bool:
+    if not raw_tn or raw_tn in ("~", "null") or not norm_tag:
+        return True
+    res_tn, has_unk = _resolve_gha_template_str(raw_tn, norm_tag, allow_repo_placeholder=False, repo_slug=repo_slug)
+    if has_unk or "__GHA_EXPR__" in res_tn:
+        return True
+    if expand_tauri_ver:
+        ver_no_v = norm_tag[1:] if norm_tag.startswith("v") else norm_tag
+        res_tn = res_tn.replace("__VERSION__", ver_no_v)
+    if any(mc in res_tn for mc in ("$", "`", "*", "?")):
+        return True
+    if res_tn.startswith("refs/tags/"):
+        res_tn = res_tn[10:]
+    return res_tn.strip() == norm_tag
+
+
+def _step_creates_release_for_tag(step_d: Dict[str, object], norm_tag: str, repo_slug: str = "") -> bool:
+    step_if = str(step_d.get("if") or "")
+    if _gh_if_excludes_tag_push(step_if, norm_tag):
+        return False
+    env_raw = step_d.get("env")
+    step_env: Dict[str, str] = {str(k): str(v) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
+    uses_val = str(step_d.get("uses") or "").strip()
+    if uses_val:
+        w_raw = step_d.get("with")
+        w_map = w_raw if isinstance(w_raw, dict) else {}
+        if re.search(r"(?:^|/)softprops/action-gh-release(?:@|$)", uses_val):
+            rep_soft = str(w_map.get("repository") or "").strip()
+            if rep_soft and rep_soft not in ("~", "null") and not _repo_target_matches_current(rep_soft, norm_tag, repo_slug, step_env):
+                return False
+            tn_soft = str(w_map.get("tag_name") or "").strip()
+            return _action_tag_input_matches(tn_soft, norm_tag, expand_tauri_ver=False, repo_slug=repo_slug)
+        if re.search(r"(?:^|/)ncipollo/release-action(?:@|$)", uses_val):
+            rep_nc = str(w_map.get("repository") or "").strip()
+            own_nc = str(w_map.get("owner") or "").strip()
+            rnm_nc = str(w_map.get("repo") or "").strip()
+            if rep_nc and rep_nc not in ("~", "null") and not _repo_target_matches_current(rep_nc, norm_tag, repo_slug, step_env):
+                return False
+            if (own_nc and own_nc not in ("~", "null")) or (rnm_nc and rnm_nc not in ("~", "null")):
+                comb_nc = f"{own_nc or '__CURRENT_OWNER__'}/{rnm_nc or '__CURRENT_REPO_NAME__'}"
+                if not _repo_target_matches_current(comb_nc, norm_tag, repo_slug, step_env):
+                    return False
+            tn_nc = str(w_map.get("tag") or w_map.get("tag_name") or "").strip()
+            return _action_tag_input_matches(tn_nc, norm_tag, expand_tauri_ver=False, repo_slug=repo_slug)
+        if re.search(r"(?:^|/)tauri-apps/tauri-action(?:@|$)", uses_val):
+            t_owner = str(w_map.get("owner") or "").strip()
+            t_repo = str(w_map.get("repo") or "").strip()
+            if (t_owner and t_owner not in ("~", "null")) or (t_repo and t_repo not in ("~", "null")):
+                comb_t = f"{t_owner or '__CURRENT_OWNER__'}/{t_repo or '__CURRENT_REPO_NAME__'}"
+                if not _repo_target_matches_current(comb_t, norm_tag, repo_slug, step_env):
+                    return False
+            rn = str(w_map.get("releaseName") or "").strip()
+            tn = str(w_map.get("tagName") or "").strip()
+            rid = str(w_map.get("releaseId") or "").strip()
+            if not rn or rn in ("~", "null") or not tn or tn in ("~", "null"):
+                return False
+            rn_res, rn_unk = _resolve_gha_template_str(rn, norm_tag, allow_repo_placeholder=True, repo_slug=repo_slug)
+            if not rn_unk and not rn_res.strip():
+                return False
+            tn_res, tn_unk = _resolve_gha_template_str(tn, norm_tag, allow_repo_placeholder=True, repo_slug=repo_slug)
+            if not tn_unk and not tn_res.strip():
+                return False
+            if rid and rid not in ("~", "null"):
+                rid_res, rid_unk = _resolve_gha_template_str(rid, norm_tag, allow_repo_placeholder=True, repo_slug=repo_slug)
+                if rid_unk:
+                    return False
+                rid_s = rid_res.strip()
+                if rid_s:
+                    try:
+                        rid_num = float(int(rid_s, 0)) if rid_s.lower().startswith(("0x", "0b", "0o")) else float(rid_s)
+                        rid_truthy = False if rid_s.lower() in ("nan", "+nan", "-nan") else (rid_num != 0.0)
+                    except ValueError:
+                        rid_truthy = False
+                    if rid_truthy:
+                        return False
+            return _action_tag_input_matches(tn, norm_tag, expand_tauri_ver=True, repo_slug=repo_slug)
+    run_val = str(step_d.get("run") or "")
+    if run_val and _shell_script_runs_gh_release_create(run_val, norm_tag, repo_slug=repo_slug, step_env=step_env):
+        return True
+    return False
+
+
+def _wf_jobs_create_release_for_tag(
+    jobs_steps: List[Tuple[str, List[Dict[str, object]]]],
+    norm_tag: str,
+    repo_slug: str = "",
+) -> bool:
+    for job_if, steps in jobs_steps:
+        if _gh_if_excludes_tag_push(job_if, norm_tag):
+            continue
+        for st in steps:
+            if _step_creates_release_for_tag(st, norm_tag, repo_slug=repo_slug):
+                return True
+    return False
+
+
+def _synthesize_semver_comp_samples(seg_pat: str) -> List[str]:
+    p = seg_pat.strip()
+    if not p or p in ("*", "**"):
+        return ["0", "1"]
+    if re.fullmatch(r"0|[1-9][0-9]*", p):
+        return [p]
+    for cand_i in range(0, 100):
+        cs = str(cand_i)
+        if _gh_ref_pattern_match(cs, p):
+            return [cs]
+    out_chars: List[str] = []
+    i = 0
+    n = len(p)
+    while i < n:
+        ch = p[i]
+        if ch == "*":
+            if not out_chars:
+                out_chars.append("1")
+            i += 1
+        elif ch == "?":
+            out_chars.append("1")
+            i += 1
+        elif ch == "[":
+            end_b = p.find("]", i + 1)
+            if end_b != -1:
+                cls_p = p[i : end_b + 1]
+                picked = "1"
+                for d_ch in "1234567890":
+                    if _gh_ref_pattern_match(d_ch, cls_p):
+                        picked = d_ch
+                        break
+                out_chars.append(picked)
+                i = end_b + 1
+            else:
+                out_chars.append("1")
+                i += 1
+        elif ch.isdigit():
+            out_chars.append(ch)
+            i += 1
+        else:
+            i += 1
+    cand_s = "".join(out_chars).lstrip("0") or "0"
+    return [cand_s]
+
+
+def workflow_creates_semver_release(
+    wtxt: str,
+    target_tags: Optional[Tuple[str, ...]] = None,
+    repo_slug: str = "",
+) -> bool:
+    if wtxt.startswith("\ufeff"):
+        wtxt = wtxt[1:]
+    raw_lines = wtxt.splitlines()
+    anchors = _collect_yaml_anchors(raw_lines)
+    jobs_steps = _extract_workflow_jobs_steps(raw_lines, anchors=anchors)
+    if not jobs_steps:
+        return False
+
+    can_run_on_tags, unrestricted_push, saw_tags, saw_ignore, tag_pats, ignore_pats = _extract_on_push_tag_filters(
+        raw_lines,
+        anchors=anchors,
+    )
+    if not can_run_on_tags:
+        return False
+    if not unrestricted_push and not saw_tags and not saw_ignore:
+        return False
+
+    def _norm_caller_tag(t: str) -> str:
+        return t[10:] if t.startswith("refs/tags/") else t
+
+    if target_tags is None:
+        probe_list = [
+            "v0.1.0",
+            "v0.1.1",
+            "v0.1.0-alpha.1",
+            "v0.1.0-beta.1",
+            "v0.1.0-rc.1",
+            "v1.0.0",
+            "v1.0.1",
+            "v1.2.3",
+            "v1.0.0-alpha.1",
+            "v1.0.0-beta.1",
+            "v1.0.0-beta.1",
+            "v1.0.0-rc.1",
+            "v2.0.0",
+            "v2.0.1",
+            "v2.0.0-alpha.1",
+            "v2.0.0-beta.1",
+            "v2.0.0-rc.1",
+            "v3.0.0",
+        ]
+        probe_list = list(dict.fromkeys(probe_list))
+        seen_nums: List[int] = []
+        seen_maj_min: List[Tuple[int, int]] = []
+        cond_sources: List[str] = []
+        for j_if, sts in jobs_steps:
+            if j_if:
+                cond_sources.append(j_if)
+            for st_d in sts:
+                st_if_s = str(st_d.get("if") or "")
+                if st_if_s:
+                    cond_sources.append(st_if_s)
+                st_run_s = str(st_d.get("run") or "")
+                if st_run_s:
+                    cond_sources.append(st_run_s)
+                w_d = st_d.get("with")
+                if isinstance(w_d, dict):
+                    for wv_s in w_d.values():
+                        if wv_s:
+                            cond_sources.append(str(wv_s))
+        for raw_pat in tag_pats + ignore_pats + cond_sources:
+            for sv in re.findall(
+                r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)\.(?:0|[1-9][0-9]*))?",
+                raw_pat,
+            ):
+                norm_sv = sv if sv.startswith("v") else f"v{sv}"
+                if norm_sv not in probe_list:
+                    probe_list.append(norm_sv)
+                base_sv = norm_sv.split("-", 1)[0]
+                for pre_sfx in ("", "-alpha.1", "-beta.1", "-rc.1"):
+                    cand_sv = f"{base_sv}{pre_sfx}"
+                    if cand_sv not in probe_list:
+                        probe_list.append(cand_sv)
+        for raw_pat in tag_pats + ignore_pats:
+            clean_p = raw_pat[1:] if raw_pat.startswith("!") else raw_pat
+            if clean_p.startswith("refs/tags/"):
+                clean_p = clean_p[10:]
+            p_core = clean_p[1:] if clean_p.startswith(("v", "V")) else clean_p
+            dot_segs = p_core.split(".")
+            if len(dot_segs) >= 3:
+                s_maj = _synthesize_semver_comp_samples(dot_segs[0])
+                s_min = _synthesize_semver_comp_samples(dot_segs[1])
+                patch_head = dot_segs[2].split("-", 1)[0]
+                s_pat = _synthesize_semver_comp_samples(patch_head)
+                for ma in s_maj[:2]:
+                    for mi in s_min[:2]:
+                        for pa in s_pat[:2]:
+                            for pre_sfx in ("", "-alpha.1", "-beta.1", "-rc.1"):
+                                syn_t = f"v{ma}.{mi}.{pa}{pre_sfx}"
+                                if syn_t not in probe_list:
+                                    probe_list.append(syn_t)
+            for maj_s, min_s in re.findall(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", raw_pat):
+                try:
+                    mm = (int(maj_s), int(min_s))
+                except ValueError:
+                    continue
+                if 0 <= mm[0] <= 9999 and 0 <= mm[1] <= 9999 and mm not in seen_maj_min:
+                    seen_maj_min.append(mm)
+                    if len(seen_maj_min) >= 24:
+                        break
+            for d_str in re.findall(r"\d+", raw_pat):
+                try:
+                    num = int(d_str)
+                except ValueError:
+                    continue
+                if 0 <= num <= 9999 and num not in seen_nums:
+                    seen_nums.append(num)
+                    if len(seen_nums) >= 16:
+                        break
+        for maj_i, min_i in seen_maj_min:
+            for cand in (
+                f"v{maj_i}.{min_i}.0",
+                f"v{maj_i}.{min_i}.1",
+                f"v{maj_i}.{min_i}.0-alpha.1",
+                f"v{maj_i}.{min_i}.0-beta.1",
+                f"v{maj_i}.{min_i}.0-rc.1",
+                f"v{maj_i}.{min_i + 1}.0",
+                f"v1.{maj_i}.{min_i}",
+                f"v0.{maj_i}.{min_i}",
+            ):
+                if cand not in probe_list:
+                    probe_list.append(cand)
+        for num in seen_nums:
+            for cand in (
+                f"v{num}.0.0",
+                f"v{num}.0.1",
+                f"v{num}.0.0-alpha.1",
+                f"v{num}.0.0-beta.1",
+                f"v{num}.0.0-rc.1",
+                f"v{num + 1}.0.0",
+                f"v1.{num}.0",
+                f"v0.{num}.0",
+                f"v1.0.{num}",
+                f"v0.1.{num}",
+                f"v1.2.{num}",
+                f"v1.0.{num}-rc.1",
+                f"v1.0.{num + 1}",
+            ):
+                if cand not in probe_list:
+                    probe_list.append(cand)
+        effective_tags: Tuple[str, ...] = tuple(probe_list)
+    else:
+        effective_tags = tuple(_norm_caller_tag(t) for t in target_tags if t)
+
+    for t in effective_tags:
+        if unrestricted_push:
+            matched = True
+        elif saw_tags:
+            if not tag_pats:
+                matched = False
+            else:
+                matched = False
+                for raw_p in tag_pats:
+                    neg = raw_p.startswith("!")
+                    pat = raw_p[1:] if neg else raw_p
+                    if not pat:
+                        continue
+                    if _gh_ref_pattern_match(t, pat):
+                        matched = not neg
+        else:
+            matched = True
+        if matched and not unrestricted_push and any(_gh_ref_pattern_match(t, ig) for ig in ignore_pats if ig):
+            matched = False
+        if matched and _wf_jobs_create_release_for_tag(jobs_steps, t, repo_slug=repo_slug):
+            return True
+    return False
+
+
+# Normalized SHA-256 hashes of historical official release-preflight.sh templates.
+# Append prior normalized template hashes here whenever a future release changes release-preflight.sh
+# so lossless hot-upgrades continue without parsing arbitrary customized Bash.
+KNOWN_HISTORICAL_RPF_TEMPLATE_SHA256S: Tuple[str, ...] = ()
+_RPF_TEMPLATE_HASH_CACHE: Dict[str, Tuple[str, ...]] = {}
+
+_RPF_CANONICAL_STR_RE = r"""(?:"(?:\\[^\n\r]|[^"\\$`\n\r])*"|'[^'\n\r]*'|[A-Za-z0-9._/-]*)"""
+_LPR_VERIFY_LINE_RE = re.compile(r"^DEFAULT_VERIFY_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_LPR_PEER_LINE_RE = re.compile(r"^DEFAULT_PEER_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_RPF_BUILD_LINE_RE = re.compile(r"^DEFAULT_RELEASE_BUILD_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_RPF_PEER_LINE_RE = re.compile(r"^DEFAULT_PEER_CMD=" + _RPF_CANONICAL_STR_RE + r"(?:[ \t]+#[^\n\r]*)?[ \t]*$", re.M)
+_RPF_PUB_LINE_RE = re.compile(
+    r"""^DEFAULT_RELEASE_ASSET_PUBLISHER=(?:"([A-Za-z0-9._-]*)"|'([A-Za-z0-9._-]*)'|([A-Za-z0-9._-]*))(?:[ \t]+#[^\n\r]*)?[ \t]*$""",
+    re.M,
+)
+
+
+def _normalize_canonical_rpf(script_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Normalize the 3 canonical DEFAULT_* header lines of an official release-preflight.sh template."""
+    if "\x00" in script_text or "\r" in script_text:
+        return None, None, "NUL or CR byte not allowed in canonical release-preflight.sh"
+    build_matches = list(_RPF_BUILD_LINE_RE.finditer(script_text))
+    if len(build_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_RELEASE_BUILD_CMD assignment, found {len(build_matches)}"
+    out = (
+        script_text[: build_matches[0].start()]
+        + 'DEFAULT_RELEASE_BUILD_CMD="<CANONICAL>"'
+        + script_text[build_matches[0].end() :]
+    )
+    peer_matches = list(_RPF_PEER_LINE_RE.finditer(out))
+    if len(peer_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_PEER_CMD assignment, found {len(peer_matches)}"
+    out = out[: peer_matches[0].start()] + 'DEFAULT_PEER_CMD="<CANONICAL>"' + out[peer_matches[0].end() :]
+    pub_matches = list(_RPF_PUB_LINE_RE.finditer(out))
+    if len(pub_matches) != 1:
+        return None, None, f"Expected 1 canonical DEFAULT_RELEASE_ASSET_PUBLISHER assignment, found {len(pub_matches)}"
+    m_pub = pub_matches[0]
+    pub_val = (
+        m_pub.group(1)
+        if m_pub.group(1) is not None
+        else (m_pub.group(2) if m_pub.group(2) is not None else (m_pub.group(3) or ""))
+    )
+    out = out[: m_pub.start()] + 'DEFAULT_RELEASE_ASSET_PUBLISHER="<CANONICAL>"' + out[m_pub.end() :]
+    return hashlib.sha256(out.encode("utf-8")).hexdigest(), pub_val, None
+
+
+def _get_known_rpf_template_hashes(bundle_root: Optional[pathlib.Path] = None) -> Tuple[str, ...]:
+    root = bundle_root or resolve_bundle_root()
+    cache_key = str(root.resolve())
+    cached = _RPF_TEMPLATE_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    hashes: List[str] = list(KNOWN_HISTORICAL_RPF_TEMPLATE_SHA256S)
+    for pb_name in (CLI_PLAYBOOK_NAME, ORCA_PLAYBOOK_NAME):
+        pb_path = root / pb_name
+        if pb_path.is_file():
+            rpf_tpl = extract_fenced_blocks_in_section(pb_path.read_text(encoding="utf-8"), r"^#### 2\.5 ")[0]
+            digest, _, err = _normalize_canonical_rpf(rpf_tpl)
+            if err or not digest:
+                raise ValueError(f"Official {pb_name} release-preflight.sh template failed canonical normalization: {err}")
+            if digest not in hashes:
+                hashes.append(digest)
+    result = tuple(hashes)
+    _RPF_TEMPLATE_HASH_CACHE[cache_key] = result
+    return result
+
+
+def extract_release_asset_publisher_config(
+    script_text: str,
+    bundle_root: Optional[pathlib.Path] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Preserve DEFAULT_RELEASE_ASSET_PUBLISHER only from canonical official release-preflight.sh templates."""
+    supported_hint = "|".join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)
+    if "\x00" in script_text:
+        return (
+            None,
+            None,
+            f"Embedded NUL byte not allowed in release-preflight.sh; pass --release-asset-publisher <{supported_hint}|clear>",
+        )
+    known_hashes = _get_known_rpf_template_hashes(bundle_root)
+    digest, pub_val, norm_err = _normalize_canonical_rpf(script_text)
+    if norm_err is None and digest in known_hashes:
+        assert pub_val is not None
+        if pub_val != "" and pub_val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+            return (
+                None,
+                pub_val,
+                f"Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER={pub_val!r}: pass --release-asset-publisher <{supported_hint}|clear> to replace it",
+            )
+        if pub_val == "":
+            return 'DEFAULT_RELEASE_ASSET_PUBLISHER=""', "", None
+        return f'DEFAULT_RELEASE_ASSET_PUBLISHER="{pub_val}"', pub_val, None
+
+    # Legacy pre-v3.4 / pre-v2.4 release-preflight.sh had no DEFAULT_RELEASE_ASSET_PUBLISHER variable at all.
+    # Allow silent upgrade to the fail-closed default ("") only when neither the variable nor its prefix appears;
+    # otherwise fail closed so customized scripts never silently revert policy or promote local-explicit.
+    if "DEFAULT_RELEASE_ASSET_PUBLISHER" not in script_text and "DEFAULT_RELEASE_ASSET_" not in script_text:
+        return None, None, None
+
+    return (
+        None,
+        None,
+        f"Existing release-preflight.sh has custom or non-canonical changes affecting DEFAULT_RELEASE_ASSET_PUBLISHER; pass --release-asset-publisher <{supported_hint}|clear> to confirm the intended distribution policy",
+    )
 
 
 def replace_bash_assignment(script_text: str, var_name: str, replacement_line: str) -> str:
@@ -318,8 +4581,8 @@ def replace_bash_assignment(script_text: str, var_name: str, replacement_line: s
 
 
 def escape_bash_double_quoted(val: str) -> str:
-    if "\n" in val or "\r" in val:
-        raise ValueError("Single-line shell command variable cannot contain newline characters")
+    if "\n" in val or "\r" in val or "\x00" in val:
+        raise ValueError("Single-line shell command variable cannot contain NUL or newline characters")
     return (
         val.replace("\\", "\\\\")
         .replace('"', '\\"')
@@ -334,22 +4597,169 @@ def escape_toml_basic_string(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
 
 
-def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
-    parts = re.split(
-        r"(?=(?:^      #[^\n]*\n)*^      - (?:name|uses|run|id): )",
-        wf_text,
-        flags=re.M,
-    )
+def _locate_gate5_run_span(step_txt: str) -> Optional[Tuple[int, int, List[str]]]:
+    """Locate the `run:` property line range `(start_line_idx, end_line_idx, body_lines)` inside a single indent-6 YAML step."""
+    lines = step_txt.splitlines(True)
+    step_item_idxs = [i for i, ln in enumerate(lines) if re.match(r"^      -(?:[ \t]|$)", ln)]
+    if len(step_item_idxs) != 1:
+        return None
+    run_idx = -1
+    run_after = ""
+    for i in range(step_item_idxs[0], len(lines)):
+        ln_no_eol = lines[i].rstrip("\r\n")
+        m_r = re.match(r"^(?:      -[ \t]+|        )run:[ \t]*(.*)$", ln_no_eol)
+        if m_r:
+            run_idx = i
+            run_after = m_r.group(1)
+            break
+    if run_idx == -1:
+        return None
+    m_blk = re.match(r"^(?:([|>][0-9+-]*)[ \t]*(?:#.*)?|(?:#.*)?)$", run_after.strip())
+    if m_blk:
+        end_idx = run_idx + 1
+        raw_body: List[str] = []
+        while end_idx < len(lines):
+            bln = lines[end_idx]
+            bstripped = bln.strip()
+            if not bstripped:
+                raw_body.append(bln)
+                end_idx += 1
+                continue
+            b_ind = len(bln) - len(bln.lstrip(" "))
+            if b_ind <= 8:
+                break
+            raw_body.append(bln)
+            end_idx += 1
+        while raw_body and not raw_body[-1].strip():
+            raw_body.pop()
+            end_idx -= 1
+        body_lines = [
+            x.strip()
+            for x in raw_body
+            if x.strip() and not x.strip().startswith("#")
+        ]
+        return run_idx, end_idx, body_lines
+
+    inline_clean = _strip_yaml_inline_comment_and_quotes(run_after)
+    body_lines = [inline_clean.strip()] if inline_clean.strip() else []
+    return run_idx, run_idx + 1, body_lines
+
+
+def _is_uninitialized_gate5_step(step_txt: str) -> bool:
+    span = _locate_gate5_run_span(step_txt)
+    if span is None:
+        return False
+    _, _, body_lines = span
+    if len(body_lines) != 1:
+        return False
+    only_ln = body_lines[0]
+    if re.fullmatch(r"<Initializer Agent [^>\n]+>", only_ln):
+        return True
+    if re.fullmatch(r"""echo[ \t]+["']<Initializer Agent [^"'>\n]*替换为[^"'>\n]*>["']""", only_ln):
+        return True
+    return False
+
+
+def _replace_gate5_step_run_cmd(step_txt: str, cmd_body: str) -> Optional[str]:
+    """Replace the `run:` scalar of an existing Gate 5 step while preserving leading comments and sibling YAML step properties."""
+    span = _locate_gate5_run_span(step_txt)
+    if span is None:
+        return None
+    run_start, run_end, _ = span
+    lines = step_txt.splitlines(True)
+    indented_body = format_yaml_run_lines(cmd_body)
+    first_ln = lines[run_start]
+    is_dash_run = bool(re.match(r"^      -[ \t]+run:", first_ln))
+    new_run_hdr = ("      - run: |2\n" if is_dash_run else "        run: |2\n")
+    new_run_blk = f"{new_run_hdr}{indented_body}\n"
+    rebuilt = "".join(lines[:run_start]) + new_run_blk + "".join(lines[run_end:])
+    has_env = any(re.match(r"^(?:      -[ \t]+|        )env:(?:[ \t]|$)", ln.rstrip("\r\n")) for ln in lines)
+    if not has_env and not is_dash_run:
+        r_lines = rebuilt.splitlines(True)
+        for ri, rln in enumerate(r_lines):
+            if re.match(r"^        run: \|2$", rln.rstrip("\r\n")):
+                env_inject = (
+                    "        env:\n"
+                    "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
+                    "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
+                )
+                r_lines.insert(ri, env_inject)
+                rebuilt = "".join(r_lines)
+                break
+    return rebuilt
+
+
+def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
+    for ln in step_txt.splitlines():
+        m_nm = re.match(r"^(?:      -[ \t]+|        )name:[ \t]*(.+)$", ln)
+        if m_nm:
+            nm_val = _strip_yaml_inline_comment_and_quotes(m_nm.group(1))
+            if re.match(gate_pat, nm_val):
+                return True
+    return False
+
+
+def _split_gate5_tail_parts(wf_text: str) -> Optional[Tuple[str, str, str]]:
+    lines = wf_text.splitlines(True)
+    step_starts: List[int] = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        ln = lines[i]
+        if re.match(r"^      -(?:[ \t]+(?:name|uses|run|id|if|env|working-directory|shell|timeout-minutes|continue-on-error):|[ \t]*$)", ln.rstrip("\r\n")):
+            start_i = i
+            while start_i > 0:
+                prev_ln = lines[start_i - 1]
+                if re.match(r"^      #.*$", prev_ln.rstrip("\r\n")):
+                    start_i -= 1
+                elif not prev_ln.strip() and start_i - 1 > 0 and re.match(r"^      #.*$", lines[start_i - 2].rstrip("\r\n")):
+                    if not step_starts or start_i - 2 >= step_starts[-1]:
+                        start_i -= 1
+                    else:
+                        break
+                else:
+                    break
+            if step_starts and start_i < step_starts[-1]:
+                start_i = i
+            step_starts.append(start_i)
+        i += 1
+    if not step_starts:
+        return None
+    parts: List[str] = []
+    if step_starts[0] > 0:
+        parts.append("".join(lines[: step_starts[0]]))
+    for idx_s, st_line in enumerate(step_starts):
+        end_line = step_starts[idx_s + 1] if idx_s + 1 < len(step_starts) else n
+        parts.append("".join(lines[st_line:end_line]))
+
     last_gov_idx = -1
     for idx, part in enumerate(parts):
-        if re.search(r"^      - name: Gate (?:0|1|2|3|4|4b)\b", part, flags=re.M):
+        if _step_has_gate_name(part, r"^Gate (?:0|1|2|3|4|4b)\b"):
             last_gov_idx = idx
     if last_gov_idx == -1 or last_gov_idx + 1 >= len(parts):
         return None
-    tail = "".join(parts[last_gov_idx + 1 :]).rstrip() + "\n"
-    if "Gate 5" not in tail or "<Initializer Agent" in tail:
+    tail_parts = parts[last_gov_idx + 1 :]
+    g5_idx = -1
+    for r_idx, tp in enumerate(tail_parts):
+        if _step_has_gate_name(tp, r"^Gate 5\b"):
+            g5_idx = r_idx
+            break
+    if g5_idx == -1:
         return None
-    return tail
+    pre_s = "".join(tail_parts[:g5_idx])
+    g5_s = tail_parts[g5_idx]
+    post_s = "".join(tail_parts[g5_idx + 1 :])
+    return pre_s, g5_s, post_s
+
+
+def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
+    split_res = _split_gate5_tail_parts(wf_text)
+    if split_res is None:
+        return None
+    pre_s, g5_s, post_s = split_res
+    if _is_uninitialized_gate5_step(g5_s):
+        return None
+    return (pre_s + g5_s + post_s).rstrip() + "\n"
 
 
 def build_host_search_path() -> str:
@@ -668,16 +5078,35 @@ def detect_version_manifests(target_root: pathlib.Path) -> List[str]:
         "src-tauri/Cargo.toml",
         "src-tauri/Cargo.lock",
         "src-tauri/tauri.conf.json",
-        "pyproject.toml",
     ):
-        if (target_root / rel).is_file():
+        if is_safe_repo_file(target_root, target_root / rel):
             manifests.append(rel)
     tauri_dir = target_root / "src-tauri"
-    if tauri_dir.is_dir():
-        for p in sorted(tauri_dir.glob("tauri.*.conf.json")):
-            rel_p = f"src-tauri/{p.name}"
-            if rel_p not in manifests:
-                manifests.append(rel_p)
+    if is_safe_repo_dir(target_root, tauri_dir):
+        try:
+            entries = sorted(os.listdir(tauri_dir))
+        except OSError:
+            entries = []
+        for fname in entries:
+            if fname.startswith("tauri.") and fname.endswith(".conf.json") and fname != "tauri.conf.json":
+                cand = tauri_dir / fname
+                if is_safe_repo_file(target_root, cand):
+                    rel_p = f"src-tauri/{fname}"
+                    if rel_p not in manifests:
+                        manifests.append(rel_p)
+    if is_safe_repo_file(target_root, target_root / "tauri.conf.json"):
+        manifests.append("tauri.conf.json")
+    try:
+        root_entries = sorted(os.listdir(target_root))
+    except OSError:
+        root_entries = []
+    for fname in root_entries:
+        if fname.startswith("tauri.") and fname.endswith(".conf.json") and fname != "tauri.conf.json":
+            cand = target_root / fname
+            if is_safe_repo_file(target_root, cand) and fname not in manifests:
+                manifests.append(fname)
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml"):
+        manifests.append("pyproject.toml")
     return manifests
 
 
@@ -764,13 +5193,35 @@ def detect_existing_codeowners_owner(co_text: str) -> str:
     return secondary_owner or fallback_owner
 
 
-def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
+def _normalize_inspect_tag(raw_tag: str) -> str:
+    cleaned = raw_tag.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("refs/tags/"):
+        cleaned = cleaned[10:]
+    if re.match(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:rc|alpha|beta)\.(?:0|[1-9][0-9]*))?$", cleaned):
+        cleaned = "v" + cleaned
+    if not STRICT_RELEASE_TAG_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid --tag {raw_tag!r}: expected strict SemVer release tag vX.Y.Z or vX.Y.Z-(rc|alpha|beta).N"
+        )
+    return cleaned
+
+
+def inspect_target(
+    target: str,
+    flavor_arg: str,
+    include_host_probes: bool = True,
+    target_tag: str = "",
+) -> Dict[str, object]:
+    norm_tag = _normalize_inspect_tag(target_tag) if target_tag is not None and target_tag != "" else ""
     bundle_root = resolve_bundle_root()
     target_root, is_git = resolve_target_root(target)
 
+    orca_cfg_p = target_root / "orca.yaml"
     resolved_flavor = flavor_arg
     if resolved_flavor == "auto":
-        resolved_flavor = "orca" if (target_root / "orca.yaml").is_file() else "cli"
+        resolved_flavor = "orca" if is_safe_repo_file(target_root, orca_cfg_p) else "cli"
 
     pb_path = bundle_root / (ORCA_PLAYBOOK_NAME if resolved_flavor == "orca" else CLI_PLAYBOOK_NAME)
     pb_text = pb_path.read_text(encoding="utf-8")
@@ -779,7 +5230,7 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
     remote_owner, repo_name = detect_github_remote(target_root, is_git)
     co_path = target_root / ".github" / "CODEOWNERS"
     co_owner = ""
-    if co_path.is_file():
+    if is_safe_repo_file(target_root, co_path):
         co_owner = detect_existing_codeowners_owner(co_path.read_text(encoding="utf-8", errors="replace"))
     owner = co_owner or remote_owner
 
@@ -794,26 +5245,113 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
 
     installed_ver: Optional[str] = None
     existing_verify_cmd: Optional[str] = None
+    existing_verify_cmd_err: Optional[str] = None
     existing_peer_cmd: Optional[str] = None
-    if lpr_path.is_file():
-        lpr_txt = lpr_path.read_text(encoding="utf-8", errors="replace")
-        vm = re.search(r"local-peer-review\.sh.*?\(([^()\n]+)\)", lpr_txt)
-        installed_ver = vm.group(1).strip() if vm else "legacy-installed"
-        _, existing_verify_cmd = extract_bash_assignment(lpr_txt, "DEFAULT_VERIFY_CMD")
-        _, existing_peer_cmd = extract_bash_assignment(lpr_txt, "DEFAULT_PEER_CMD")
+    existing_peer_cmd_err: Optional[str] = None
+    lpr_lmode = None if has_symlink_dir_escape(target_root, lpr_path) else _lstat_mode_or_none(lpr_path)
+    if has_symlink_dir_escape(target_root, lpr_path):
+        installed_ver = "legacy-installed"
+        existing_verify_cmd_err = f"Refusing to traverse symlinked directory escaping target root for {lpr_path}"
+    elif lpr_lmode is not None and stat.S_ISLNK(lpr_lmode):
+        installed_ver = "legacy-installed"
+        existing_verify_cmd_err = f"Refusing to read symlinked {lpr_path}"
+    elif lpr_lmode is not None and not stat.S_ISREG(lpr_lmode):
+        installed_ver = "legacy-installed"
+        existing_verify_cmd_err = f"Refusing to read non-regular file {lpr_path}"
+    elif lpr_lmode is not None and stat.S_ISREG(lpr_lmode):
+        lpr_txt, lpr_utf8_err = read_strict_utf8_script(lpr_path)
+        if lpr_txt is not None and lpr_utf8_err is None:
+            vm = re.search(r"local-peer-review\.sh.*?\(([^()\n]+)\)", lpr_txt)
+            installed_ver = vm.group(1).strip() if vm else "legacy-installed"
+            raw_lpr_v, val_lpr_v, err_lpr_v = inspect_bash_var_assignments(lpr_txt, "DEFAULT_VERIFY_CMD", allow_empty=False)
+            if err_lpr_v is not None:
+                existing_verify_cmd_err = err_lpr_v
+            elif raw_lpr_v:
+                if "\x00" in raw_lpr_v or "\r" in raw_lpr_v or "\n" in raw_lpr_v or not _LPR_VERIFY_LINE_RE.fullmatch(raw_lpr_v):
+                    existing_verify_cmd_err = "DEFAULT_VERIFY_CMD is non-canonical or contains unescaped shell expansions"
+                else:
+                    v_syn_err = check_bash_command_syntax_err(val_lpr_v or "", "DEFAULT_VERIFY_CMD")
+                    if v_syn_err is not None:
+                        existing_verify_cmd_err = v_syn_err
+                    else:
+                        existing_verify_cmd = val_lpr_v
+            raw_lpr_p, val_lpr_p, err_lpr_p = inspect_bash_var_assignments(lpr_txt, "DEFAULT_PEER_CMD", allow_empty=True)
+            if err_lpr_p is not None:
+                existing_peer_cmd_err = err_lpr_p
+            elif raw_lpr_p is not None:
+                if should_preserve_peer_cmd(val_lpr_p):
+                    if "\x00" in raw_lpr_p or "\r" in raw_lpr_p or "\n" in raw_lpr_p or not _LPR_PEER_LINE_RE.fullmatch(raw_lpr_p):
+                        existing_peer_cmd_err = "DEFAULT_PEER_CMD is non-canonical or contains unescaped shell expansions"
+                    else:
+                        p_syn_err = check_bash_command_syntax_err(val_lpr_p or "", "DEFAULT_PEER_CMD")
+                        if p_syn_err is not None:
+                            existing_peer_cmd_err = p_syn_err
+                        else:
+                            existing_peer_cmd = val_lpr_p
+                else:
+                    existing_peer_cmd = val_lpr_p
+        else:
+            installed_ver = "legacy-installed"
+            existing_verify_cmd_err = lpr_utf8_err or f"Failed to decode {lpr_path}"
 
     existing_release_build_cmd: Optional[str] = None
-    if rpf_path.is_file():
-        rpf_txt = rpf_path.read_text(encoding="utf-8", errors="replace")
-        _, existing_release_build_cmd = extract_bash_assignment(rpf_txt, "DEFAULT_RELEASE_BUILD_CMD")
+    existing_release_build_cmd_err: Optional[str] = None
+    rpf_peer_cmd_err: Optional[str] = None
+    existing_release_asset_publisher: Optional[str] = None
+    existing_release_asset_publisher_err: Optional[str] = None
+    rpf_lmode = None if has_symlink_dir_escape(target_root, rpf_path) else _lstat_mode_or_none(rpf_path)
+    if has_symlink_dir_escape(target_root, rpf_path):
+        existing_release_build_cmd_err = f"Refusing to traverse symlinked directory escaping target root for {rpf_path}"
+        existing_release_asset_publisher_err = existing_release_build_cmd_err
+    elif rpf_lmode is not None and stat.S_ISLNK(rpf_lmode):
+        existing_release_build_cmd_err = f"Refusing to read symlinked {rpf_path}"
+        existing_release_asset_publisher_err = f"Refusing to read symlinked {rpf_path}"
+    elif rpf_lmode is not None and not stat.S_ISREG(rpf_lmode):
+        existing_release_build_cmd_err = f"Refusing to read non-regular file {rpf_path}"
+        existing_release_asset_publisher_err = f"Refusing to read non-regular file {rpf_path}"
+    elif rpf_lmode is not None and stat.S_ISREG(rpf_lmode):
+        rpf_txt, rpf_utf8_err = read_strict_utf8_script(rpf_path)
+        if rpf_txt is not None and rpf_utf8_err is None:
+            raw_rpf_rb, val_rpf_rb, err_rpf_rb = inspect_bash_var_assignments(
+                rpf_txt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False
+            )
+            if err_rpf_rb is not None:
+                existing_release_build_cmd_err = err_rpf_rb
+            elif raw_rpf_rb:
+                if "\x00" in raw_rpf_rb or "\r" in raw_rpf_rb or "\n" in raw_rpf_rb or not _RPF_BUILD_LINE_RE.fullmatch(raw_rpf_rb):
+                    existing_release_build_cmd_err = (
+                        "DEFAULT_RELEASE_BUILD_CMD is non-canonical or contains unescaped shell expansions"
+                    )
+                else:
+                    rb_syn_err = check_bash_command_syntax_err(val_rpf_rb or "", "DEFAULT_RELEASE_BUILD_CMD")
+                    if rb_syn_err is not None:
+                        existing_release_build_cmd_err = rb_syn_err
+                    else:
+                        existing_release_build_cmd = val_rpf_rb
+            raw_rpf_p, val_rpf_p, err_rpf_p = inspect_bash_var_assignments(rpf_txt, "DEFAULT_PEER_CMD", allow_empty=True)
+            if err_rpf_p is not None:
+                rpf_peer_cmd_err = err_rpf_p
+            elif raw_rpf_p is not None and should_preserve_peer_cmd(val_rpf_p):
+                if "\x00" in raw_rpf_p or "\r" in raw_rpf_p or "\n" in raw_rpf_p or not _RPF_PEER_LINE_RE.fullmatch(raw_rpf_p):
+                    rpf_peer_cmd_err = "DEFAULT_PEER_CMD in release-preflight.sh is non-canonical or contains unescaped shell expansions"
+                else:
+                    rp_syn_err = check_bash_command_syntax_err(val_rpf_p or "", "DEFAULT_PEER_CMD in release-preflight.sh")
+                    if rp_syn_err is not None:
+                        rpf_peer_cmd_err = rp_syn_err
+            _, existing_release_asset_publisher, existing_release_asset_publisher_err = (
+                extract_release_asset_publisher_config(rpf_txt, bundle_root=bundle_root)
+            )
+        else:
+            existing_release_build_cmd_err = rpf_utf8_err or f"Failed to decode {rpf_path}"
+            existing_release_asset_publisher_err = rpf_utf8_err or f"Failed to decode {rpf_path}"
 
     existing_gate5_block: Optional[str] = None
-    if gate_path.is_file():
+    if is_safe_repo_file(target_root, gate_path):
         existing_gate5_block = extract_existing_gate5_block(
             gate_path.read_text(encoding="utf-8", errors="replace")
         )
 
-    if lpr_path.is_file():
+    if (not has_symlink_dir_escape(target_root, lpr_path)) and (lpr_path.is_symlink() or lpr_path.is_file()):
         mode = "hot-upgrade"
     elif is_git and rc_hd == 0:
         mode = "legacy"
@@ -823,10 +5361,20 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
     raw_suggested_verify, raw_suggested_rb = infer_project_commands(target_root)
     suggested_verify = raw_suggested_verify or "true"
     suggested_release_build = raw_suggested_rb or "true"
+    eff_v_resolved, _, eff_rb_resolved = resolve_effective_commands(
+        str(existing_verify_cmd or ""),
+        str(existing_release_build_cmd or ""),
+        raw_suggested_verify,
+        raw_suggested_rb,
+    )
 
     agents_path = target_root / "AGENTS.md"
     claude_path = target_root / "CLAUDE.md"
-    agents_txt = agents_path.read_text(encoding="utf-8", errors="replace") if agents_path.is_file() else ""
+    agents_txt = (
+        agents_path.read_text(encoding="utf-8", errors="replace")
+        if is_safe_repo_file(target_root, agents_path)
+        else ""
+    )
     has_solutions_3 = all(
         k in agents_txt for k in ("docs/solutions/", "problem_type", "module", "tags")
     )
@@ -834,19 +5382,60 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
         re.search(r"(当前版本|current\s+version)\s*[:：]\s*v?\d+\.\d+\.\d+", agents_txt, re.I)
     )
 
+    detected_repo_slug = ""
+    if is_git:
+        rc_ro, out_ro = run_git(target_root, ["config", "--get", "remote.origin.url"])
+        if rc_ro == 0 and out_ro:
+            detected_repo_slug = _parse_git_remote_repo_slug(out_ro)
+        if not detected_repo_slug:
+            rc_rl, out_rl = run_git(target_root, ["remote"])
+            if rc_rl == 0 and out_rl:
+                for r_nm in out_rl.splitlines():
+                    r_nm = r_nm.strip()
+                    if r_nm and r_nm != "origin":
+                        rc_ru, out_ru = run_git(target_root, ["config", "--get", f"remote.{r_nm}.url"])
+                        if rc_ru == 0 and out_ru:
+                            detected_repo_slug = _parse_git_remote_repo_slug(out_ru)
+                            if detected_repo_slug:
+                                break
+
     ci_release_files: List[str] = []
     wf_dir = target_root / ".github" / "workflows"
-    if wf_dir.is_dir():
-        for wf in sorted(wf_dir.glob("*.y*ml")):
-            if wf.name == "agent-pr-gate.yml":
+    probe_arg: Optional[Tuple[str, ...]] = (norm_tag,) if norm_tag else None
+    if is_safe_repo_dir(target_root, wf_dir):
+        try:
+            wf_entries = sorted(os.listdir(wf_dir))
+        except OSError:
+            wf_entries = []
+        for wf_name in wf_entries:
+            if wf_name.startswith(".") or wf_name == "agent-pr-gate.yml" or not (wf_name.endswith(".yml") or wf_name.endswith(".yaml")):
+                continue
+            wf = wf_dir / wf_name
+            if not is_safe_repo_file(target_root, wf):
                 continue
             wtxt = wf.read_text(encoding="utf-8", errors="replace")
-            if any(
-                k in wtxt
-                for k in ("softprops/action-gh-release", "gh release create", "tauri-apps/tauri-action")
-            ):
-                ci_release_files.append(f".github/workflows/{wf.name}")
+            if workflow_creates_semver_release(wtxt, target_tags=probe_arg, repo_slug=detected_repo_slug):
+                ci_release_files.append(f".github/workflows/{wf_name}")
 
+    ci_creates_rel = len(ci_release_files) > 0
+    existing_pub = (existing_release_asset_publisher or "").strip()
+    if existing_release_asset_publisher_err:
+        eff_pub = "<invalid-repo-config>"
+        pub_source = "invalid"
+    elif existing_pub in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        eff_pub = existing_pub
+        pub_source = "repo_config"
+    elif existing_pub:
+        eff_pub = "<invalid-repo-config>"
+        pub_source = "invalid"
+    elif ci_creates_rel:
+        eff_pub = "ci-workflow"
+        pub_source = "ci_workflow_detected"
+    else:
+        eff_pub = "unspecified"
+        pub_source = "default_fail_closed"
+
+    combined_peer_err = existing_peer_cmd_err or rpf_peer_cmd_err
     return {
         "target_root": str(target_root),
         "is_git_repo": is_git,
@@ -864,35 +5453,48 @@ def inspect_target(target: str, flavor_arg: str) -> Dict[str, object]:
         "installed_version": installed_ver,
         "commands": {
             "existing_verify_cmd": existing_verify_cmd,
+            "existing_verify_cmd_error": existing_verify_cmd_err,
             "existing_peer_cmd": existing_peer_cmd,
+            "existing_peer_cmd_error": combined_peer_err,
             "existing_release_build_cmd": existing_release_build_cmd,
+            "existing_release_build_cmd_error": existing_release_build_cmd_err,
             "has_existing_gate5_block": existing_gate5_block is not None,
             "inferred_verify_cmd": raw_suggested_verify,
             "inferred_release_build_cmd": raw_suggested_rb,
             "suggested_verify_cmd": suggested_verify,
             "suggested_release_build_cmd": suggested_release_build,
-            "effective_verify_cmd": existing_verify_cmd or suggested_verify,
-            "effective_release_build_cmd": existing_release_build_cmd or suggested_release_build,
+            "effective_verify_cmd": "<invalid-repo-config>" if existing_verify_cmd_err else eff_v_resolved,
+            "effective_release_build_cmd": (
+                "<invalid-repo-config>" if existing_release_build_cmd_err else eff_rb_resolved
+            ),
         },
         "governance_files": {
-            "exists_agents_md": agents_path.is_file(),
+            "exists_agents_md": is_safe_repo_file(target_root, agents_path),
             "agents_md_lines": len(agents_txt.splitlines()) if agents_txt else 0,
             "agents_has_solutions_3_elements": has_solutions_3,
             "agents_has_hardcoded_version": has_hardcoded_ver,
-            "exists_claude_md": claude_path.is_file(),
-            "exists_project_context": (target_root / "docs" / "PROJECT_CONTEXT.md").is_file(),
-            "exists_golden_journeys": (target_root / "docs" / "GOLDEN_JOURNEYS.md").is_file(),
-            "exists_contract_paths": (target_root / ".contract-paths").is_file(),
-            "exists_wt_toml": (target_root / ".config" / "wt.toml").is_file(),
-            "exists_orca_yaml": (target_root / "orca.yaml").is_file(),
-            "exists_codeowners": co_path.is_file(),
+            "exists_claude_md": is_safe_repo_file(target_root, claude_path),
+            "exists_project_context": is_safe_repo_file(target_root, target_root / "docs" / "PROJECT_CONTEXT.md"),
+            "exists_golden_journeys": is_safe_repo_file(target_root, target_root / "docs" / "GOLDEN_JOURNEYS.md"),
+            "exists_contract_paths": is_safe_repo_file(target_root, target_root / ".contract-paths"),
+            "exists_wt_toml": is_safe_repo_file(target_root, target_root / ".config" / "wt.toml"),
+            "exists_orca_yaml": is_safe_repo_file(target_root, orca_cfg_p),
+            "exists_codeowners": is_safe_repo_file(target_root, co_path),
         },
         "version_manifests": detect_version_manifests(target_root),
-        "ci_creates_release": len(ci_release_files) > 0,
+        "ci_creates_release": ci_creates_rel,
         "ci_release_workflows": ci_release_files,
-        "host_tools": detect_host_tools(),
-        "host_plugins": detect_host_plugins(),
-        "reviewer_config": inspect_reviewer_config(target_root),
+        "release_distribution": {
+            "inspected_tag": norm_tag,
+            "ci_creates_release": ci_creates_rel,
+            "existing_asset_publisher": existing_pub,
+            "effective_asset_publisher": eff_pub,
+            "asset_publisher_source": pub_source,
+            "local_asset_upload_allowed": (eff_pub == "local-explicit"),
+        },
+        "host_tools": detect_host_tools() if include_host_probes else {},
+        "host_plugins": detect_host_plugins() if include_host_probes else {},
+        "reviewer_config": inspect_reviewer_config(target_root) if include_host_probes else {},
     }
 
 
@@ -979,20 +5581,67 @@ def merge_codeowners_idempotent(existing_text: str, tpl_raw: str, formatted_owne
     return base + "\n" + "\n".join(appended) + "\n"
 
 
-def ensure_no_symlink_dir_escape(target_root: pathlib.Path, path: pathlib.Path) -> None:
-    root_res = target_root.resolve()
+def _new_tx_token() -> str:
+    return f"{os.getpid()}-{time.time_ns()}-{os.urandom(4).hex()}"
+
+
+def _lstat_mode_or_none(path: pathlib.Path) -> Optional[int]:
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+
+
+def preflight_write_destination(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    ensure_no_symlink_dir_escape(target_root, path)
     rel = path.relative_to(target_root)
     cur = target_root
     for part in rel.parts[:-1]:
         cur = cur / part
-        if cur.is_symlink():
-            resolved_dir = cur.resolve()
-            if resolved_dir != root_res and root_res not in resolved_dir.parents:
-                raise ValueError(
-                    f"Refusing to write through symlinked directory escaping target root: {cur} -> {resolved_dir}"
-                )
-            if not cur.exists():
-                raise ValueError(f"Refusing to traverse broken symlink directory: {cur}")
+        p_mode = _lstat_mode_or_none(cur)
+        if p_mode is None:
+            continue
+        if stat.S_ISLNK(p_mode):
+            if not cur.is_dir():
+                raise NotADirectoryError(f"Parent path component is not a directory: {cur}")
+        elif not stat.S_ISDIR(p_mode):
+            raise NotADirectoryError(f"Parent path component is not a directory: {cur}")
+    leaf_mode = _lstat_mode_or_none(path)
+    if leaf_mode is not None:
+        if stat.S_ISDIR(leaf_mode):
+            raise IsADirectoryError(f"Expected file path but found directory: {path}")
+        if not (stat.S_ISREG(leaf_mode) or stat.S_ISLNK(leaf_mode)):
+            raise ValueError(f"Refusing to overwrite non-regular special file: {path}")
+
+
+def _atomic_write_bytes_zero_gap(path: pathlib.Path, data: bytes, target_mode: Optional[int] = None) -> None:
+    tx_tok = _new_tx_token()
+    tmp_p = path.parent / f".yh-wf-tmp-{tx_tok}-{path.name}"
+    fd = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        mv = memoryview(data)
+        written = 0
+        while written < len(mv):
+            written += os.write(fd, mv[written:])
+        if target_mode is not None:
+            os.fchmod(fd, target_mode)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    try:
+        os.replace(tmp_p, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        raise
 
 
 def write_or_record(
@@ -1003,28 +5652,29 @@ def write_or_record(
     dry_run: bool,
     actions: List[Dict[str, str]],
 ) -> None:
-    ensure_no_symlink_dir_escape(target_root, path)
-    was_symlink = path.is_symlink()
-    if not was_symlink and path.exists() and path.is_dir():
-        raise IsADirectoryError(f"Expected file path but found directory: {path}")
-    existed = was_symlink or path.is_file()
+    preflight_write_destination(target_root, path)
+    leaf_mode = _lstat_mode_or_none(path)
+    was_symlink = leaf_mode is not None and stat.S_ISLNK(leaf_mode)
+    was_reg = leaf_mode is not None and stat.S_ISREG(leaf_mode)
+    existed = was_symlink or was_reg
     new_bytes = content.encode("utf-8")
-    if not was_symlink and path.is_file():
+    preserved_mode: Optional[int] = None
+    if was_reg:
+        old_mode = stat.S_IMODE(os.lstat(path).st_mode)
+        target_mode = (old_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) if executable else old_mode
         old_bytes = path.read_bytes()
         if old_bytes == new_bytes:
-            if executable and not dry_run:
-                mode = path.stat().st_mode
-                path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            if target_mode != old_mode and not dry_run:
+                path.chmod(target_mode)
             actions.append({"file": str(path), "status": "unchanged"})
             return
+        preserved_mode = target_mode
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if was_symlink:
-            path.unlink()
-        path.write_bytes(new_bytes)
-        if executable:
-            mode = path.stat().st_mode
-            path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        eff_mode = preserved_mode
+        if eff_mode is None and executable:
+            eff_mode = 0o755
+        _atomic_write_bytes_zero_gap(path, new_bytes, eff_mode)
     actions.append({"file": str(path), "status": "updated" if existed else "created"})
 
 
@@ -1032,16 +5682,6 @@ def format_yaml_run_lines(cmd_block: str, indent: int = 10) -> str:
     pad = " " * indent
     lines = [f"{pad}{ln}" if ln.strip() else "" for ln in cmd_block.splitlines()]
     return "\n".join(lines) if lines else f"{pad}true"
-
-
-def validate_bash_command_syntax(cmd: str, label: str) -> None:
-    if not cmd.strip():
-        return
-    bash_bin = shutil.which("bash") or "/bin/bash"
-    clean_cmd = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", cmd)
-    r = subprocess.run([bash_bin, "-n"], input=clean_cmd + "\n", text=True, capture_output=True, check=False)
-    if r.returncode != 0:
-        raise ValueError(f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}")
 
 
 def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
@@ -1061,7 +5701,27 @@ def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
             idx += 1
             while idx < len(toks):
                 et = toks[idx]
-                if et in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                if et == "--":
+                    idx += 1
+                    break
+                if et in ("-S", "--split-string"):
+                    if idx + 1 >= len(toks):
+                        return False
+                    rest_s = toks[idx + 1]
+                    if idx + 2 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 2 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et.startswith("-S") and len(et) > 2:
+                    rest_s = et[2:]
+                    if idx + 1 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 1 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et.startswith("--split-string="):
+                    rest_s = et.split("=", 1)[1]
+                    if idx + 1 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 1 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
                 elif et.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
                     idx += 1
@@ -1078,6 +5738,18 @@ def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
     return True
 
 
+def normalize_release_asset_publisher(raw: str) -> str:
+    val = raw.strip()
+    if val in ("", "auto", "default", "clear", "unset"):
+        return ""
+    if val not in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        raise ValueError(
+            f"Invalid --release-asset-publisher {raw!r}: supported values are "
+            f"{', '.join(SUPPORTED_RELEASE_ASSET_PUBLISHERS)} (or 'clear' to reset to fail-closed default)"
+        )
+    return val
+
+
 def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     for flag_lbl, flag_val in (
         ("--verify-cmd", args.verify_cmd),
@@ -1085,10 +5757,16 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         ("--release-build-cmd", args.release_build_cmd),
         ("--gate5-cmd", args.gate5_cmd),
     ):
-        if flag_val:
+        if flag_val is not None:
+            if not str(flag_val).strip():
+                raise ValueError(f"{flag_lbl} cannot be empty or whitespace-only")
             validate_bash_command_syntax(str(flag_val), flag_lbl)
 
-    info = inspect_target(args.target, args.flavor)
+    explicit_asset_publisher: Optional[str] = None
+    if args.release_asset_publisher is not None:
+        explicit_asset_publisher = normalize_release_asset_publisher(str(args.release_asset_publisher))
+
+    info = inspect_target(args.target, args.flavor, include_host_probes=False)
     target_root = pathlib.Path(str(info["target_root"]))
     if (
         (target_root / CLI_PLAYBOOK_NAME).is_file()
@@ -1117,42 +5795,48 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     inferred_v = str(cmds.get("inferred_verify_cmd") or "")
     inferred_rb = str(cmds.get("inferred_release_build_cmd") or "")
 
-    verify_cmd = str(args.verify_cmd or existing_v or args.full_verify_cmd or inferred_v or "true")
-    full_verify_cmd = str(args.full_verify_cmd or args.verify_cmd or existing_v or inferred_v or "true")
-    if args.release_build_cmd:
-        release_build_cmd = str(args.release_build_cmd)
-    elif existing_rb:
-        release_build_cmd = existing_rb
-    elif (args.full_verify_cmd or args.verify_cmd) and not inferred_rb:
-        release_build_cmd = full_verify_cmd
-    else:
-        release_build_cmd = inferred_rb or full_verify_cmd
+    verify_cmd, full_verify_cmd, release_build_cmd = resolve_effective_commands(
+        existing_v,
+        existing_rb,
+        inferred_v,
+        inferred_rb,
+        arg_v=args.verify_cmd,
+        arg_fv=args.full_verify_cmd,
+        arg_rb=args.release_build_cmd,
+    )
 
     actions: List[Dict[str, str]] = []
+    pending_writes: List[Tuple[pathlib.Path, str, bool]] = []
 
     def record(dst: pathlib.Path, text_content: str, executable: bool = False) -> None:
-        write_or_record(target_root, dst, text_content, executable, args.dry_run, actions)
-
-    if args.git_config and bool(info["is_git_repo"]) and not args.dry_run:
-        run_git(target_root, ["config", "rerere.enabled", "true"])
-        run_git(target_root, ["config", "rerere.autoupdate", "true"])
-        run_git(target_root, ["config", "core.quotepath", "false"])
+        pending_writes.append((dst, text_content, executable))
 
     # 2.2 .worktreeinclude & .gitignore
     sec22 = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.2 ")
     wti_path = target_root / ".worktreeinclude"
-    wti_existing = wti_path.read_text(encoding="utf-8", errors="replace") if wti_path.is_file() else ""
+    ensure_no_symlink_dir_escape(target_root, wti_path)
+    wti_existing = (
+        wti_path.read_text(encoding="utf-8", errors="replace")
+        if (not wti_path.is_symlink() and wti_path.is_file())
+        else ""
+    )
     record(wti_path, merge_lines_idempotent(wti_existing, sec22[0]))
 
     gi_path = target_root / ".gitignore"
-    gi_existing = gi_path.read_text(encoding="utf-8", errors="replace") if gi_path.is_file() else ""
+    ensure_no_symlink_dir_escape(target_root, gi_path)
+    gi_existing = (
+        gi_path.read_text(encoding="utf-8", errors="replace")
+        if (not gi_path.is_symlink() and gi_path.is_file())
+        else ""
+    )
     record(gi_path, merge_lines_idempotent(gi_existing, sec22[1]))
 
     # 2.3 Workspace isolation config (.config/wt.toml or orca.yaml)
     sec23 = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.3 ")[0]
     if flavor == "cli":
         ws_cfg_path = target_root / ".config" / "wt.toml"
-        if ws_cfg_path.is_file() and not args.overwrite_workspace_config:
+        ensure_no_symlink_dir_escape(target_root, ws_cfg_path)
+        if not ws_cfg_path.is_symlink() and ws_cfg_path.is_file() and not args.overwrite_workspace_config:
             actions.append({"file": str(ws_cfg_path), "status": "preserved"})
         else:
             rendered_wt = re.sub(
@@ -1163,49 +5847,163 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             record(ws_cfg_path, rendered_wt)
     else:
         ws_cfg_path = target_root / "orca.yaml"
-        if ws_cfg_path.is_file() and not args.overwrite_workspace_config:
+        ensure_no_symlink_dir_escape(target_root, ws_cfg_path)
+        if not ws_cfg_path.is_symlink() and ws_cfg_path.is_file() and not args.overwrite_workspace_config:
             actions.append({"file": str(ws_cfg_path), "status": "preserved"})
         else:
-            record(ws_cfg_path, sec23)
+            dep_setup_cmd = infer_dependency_setup_command(target_root)
+            rendered_orca = re.sub(
+                r"<Initializer Agent[^>]*>",
+                lambda _: dep_setup_cmd,
+                sec23,
+            )
+            m_setup = re.search(r"^\s*setup:\s*\|\s*\n((?: {4}.*\n|\s*\n)+)", rendered_orca, flags=re.M)
+            if m_setup:
+                setup_script = "\n".join(
+                    ln[4:] if ln.startswith("    ") else ln for ln in m_setup.group(1).splitlines()
+                )
+                validate_bash_command_syntax(setup_script, "orca.yaml scripts.setup")
+            record(ws_cfg_path, rendered_orca)
 
     # 2.4 scripts/local-peer-review.sh (losslessly preserve existing DEFAULT_VERIFY_CMD & active DEFAULT_PEER_CMD)
     lpr_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.4 ")[0]
     lpr_path = target_root / "scripts" / "local-peer-review.sh"
+    ensure_no_symlink_dir_escape(target_root, lpr_path)
+    if lpr_path.is_symlink():
+        raise ValueError(f"Refusing to read symlinked {lpr_path}; replace with a regular file before upgrading")
     raw_v_line: Optional[str] = None
+    raw_v_val: Optional[str] = None
+    raw_v_err: Optional[str] = None
     raw_p_line: Optional[str] = None
     raw_p_val: Optional[str] = None
+    raw_p_err: Optional[str] = None
     if lpr_path.is_file():
-        old_lpr = lpr_path.read_text(encoding="utf-8", errors="replace")
-        raw_v_line, _ = extract_bash_assignment(old_lpr, "DEFAULT_VERIFY_CMD")
-        raw_p_line, raw_p_val = extract_bash_assignment(old_lpr, "DEFAULT_PEER_CMD")
+        old_lpr, lpr_decode_err = read_strict_utf8_script(lpr_path)
+        if lpr_decode_err or old_lpr is None:
+            raise ValueError(lpr_decode_err or f"Failed to decode {lpr_path}")
+        raw_v_line, raw_v_val, raw_v_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_VERIFY_CMD", allow_empty=False)
+        raw_p_line, raw_p_val, raw_p_err = inspect_bash_var_assignments(old_lpr, "DEFAULT_PEER_CMD", allow_empty=True)
 
-    if args.verify_cmd or not raw_v_line:
+    if args.verify_cmd is not None:
         new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
-    else:
+    elif raw_v_err:
+        raise ValueError(
+            f"Existing DEFAULT_VERIFY_CMD in {lpr_path} could not be parsed canonically ({raw_v_err}); "
+            "pass --verify-cmd <cmd> to replace it safely"
+        )
+    elif raw_v_line:
+        if "\x00" in raw_v_line or "\r" in raw_v_line or "\n" in raw_v_line or not _LPR_VERIFY_LINE_RE.fullmatch(raw_v_line):
+            raise ValueError(
+                f"Existing DEFAULT_VERIFY_CMD in {lpr_path} is non-canonical or contains unescaped shell expansions; "
+                "pass --verify-cmd <cmd> to replace it safely"
+            )
+        v_syn_err = check_bash_command_syntax_err(raw_v_val or "", "existing DEFAULT_VERIFY_CMD")
+        if v_syn_err is not None:
+            raise ValueError(f"{v_syn_err} (in {lpr_path}); pass --verify-cmd <cmd> to replace it safely")
         new_v_line = raw_v_line
+    else:
+        new_v_line = f'DEFAULT_VERIFY_CMD="{escape_bash_double_quoted(verify_cmd)}"'
     lpr_rendered = replace_bash_assignment(lpr_tpl, "DEFAULT_VERIFY_CMD", new_v_line)
+    if raw_p_err:
+        raise ValueError(
+            f"Existing DEFAULT_PEER_CMD in {lpr_path} could not be parsed canonically ({raw_p_err}); "
+            "clear or fix DEFAULT_PEER_CMD in scripts/local-peer-review.sh before upgrading"
+        )
     if raw_p_line and should_preserve_peer_cmd(raw_p_val):
+        if "\x00" in raw_p_line or "\r" in raw_p_line or "\n" in raw_p_line or not _LPR_PEER_LINE_RE.fullmatch(raw_p_line):
+            raise ValueError(
+                f"Existing DEFAULT_PEER_CMD in {lpr_path} is non-canonical or contains unescaped shell expansions; "
+                "clear or fix DEFAULT_PEER_CMD in scripts/local-peer-review.sh before upgrading"
+            )
+        p_syn_err = check_bash_command_syntax_err(raw_p_val or "", "existing DEFAULT_PEER_CMD")
+        if p_syn_err is not None:
+            raise ValueError(
+                f"{p_syn_err} (in {lpr_path}); clear or fix DEFAULT_PEER_CMD in scripts/local-peer-review.sh before upgrading"
+            )
         lpr_rendered = replace_bash_assignment(lpr_rendered, "DEFAULT_PEER_CMD", raw_p_line)
     record(lpr_path, lpr_rendered, executable=True)
 
-    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD & active DEFAULT_PEER_CMD)
+    # 2.5 scripts/release-preflight.sh (losslessly preserve existing DEFAULT_RELEASE_BUILD_CMD, DEFAULT_RELEASE_ASSET_PUBLISHER & active DEFAULT_PEER_CMD)
     rpf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.5 ")[0]
     rpf_path = target_root / "scripts" / "release-preflight.sh"
+    ensure_no_symlink_dir_escape(target_root, rpf_path)
+    if rpf_path.is_symlink():
+        raise ValueError(f"Refusing to read symlinked {rpf_path}; replace with a regular file before upgrading")
     raw_rb_line: Optional[str] = None
+    raw_rb_val: Optional[str] = None
+    raw_rb_err: Optional[str] = None
+    raw_ap_line: Optional[str] = None
+    raw_ap_val: Optional[str] = None
+    raw_ap_err: Optional[str] = None
     raw_rp_line: Optional[str] = None
     raw_rp_val: Optional[str] = None
+    raw_rp_err: Optional[str] = None
     if rpf_path.is_file():
-        old_rpf = rpf_path.read_text(encoding="utf-8", errors="replace")
-        raw_rb_line, _ = extract_bash_assignment(old_rpf, "DEFAULT_RELEASE_BUILD_CMD")
-        raw_rp_line, raw_rp_val = extract_bash_assignment(old_rpf, "DEFAULT_PEER_CMD")
+        old_rpf_opt, rpf_decode_err = read_strict_utf8_script(rpf_path)
+        if rpf_decode_err or old_rpf_opt is None:
+            raise ValueError(rpf_decode_err or f"Failed to decode {rpf_path}")
+        raw_rb_line, raw_rb_val, raw_rb_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_RELEASE_BUILD_CMD", allow_empty=False)
+        raw_ap_line, raw_ap_val, raw_ap_err = extract_release_asset_publisher_config(old_rpf_opt, bundle_root=bundle_root)
+        raw_rp_line, raw_rp_val, raw_rp_err = inspect_bash_var_assignments(old_rpf_opt, "DEFAULT_PEER_CMD", allow_empty=True)
 
-    if args.release_build_cmd or not raw_rb_line:
+    if args.release_build_cmd is not None:
         new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
-    else:
+    elif raw_rb_err:
+        raise ValueError(
+            f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or could not be parsed ({raw_rb_err}); "
+            "pass --release-build-cmd <cmd> to replace it safely"
+        )
+    elif raw_rb_line:
+        if "\x00" in raw_rb_line or "\r" in raw_rb_line or "\n" in raw_rb_line or not _RPF_BUILD_LINE_RE.fullmatch(raw_rb_line):
+            raise ValueError(
+                f"Existing DEFAULT_RELEASE_BUILD_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                "pass --release-build-cmd <cmd> to replace it safely"
+            )
+        rb_syn_err = check_bash_command_syntax_err(raw_rb_val or "", "existing DEFAULT_RELEASE_BUILD_CMD")
+        if rb_syn_err is not None:
+            raise ValueError(f"{rb_syn_err} (in {rpf_path}); pass --release-build-cmd <cmd> to replace it safely")
         new_rb_line = raw_rb_line
+    else:
+        new_rb_line = f'DEFAULT_RELEASE_BUILD_CMD="{escape_bash_double_quoted(release_build_cmd)}"'
     rpf_rendered = replace_bash_assignment(rpf_tpl, "DEFAULT_RELEASE_BUILD_CMD", new_rb_line)
+
+    effective_written_asset_pub = ""
+    if explicit_asset_publisher is not None:
+        effective_written_asset_pub = explicit_asset_publisher
+        rpf_rendered = replace_bash_assignment(
+            rpf_rendered,
+            "DEFAULT_RELEASE_ASSET_PUBLISHER",
+            f'DEFAULT_RELEASE_ASSET_PUBLISHER="{effective_written_asset_pub}"',
+        )
+    elif raw_ap_err:
+        raise ValueError(f"{raw_ap_err} (in {rpf_path})")
+    elif raw_ap_line and raw_ap_val in SUPPORTED_RELEASE_ASSET_PUBLISHERS:
+        effective_written_asset_pub = str(raw_ap_val)
+        rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_RELEASE_ASSET_PUBLISHER", raw_ap_line)
+
+    if raw_rp_err:
+        raise ValueError(
+            f"Existing DEFAULT_PEER_CMD in {rpf_path} could not be parsed canonically ({raw_rp_err}); "
+            "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+        )
     if raw_rp_line and should_preserve_peer_cmd(raw_rp_val):
+        if "\x00" in raw_rp_line or "\r" in raw_rp_line or "\n" in raw_rp_line or not _RPF_PEER_LINE_RE.fullmatch(raw_rp_line):
+            raise ValueError(
+                f"Existing DEFAULT_PEER_CMD in {rpf_path} is non-canonical or contains unescaped shell expansions; "
+                "clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+            )
+        rp_syn_err = check_bash_command_syntax_err(raw_rp_val or "", "existing DEFAULT_PEER_CMD")
+        if rp_syn_err is not None:
+            raise ValueError(
+                f"{rp_syn_err} (in {rpf_path}); clear or fix DEFAULT_PEER_CMD in scripts/release-preflight.sh before upgrading"
+            )
         rpf_rendered = replace_bash_assignment(rpf_rendered, "DEFAULT_PEER_CMD", raw_rp_line)
+
+    rendered_digest, _, rendered_norm_err = _normalize_canonical_rpf(rpf_rendered)
+    if rendered_norm_err or rendered_digest not in _get_known_rpf_template_hashes(bundle_root):
+        raise ValueError(
+            f"Rendered {rpf_path} failed canonical template verification ({rendered_norm_err or 'digest mismatch'})"
+        )
     record(rpf_path, rpf_rendered, executable=True)
 
     # 3.2 /ship-stack & 3.3 /ship-release & 3.4 REVIEW.md
@@ -1223,7 +6021,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 3.5 docs/solutions/.gitkeep (only when docs/solutions has no files yet) & docs/agent-playbooks/01..05
     sol_dir = target_root / "docs" / "solutions"
     gitkeep = sol_dir / ".gitkeep"
-    has_existing_solutions = sol_dir.is_dir() and any(p.is_file() for p in sol_dir.rglob("*"))
+    ensure_no_symlink_dir_escape(target_root, gitkeep)
+    has_existing_solutions = (
+        not sol_dir.is_symlink()
+        and sol_dir.is_dir()
+        and any(is_safe_repo_file(target_root, p) for p in sol_dir.rglob("*"))
+    )
     if not has_existing_solutions:
         record(gitkeep, "")
 
@@ -1245,45 +6048,57 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     record(target_root / ".github" / "PULL_REQUEST_TEMPLATE.md", sec41[0])
 
     rel_yml_path = target_root / ".github" / "release.yml"
-    if rel_yml_path.is_file() and not args.overwrite_release_yml:
+    ensure_no_symlink_dir_escape(target_root, rel_yml_path)
+    if not rel_yml_path.is_symlink() and rel_yml_path.is_file() and not args.overwrite_release_yml:
         actions.append({"file": str(rel_yml_path), "status": "preserved"})
     else:
         record(rel_yml_path, sec41[1])
 
     co_path = target_root / ".github" / "CODEOWNERS"
-    co_existing = co_path.read_text(encoding="utf-8", errors="replace") if co_path.is_file() else ""
+    ensure_no_symlink_dir_escape(target_root, co_path)
+    co_existing = (
+        co_path.read_text(encoding="utf-8", errors="replace")
+        if (not co_path.is_symlink() and co_path.is_file())
+        else ""
+    )
     co_merged = merge_codeowners_idempotent(co_existing, sec41[2], formatted_owners)
     record(co_path, co_merged)
 
-    # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block on hot-upgrade)
+    # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block & adjoining setup steps on hot-upgrade)
     wf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
     wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
-    existing_g5: Optional[str] = None
-    if wf_path.is_file():
-        existing_g5 = extract_existing_gate5_block(wf_path.read_text(encoding="utf-8", errors="replace"))
+    ensure_no_symlink_dir_escape(target_root, wf_path)
+    existing_split: Optional[Tuple[str, str, str]] = None
+    if not wf_path.is_symlink() and wf_path.is_file():
+        existing_split = _split_gate5_tail_parts(wf_path.read_text(encoding="utf-8", errors="replace"))
 
-    if args.gate5_cmd:
-        indented_lines = format_yaml_run_lines(str(args.gate5_cmd))
-        g5_replacement = (
+    def _render_gate5_step(cmd_body: str) -> str:
+        indented_body = format_yaml_run_lines(cmd_body)
+        return (
             "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
             "        env:\n"
             "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
             "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
-            "        run: |\n"
-            f"{indented_lines}\n"
+            "        run: |2\n"
+            f"{indented_body}\n"
         )
-    elif existing_g5:
-        g5_replacement = existing_g5
+
+    if args.gate5_cmd is not None:
+        if existing_split is not None:
+            pre_s, g5_s_old, post_s = existing_split
+            g5_patched = _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
+            g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+        else:
+            g5_replacement = _render_gate5_step(str(args.gate5_cmd))
+    elif existing_split is not None:
+        pre_s, g5_s, post_s = existing_split
+        if _is_uninitialized_gate5_step(g5_s):
+            g5_patched = _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
+            g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+        else:
+            g5_replacement = (pre_s + g5_s + post_s).rstrip() + "\n"
     else:
-        indented_default = format_yaml_run_lines(full_verify_cmd)
-        g5_replacement = (
-            "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
-            "        env:\n"
-            "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
-            "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
-            "        run: |\n"
-            f"{indented_default}\n"
-        )
+        g5_replacement = _render_gate5_step(full_verify_cmd)
 
     wf_rendered = re.sub(
         r"      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
@@ -1292,6 +6107,268 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         flags=re.S,
     )
     record(wf_path, wf_rendered)
+
+    # Preflight all destinations and git config target (both dry-run and real apply) before mutating git config or disk
+    for dst, _, _ in pending_writes:
+        preflight_write_destination(target_root, dst)
+
+    git_cfg_pairs = (
+        ("rerere.enabled", "true"),
+        ("rerere.autoupdate", "false"),
+        ("core.quotepath", "false"),
+    )
+    git_to_apply: List[Tuple[str, str]] = []
+    git_cfg_path: Optional[pathlib.Path] = None
+    git_cfg_existed = False
+    gcfg_m: Optional[int] = None
+    def _read_local_git_cfg_exact(key_name: str) -> Optional[List[Optional[str]]]:
+        try:
+            r_gc = subprocess.run(
+                ["git", "-C", str(target_root), "config", "--local", "--null", "--get-regexp", f"^{re.escape(key_name.lower())}$"],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            return None
+        if r_gc.returncode != 0:
+            return [] if r_gc.returncode == 1 else None
+        recs: List[Optional[str]] = []
+        for raw_rec in r_gc.stdout.split(b"\x00"):
+            if not raw_rec:
+                continue
+            if b"\n" not in raw_rec:
+                recs.append(None)
+            else:
+                _, val_b = raw_rec.split(b"\n", 1)
+                recs.append(val_b.decode("utf-8", errors="surrogateescape"))
+        return recs
+
+    if args.git_config and bool(info["is_git_repo"]):
+        for gk, gv in git_cfg_pairs:
+            exact_vals = _read_local_git_cfg_exact(gk)
+            if exact_vals != [gv]:
+                git_to_apply.append((gk, gv))
+        if git_to_apply:
+            rc_gp, gp_out = run_git(target_root, ["rev-parse", "--git-path", "config"])
+            if rc_gp != 0 or not gp_out:
+                raise RuntimeError("Failed to resolve local .git/config path")
+            raw_gp = pathlib.Path(gp_out)
+            git_cfg_path = raw_gp if raw_gp.is_absolute() else (target_root / raw_gp)
+            gcfg_m = _lstat_mode_or_none(git_cfg_path)
+            if gcfg_m is not None and stat.S_ISLNK(gcfg_m):
+                raise ValueError(f"Refusing to modify symlinked git config: {git_cfg_path}")
+            if gcfg_m is not None and not stat.S_ISREG(gcfg_m):
+                raise ValueError(f"Refusing to modify non-regular git config: {git_cfg_path}")
+            git_cfg_existed = gcfg_m is not None
+
+    if args.dry_run:
+        for dst, text_content, executable in pending_writes:
+            write_or_record(target_root, dst, text_content, executable, True, actions)
+    else:
+        created_dirs: List[pathlib.Path] = []
+        staged_temps: List[pathlib.Path] = []
+        owned_baks: List[pathlib.Path] = []
+        swapped_files: List[Tuple[pathlib.Path, Optional[pathlib.Path]]] = []
+        chmod_applied: List[Tuple[pathlib.Path, int]] = []
+        git_cfg_bak: Optional[pathlib.Path] = None
+        git_cfg_mutated = False
+        tx_id = _new_tx_token()
+        try:
+            write_plan: List[Tuple[pathlib.Path, str, Optional[pathlib.Path], bool, Optional[Tuple[int, int]]]] = []
+            for idx, (dst, text_content, executable) in enumerate(pending_writes):
+                leaf_m = _lstat_mode_or_none(dst)
+                was_symlink = leaf_m is not None and stat.S_ISLNK(leaf_m)
+                was_reg = leaf_m is not None and stat.S_ISREG(leaf_m)
+                existed = was_symlink or was_reg
+                new_bytes = text_content.encode("utf-8")
+                preserved_mode: Optional[int] = None
+                if was_reg:
+                    old_mode = stat.S_IMODE(leaf_m)  # type: ignore[arg-type]
+                    target_mode = (old_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH) if executable else old_mode
+                    if dst.read_bytes() == new_bytes:
+                        chmod_delta = (old_mode, target_mode) if target_mode != old_mode else None
+                        write_plan.append((dst, "unchanged", None, existed, chmod_delta))
+                        continue
+                    preserved_mode = target_mode
+
+                rel_parts = dst.relative_to(target_root).parts[:-1]
+                cur_d = target_root
+                for part in rel_parts:
+                    cur_d = cur_d / part
+                    if not cur_d.exists() and not cur_d.is_symlink():
+                        created_dirs.append(cur_d)
+                        cur_d.mkdir(parents=False, exist_ok=False)
+
+                tmp_new = dst.parent / f".yh-wf-new-{tx_id}-{idx}-{dst.name}"
+                staged_temps.append(tmp_new)
+                fd = os.open(str(tmp_new), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                try:
+                    mv = memoryview(new_bytes)
+                    written = 0
+                    while written < len(mv):
+                        written += os.write(fd, mv[written:])
+                    if preserved_mode is not None:
+                        os.fchmod(fd, preserved_mode)
+                finally:
+                    os.close(fd)
+                if preserved_mode is None and executable:
+                    cur_m = stat.S_IMODE(tmp_new.stat().st_mode)
+                    os.chmod(tmp_new, cur_m | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                write_plan.append((dst, "updated" if existed else "created", tmp_new, existed, None))
+
+            if git_to_apply and git_cfg_existed and git_cfg_path is not None and gcfg_m is not None:
+                git_cfg_bak = git_cfg_path.parent / f".yh-wf-gitcfg-bak-{tx_id}"
+                cfg_bytes = git_cfg_path.read_bytes()
+                cfg_mode = stat.S_IMODE(gcfg_m)
+                cfd = os.open(str(git_cfg_bak), os.O_WRONLY | os.O_CREAT | os.O_EXCL, cfg_mode)
+                try:
+                    os.fchmod(cfd, cfg_mode)
+                    cmv = memoryview(cfg_bytes)
+                    cw = 0
+                    while cw < len(cmv):
+                        cw += os.write(cfd, cmv[cw:])
+                finally:
+                    os.close(cfd)
+
+            for idx, (dst, status_str, tmp_new, existed, chmod_delta) in enumerate(write_plan):
+                if tmp_new is None:
+                    if chmod_delta is not None:
+                        chmod_applied.append((dst, chmod_delta[0]))
+                        dst.chmod(chmod_delta[1])
+                    actions.append({"file": str(dst), "status": status_str})
+                    continue
+                cur_dst_m = _lstat_mode_or_none(dst)
+                if existed and cur_dst_m is not None:
+                    bak_p = dst.parent / f".yh-wf-bak-{tx_id}-{idx}-{dst.name}"
+                    if not (stat.S_ISLNK(cur_dst_m) or stat.S_ISREG(cur_dst_m)):
+                        raise ValueError(f"Refusing to overwrite non-regular special file: {dst}")
+                    owned_baks.append(bak_p)
+                    if stat.S_ISLNK(cur_dst_m):
+                        os.symlink(os.readlink(dst), bak_p)
+                    else:
+                        try:
+                            os.link(dst, bak_p)
+                        except OSError:
+                            b_bytes = dst.read_bytes()
+                            b_mode = stat.S_IMODE(cur_dst_m)
+                            bfd = os.open(str(bak_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, b_mode)
+                            bak_ok = False
+                            try:
+                                os.fchmod(bfd, b_mode)
+                                bmv = memoryview(b_bytes)
+                                bw = 0
+                                while bw < len(bmv):
+                                    bw += os.write(bfd, bmv[bw:])
+                                bak_ok = True
+                            finally:
+                                os.close(bfd)
+                                if not bak_ok:
+                                    try:
+                                        os.unlink(bak_p)
+                                    except OSError:
+                                        pass
+                    swapped_files.append((dst, bak_p))
+                else:
+                    swapped_files.append((dst, None))
+                # Zero-gap atomic POSIX rename directly over dst (no intermediate ENOENT window)
+                os.replace(tmp_new, dst)
+                if tmp_new in staged_temps:
+                    staged_temps.remove(tmp_new)
+                actions.append({"file": str(dst), "status": status_str})
+
+            if git_to_apply:
+                git_cfg_mutated = True
+                for gk, gv in git_to_apply:
+                    grc_set, _ = run_git(target_root, ["config", "--local", "--replace-all", gk, gv])
+                    if grc_set != 0:
+                        raise RuntimeError(f"Failed to set git config {gk}={gv}")
+        except BaseException as exc:
+            rollback_errors: List[str] = []
+            git_cfg_cleanup_ok = not git_cfg_mutated
+            if git_cfg_mutated and git_cfg_path is not None:
+                try:
+                    if git_cfg_existed and git_cfg_bak is not None and git_cfg_bak.exists():
+                        os.replace(git_cfg_bak, git_cfg_path)
+                        git_cfg_cleanup_ok = True
+                    elif not git_cfg_existed and (git_cfg_path.is_symlink() or git_cfg_path.exists()):
+                        git_cfg_path.unlink()
+                        git_cfg_cleanup_ok = True
+                    elif not git_cfg_existed:
+                        git_cfg_cleanup_ok = True
+                except OSError as rb_err:
+                    bak_note = f" (backup retained at {git_cfg_bak})" if git_cfg_bak is not None else ""
+                    rollback_errors.append(f"git config rollback ({git_cfg_path}): {rb_err}{bak_note}")
+            if git_cfg_cleanup_ok and git_cfg_bak is not None:
+                try:
+                    if git_cfg_bak.is_symlink() or git_cfg_bak.exists():
+                        git_cfg_bak.unlink()
+                except OSError:
+                    pass
+            for c_dst, old_m in reversed(chmod_applied):
+                try:
+                    c_dst.chmod(old_m)
+                except OSError as rb_err:
+                    rollback_errors.append(f"chmod rollback ({c_dst}): {rb_err}")
+            retained_failed_baks: Set[pathlib.Path] = set()
+            for s_dst, s_bak in reversed(swapped_files):
+                try:
+                    if s_bak is not None:
+                        if s_bak.is_symlink() or s_bak.exists():
+                            os.replace(s_bak, s_dst)
+                            if s_bak.is_symlink() or s_bak.exists():
+                                s_bak.unlink()
+                    elif s_dst.is_symlink() or s_dst.exists():
+                        s_dst.unlink()
+                except OSError as rb_err:
+                    if s_bak is not None and (s_bak.is_symlink() or s_bak.exists()):
+                        retained_failed_baks.add(s_bak)
+                        rollback_errors.append(f"file rollback ({s_dst}): {rb_err} (backup retained at {s_bak})")
+                    else:
+                        rollback_errors.append(f"file rollback ({s_dst}): {rb_err}")
+            for b_rem in reversed(owned_baks):
+                if b_rem in retained_failed_baks:
+                    continue
+                try:
+                    if b_rem.is_symlink() or b_rem.exists():
+                        b_rem.unlink()
+                except OSError:
+                    pass
+            for t_rem in list(staged_temps):
+                try:
+                    if t_rem.is_symlink() or t_rem.exists():
+                        t_rem.unlink()
+                except OSError:
+                    pass
+            for cd in reversed(created_dirs):
+                try:
+                    if not cd.is_symlink() and cd.is_dir():
+                        cd.rmdir()
+                except OSError:
+                    pass
+            if rollback_errors:
+                raise RuntimeError(
+                    f"apply failed ({exc}) and rollback encountered errors: {'; '.join(rollback_errors)}"
+                ) from exc
+            raise
+        else:
+            for _, s_bak in swapped_files:
+                if s_bak is not None:
+                    try:
+                        s_bak.unlink()
+                    except OSError:
+                        pass
+            for b_rem in owned_baks:
+                try:
+                    if b_rem.is_symlink() or b_rem.exists():
+                        b_rem.unlink()
+                except OSError:
+                    pass
+            if git_cfg_bak is not None:
+                try:
+                    if git_cfg_bak.exists():
+                        git_cfg_bak.unlink()
+                except OSError:
+                    pass
 
     warnings: List[str] = []
     if not formatted_owners:
@@ -1308,6 +6385,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         "owner": owner_display,
         "verify_cmd": verify_cmd,
         "release_build_cmd": release_build_cmd,
+        "release_asset_publisher": effective_written_asset_pub,
         "dry_run": bool(args.dry_run),
         "warnings": warnings,
         "actions": actions,
@@ -1369,8 +6447,12 @@ def configure_reviewer(args: argparse.Namespace) -> Dict[str, object]:
 
     if cfg_file.parent.is_symlink():
         raise ValueError(f"Refusing to read or write reviewer config under symlinked directory: {cfg_file.parent}")
-    if cfg_file.is_symlink():
-        raise ValueError(f"Refusing to read or write symlinked reviewer config: {cfg_file}")
+    cfg_lmode = _lstat_mode_or_none(cfg_file)
+    if cfg_lmode is not None:
+        if stat.S_ISLNK(cfg_lmode):
+            raise ValueError(f"Refusing to read or write symlinked reviewer config: {cfg_file}")
+        if not stat.S_ISREG(cfg_lmode):
+            raise ValueError(f"Refusing to read or write non-regular reviewer config: {cfg_file}")
 
     existing = {} if args.reset else parse_reviewer_env_file(cfg_file, target_root if args.local else None)
     updates: Dict[str, Optional[str]] = {}
@@ -1563,7 +6645,9 @@ def configure_reviewer(args: argparse.Namespace) -> Dict[str, object]:
             if key in merged and merged[key] != "":
                 out_lines.append(f'{key}="{merged[key]}"')
         cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        cfg_file.write_bytes(("\n".join(out_lines) + "\n").encode("utf-8"))
+        existing_cfg_m = _lstat_mode_or_none(cfg_file)
+        keep_cfg_m = stat.S_IMODE(existing_cfg_m) if (existing_cfg_m is not None and stat.S_ISREG(existing_cfg_m)) else None
+        _atomic_write_bytes_zero_gap(cfg_file, ("\n".join(out_lines) + "\n").encode("utf-8"), keep_cfg_m)
 
     return {
         "scope": scope,
@@ -1640,15 +6724,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="Stage 1 read-only inspection of a target repository")
     p_ins.add_argument("--target", default=".", help="Target repository path (default: current directory)")
     p_ins.add_argument("--flavor", choices=["auto", "cli", "orca"], default="auto")
+    p_ins.add_argument("--tag", default="", help="Optional target SemVer tag (vX.Y.Z) for exact CI release workflow matching")
 
     p_app = sub.add_parser("apply", help="Stage 2-4.2 deterministic installation / lossless hot-upgrade")
     p_app.add_argument("--target", default=".", help="Target repository path")
     p_app.add_argument("--flavor", choices=["auto", "cli", "orca"], default="auto")
     p_app.add_argument("--owner", default="", help="GitHub owner/org for CODEOWNERS (auto-detected if omitted)")
-    p_app.add_argument("--verify-cmd", default="", help="Override fast verify command in local-peer-review.sh")
-    p_app.add_argument("--full-verify-cmd", default="", help="Override full verify command in wt.toml / Gate 5")
-    p_app.add_argument("--release-build-cmd", default="", help="Override release build command in release-preflight.sh")
-    p_app.add_argument("--gate5-cmd", default="", help="Override Gate 5 script body in agent-pr-gate.yml")
+    p_app.add_argument("--verify-cmd", default=None, help="Override fast verify command in local-peer-review.sh")
+    p_app.add_argument("--full-verify-cmd", default=None, help="Override full verify command in wt.toml / Gate 5")
+    p_app.add_argument("--release-build-cmd", default=None, help="Override release build command in release-preflight.sh")
+    p_app.add_argument(
+        "--release-asset-publisher",
+        default=None,
+        help="Asset distribution publisher policy in release-preflight.sh (external-deploy|ci-workflow|local-explicit|source-only|clear; preserved on hot-upgrade when omitted)",
+    )
+    p_app.add_argument("--gate5-cmd", default=None, help="Override Gate 5 script body in agent-pr-gate.yml")
     p_app.add_argument("--overwrite-workspace-config", action="store_true", help="Overwrite existing wt.toml / orca.yaml")
     p_app.add_argument("--overwrite-release-yml", action="store_true", help="Overwrite existing .github/release.yml")
     p_app.add_argument("--git-config", action="store_true", help="Apply Stage 2.1 git rerere & quotepath config")
@@ -1712,7 +6802,8 @@ def resolve_render_flavor(flavor_arg: str, target_arg: str) -> str:
     if flavor_arg in ("cli", "orca"):
         return flavor_arg
     target_root, _ = resolve_target_root(target_arg)
-    return "orca" if (target_root / "orca.yaml").is_file() else "cli"
+    orca_p = target_root / "orca.yaml"
+    return "orca" if (not orca_p.is_symlink() and orca_p.is_file()) else "cli"
 
 
 def main() -> None:
@@ -1721,7 +6812,7 @@ def main() -> None:
     try:
         bundle_root = resolve_bundle_root()
         if args.subcmd == "inspect":
-            res = inspect_target(args.target, args.flavor)
+            res = inspect_target(args.target, args.flavor, target_tag=args.tag)
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.subcmd == "apply":
             res = apply_playbook(args)
@@ -1744,7 +6835,7 @@ def main() -> None:
         elif args.subcmd == "install-skills":
             res = install_local_skills(args.dest, args.claude_commands or None)
             print(json.dumps(res, ensure_ascii=False, indent=2))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")
         sys.exit(1)
 

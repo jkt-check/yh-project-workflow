@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from typing import Optional, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,7 +67,7 @@ def extract_fenced_after(text: str, heading_re: str, fence: str = "```") -> str:
 
 def extract_gate_script(text: str, gate_prefix: str, next_prefix: str) -> str:
     pat = re.compile(
-        r"- name: " + re.escape(gate_prefix) + r".*?run: \|\n(.*?)\n\n      - name: " + re.escape(next_prefix),
+        r"- name: " + re.escape(gate_prefix) + r".*?run: \|(?:[1-9][+-]?|[+-][1-9]|[+-])?\n(.*?)\n\n      - name: " + re.escape(next_prefix),
         re.S,
     )
     m = pat.search(text)
@@ -99,12 +100,13 @@ def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
     run_idx = 0
     i = 0
     while i < len(lines):
-        m_run = re.match(r"^(\s*)run:\s*\|\s*$", lines[i])
+        m_run = re.match(r"^(\s*)run:\s*\|([1-9][+-]?|[+-][1-9]|[+-])?\s*$", lines[i])
         if not m_run:
             i += 1
             continue
         run_idx += 1
         key_indent = len(m_run.group(1))
+        ind_digits = re.sub(r"[^0-9]", "", m_run.group(2) or "")
         i += 1
         block_lines = []
         while i < len(lines):
@@ -120,12 +122,76 @@ def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
             i += 1
         non_empty_indents = [len(x) - len(x.lstrip(" ")) for x in block_lines if x.strip()]
         check(len(non_empty_indents) > 0, f"{label}#run{run_idx}: empty run: | block")
-        min_ind = min(non_empty_indents)
-        ded = "\n".join(x[min_ind:] if len(x) >= min_ind else "" for x in block_lines) + "\n"
+        content_indent = (key_indent + int(ind_digits)) if ind_digits else non_empty_indents[0]
+        check(
+            all(x >= content_indent for x in non_empty_indents),
+            f"{label}#run{run_idx}: block scalar indentation underflow (< {content_indent})",
+        )
+        ded = "\n".join(x[content_indent:] if len(x) >= content_indent else "" for x in block_lines) + "\n"
         clean_sh = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", ded)
         r = subprocess.run([bash_bin, "-n"], input=clean_sh, text=True, capture_output=True)
         check(r.returncode == 0, f"{label}#run{run_idx} failed bash -n: {r.stderr}")
     check(run_idx >= 8, f"{label}: expected >=8 run: | blocks, got {run_idx}")
+
+
+def _compute_test_qa_seal(qa_dir: pathlib.Path) -> str:
+    qd = str(qa_dir)
+    h = hashlib.sha256()
+    for fn in ("scope.json", "build.json", "matrix.json"):
+        p = os.path.join(qd, fn)
+        if os.path.isfile(p) and not os.path.islink(p):
+            with open(p, "rb") as fh:
+                h.update(fn.encode("utf-8") + b"\0" + fh.read() + b"\0")
+    ev_d = os.path.join(qd, "evidence")
+    if os.path.isdir(ev_d) and not os.path.islink(ev_d):
+        for wroot, wdirs, wfiles in os.walk(ev_d, topdown=True, followlinks=False):
+            wdirs.sort()
+            rel_d = os.path.relpath(wroot, ev_d).replace("\\", "/")
+            if rel_d != ".":
+                h.update(b"evdir:" + rel_d.encode("utf-8") + b"\0")
+            for fn in sorted(wfiles):
+                ep = os.path.join(wroot, fn)
+                if os.path.isfile(ep) and not os.path.islink(ep):
+                    rel_ep = os.path.relpath(ep, ev_d).replace("\\", "/")
+                    with open(ep, "rb") as ef:
+                        h.update(b"ev:" + rel_ep.encode("utf-8") + b"\0" + ef.read() + b"\0")
+    dmg_p = os.path.join(qd, "dmg-verified.json")
+    if os.path.isfile(dmg_p) and not os.path.islink(dmg_p):
+        d_obj = json.loads(pathlib.Path(dmg_p).read_text("utf-8"))
+        if isinstance(d_obj.get("local_qa_artifacts"), list):
+            lqa = d_obj["local_qa_artifacts"]
+        elif isinstance(d_obj.get("artifacts"), list):
+            lqa = d_obj["artifacts"]
+        elif d_obj.get("artifact_role", "local_qa") == "local_qa" and d_obj.get("dmg_filename"):
+            lqa = [d_obj]
+        else:
+            lqa = []
+        for dfn, dsh in sorted(
+            (str(x.get("dmg_filename", "")), str(x.get("sha256", "")).lower())
+            for x in lqa
+            if isinstance(x, dict) and x.get("dmg_filename")
+        ):
+            h.update(b"dmg_qa:" + dfn.encode("utf-8") + b"\0" + dsh.encode("utf-8") + b"\0")
+    nd_p = os.path.join(qd, "LOCAL_DIST_ARTIFACTS.json")
+    if os.path.isfile(nd_p) and not os.path.islink(nd_p):
+        n_obj = json.loads(pathlib.Path(nd_p).read_text("utf-8"))
+        for nfn, nsh in sorted(
+            (str(x.get("filename", "")), str(x.get("sha256", "")).lower())
+            for x in n_obj.get("artifacts", [])
+            if isinstance(x, dict) and x.get("filename")
+        ):
+            h.update(b"nd_qa:" + nfn.encode("utf-8") + b"\0" + nsh.encode("utf-8") + b"\0")
+    return h.hexdigest()
+
+
+def _stamp_test_qa_seals(qa_dir: pathlib.Path, sha: str, evidence_only: bool = False) -> str:
+    seal = _compute_test_qa_seal(qa_dir)
+    (qa_dir / "EVIDENCE_VERIFIED").write_text(sha + "\n", encoding="utf-8")
+    (qa_dir / "EVIDENCE_SEAL").write_text(seal + "\n", encoding="utf-8")
+    if not evidence_only:
+        (qa_dir / "QA_APPROVED").write_text(sha + "\n", encoding="utf-8")
+        (qa_dir / "QA_APPROVED_SEAL").write_text(seal + "\n", encoding="utf-8")
+    return seal
 
 
 def verify_python_ast_and_scopes(code: str, label: str) -> None:
@@ -276,7 +342,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [m.group(1) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n\s*PY", txt, re.S)]
-    check(len(py_blocks) == 13, f"{name}: expected 13 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 15, f"{name}: expected 15 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -327,6 +393,43 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
     step2, step5 = ss.split("3. **非交互提交正式 Open PR")[0], ss.split("5. **收尾")[1]
     check("/ce-compound mode:headless" in step2 and 'git -C "$_root" checkout -f HEAD' in step2, f"{name}: /ship-stack Step 2 missing headless compound + root-anchored guard")
     check("/ce-compound" not in step5, f"{name}: /ship-stack Step 5 must not invoke post-merge /ce-compound")
+
+    sr = extract_fenced_after(txt, r"#### 3\.3 [^\n]+`/ship-release`", "~~~~")
+    check(
+        all(k in sr for k in ("publish-plan", "verify-artifacts", "ASSET_PUBLISHER", "LOCAL_ASSET_UPLOAD_ALLOWED", "external-deploy", "local-explicit")),
+        f"{name}: /ship-release missing decoupled asset publisher, verify-artifacts, or publish-plan governance",
+    )
+    sr_step3 = sr.split("4. **四维完备性")[0]
+    sr_step5 = sr.split("5. **最多 3 轮")[1].split("6. **受控分支")[0]
+    check(
+        "verify-artifacts" in sr_step3 and "verify-artifacts" in sr_step5,
+        f"{name}: /ship-release must run verify-artifacts after initial and self-healing record-build",
+    )
+    check(
+        'cat .wt-meta/release-qa/vX.Y.Z/RELEASE_VERIFICATION.md' not in sr,
+        f"{name}: /ship-release must not instruct pasting internal RELEASE_VERIFICATION.md into public Release body",
+    )
+    check(
+        "SHA256SUMS.txt` 补传" not in sr,
+        f"{name}: /ship-release must not instruct supplemental upload of local SHA256SUMS.txt to remote CI/external releases",
+    )
+    check(
+        ".dmg`/二进制草稿挂包转正" not in agents_md,
+        f"{name}: AGENTS.md still assumes unconditional local .dmg draft upload/publish",
+    )
+
+    rel_doc = extract_fenced_after(txt, r"5\. \*\*`docs/agent-playbooks/05-release-and-versioning\.md`\*\*", "~~~~")
+    check(
+        all(k in rel_doc for k in ("ASSET_PUBLISHER", "external-deploy", "local-explicit", "publish-plan")),
+        f"{name}: 05-release-and-versioning.md missing decoupled release asset publisher rules",
+    )
+    ext_sig_idx = rel_doc.find("5. **远端独立商业签名")
+    check(ext_sig_idx != -1, f"{name}: 05-release-and-versioning.md missing external signing section")
+    ext_sig_sec = rel_doc[ext_sig_idx:]
+    check(
+        "通过后再执行 `gh release edit vX.Y.Z --draft=false` 正式公开" not in ext_sig_sec,
+        f"{name}: 05-release-and-versioning.md external signing section must not instruct business repo to publish draft",
+    )
 
     print(
         f"[OK] {name} ({expected_ver}, {len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()[:12]}...)"
@@ -751,7 +854,10 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
             "PATH": strict_path,
             "LPR_STRICT_PATH": "1",
             "LANG": "en_US.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
         }
+        if os.environ.get("GIT_CONFIG_GLOBAL"):
+            env["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_GLOBAL"]
         env.update(overrides)
         return env
 
@@ -1351,12 +1457,12 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     qa_dir = rev_repo / ".wt-meta" / "release-qa" / "v0.1.0"
     (qa_dir / "evidence").mkdir(parents=True, exist_ok=True)
     (qa_dir / "evidence" / "s01.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (qa_dir / "EVIDENCE_VERIFIED").write_text(head_sha + "\n", encoding="utf-8")
     (qa_dir / "scope.json").write_text(json.dumps({"tag": "v0.1.0", "golden_ids": ["S01"], "changed_prod_files": []}), encoding="utf-8")
     (qa_dir / "matrix.json").write_text(
         json.dumps({"tested_sha": head_sha, "items": [{"id": "S01", "status": "PASS", "primary_evidence": "evidence/s01.png"}]}),
         encoding="utf-8",
     )
+    _stamp_test_qa_seals(qa_dir, head_sha, evidence_only=True)
 
     r_judge_off = subprocess.run(
         ["/bin/bash", str(rpf), "judge", "v0.1.0"],
@@ -1382,9 +1488,13 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         and "--reopen-round" not in sr_md
         and "record-build" in sr_md
         and "verify-dmg" in sr_md
+        and "publish-plan" in sr_md
+        and "asset_publisher" in sr_md
+        and "external-deploy" in sr_md
+        and "local-explicit" in sr_md
         and "scope.json" in sr_md
         and "console_errors" in sr_md,
-        "skills/ship-release/SKILL.md out of sync with release-preflight.sh subcommands/schema",
+        "skills/ship-release/SKILL.md out of sync with release-preflight.sh subcommands/schema or decoupled asset publisher policy",
     )
 
     r_judge_agy = subprocess.run(
@@ -2554,7 +2664,11 @@ def verify_compiler_e2e() -> None:
         )
         wt_xdg = tmp / "wt-xdg"
         wt_xdg.mkdir()
-        wt_env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PEER_", "ALLOW_SELF_REVIEW"))}
+        wt_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "PEER_", "ALLOW_SELF_REVIEW")) or k in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")
+        }
         wt_env["XDG_CONFIG_HOME"] = str(wt_xdg)
         wt_env["CLAUDECODE"] = "1"
         r_wt_cfg = subprocess.run(
@@ -2618,12 +2732,3893 @@ def verify_compiler_e2e() -> None:
         # Scenario D: Live Mock-CLI Reviewer & 3-Tier Effort / Security E2E Verification
         verify_reviewer_runtime_e2e(tmp)
 
+        # Scenario E: Decoupled Release Creation vs Asset Publishing Policy & Hot-Upgrade Preservation E2E
+        verify_release_distribution_policy_e2e(tmp)
+
     print("[OK] yh-wf.py AST, E2E bootstrap/hot-upgrade & Mock-CLI self/cross/3-tier effort tests passed (CLI & Orca)")
 
 
+def _parse_kv_output(stdout_text: str) -> dict:
+    res = {}
+    for ln in stdout_text.splitlines():
+        if "=" in ln and not ln.startswith(("[", "ERROR", "WARNING")):
+            k, v = ln.split("=", 1)
+            k = k.strip()
+            if re.match(r"^[A-Z0-9_]+$", k):
+                res[k] = v.strip()
+    return res
+
+
+def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
+    """Verify decoupled CI_CREATES_RELEASE vs ASSET_PUBLISHER across 2x3 scenarios, verify-dmg isolation, and hot-upgrade preservation."""
+
+    _SANITIZE_REL_ENV_KEYS = (
+        "RELEASE_ASSET_PUBLISHER",
+        "RELEASE_TAG_POLICY",
+        "RELEASE_BASE_TAG",
+        "RELEASE_FULL_STABLE_DIFF",
+        "RELEASE_OFFLINE",
+        "ALLOW_HISTORICAL_RELEASE_SHA",
+        "ALLOW_LOCAL_ASSET_CLOBBER",
+        "ALLOW_UNSIGNED_LOCAL_RELEASE",
+        "ALLOW_WEBDRIVER_IN_DMG",
+        "ALLOW_NON_DARWIN_DMG_HASH_ONLY",
+        "REQUIRE_STRICT_CODESIGN",
+        "ALLOW_SELF_REVIEW",
+        "ALLOW_MAINTENANCE_PATCH",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "QA_ROUND",
+        "LAST_VERDICT",
+        "LAST_SHA",
+        "PRE_EV_ROUND",
+    )
+    _SANITIZE_REL_ENV_PREFIXES = (
+        "RELEASE_",
+        "PEER_",
+        "GENERATOR_",
+        "CLAUDE",
+        "CODEX",
+        "AGY",
+        "ANTIGRAVITY",
+        "OPENCODE",
+        "ORCA_",
+        "BASH_FUNC_",
+        "MOCK_",
+    )
+    clean_rel_home = tmp / "rel-isolated-home"
+    clean_rel_xdg = clean_rel_home / ".config"
+    clean_rel_xdg.mkdir(parents=True, exist_ok=True)
+    orca_stub_dir = tmp / "rel-orca-stub-bin"
+    orca_stub_dir.mkdir(parents=True, exist_ok=True)
+    orca_calls_log = tmp / "rel-orca-calls.log"
+    for _ob in ("orca-ide", "orca"):
+        _op = orca_stub_dir / _ob
+        _op.write_text(f'#!/bin/sh\necho "{_ob} $*" >> "{orca_calls_log}"\nexit 0\n', encoding="utf-8")
+        _op.chmod(0o755)
+
+    def make_clean_rel_env(base_env: Optional[dict] = None, offline: bool = True) -> dict:
+        env_d = dict(os.environ if base_env is None else base_env)
+        for k in list(env_d.keys()):
+            if k in _SANITIZE_REL_ENV_KEYS or k.startswith(_SANITIZE_REL_ENV_PREFIXES):
+                env_d.pop(k, None)
+        env_d["HOME"] = str(clean_rel_home)
+        env_d["XDG_CONFIG_HOME"] = str(clean_rel_xdg)
+        env_d["PATH"] = str(orca_stub_dir) + os.pathsep + env_d.get("PATH", "")
+        if offline:
+            env_d["RELEASE_OFFLINE"] = "1"
+        return env_d
+
+    _test_dirty_env = make_clean_rel_env(
+        {
+            **os.environ,
+            "RELEASE_ASSET_PUBLISHER": "source-only",
+            "PEER_REVIEW_MODE": "cross",
+            "BASH_ENV": "/tmp/caller-bashenv.sh",
+            "ENV": "/tmp/caller-shinit.sh",
+            "QA_ROUND": "9",
+            "MOCK_HDIUTIL_FAIL": "1",
+        }
+    )
+    check(
+        "RELEASE_ASSET_PUBLISHER" not in _test_dirty_env
+        and "PEER_REVIEW_MODE" not in _test_dirty_env
+        and "BASH_ENV" not in _test_dirty_env
+        and "ENV" not in _test_dirty_env
+        and "QA_ROUND" not in _test_dirty_env
+        and "MOCK_HDIUTIL_FAIL" not in _test_dirty_env,
+        "make_clean_rel_env failed to strip caller RELEASE_*, PEER_*, MOCK_*, BASH_ENV/ENV, or QA_ROUND overrides",
+    )
+
+    def setup_release_repo(name: str, ci_creates_release: bool, publisher_flag: Optional[str], flavor: str = "cli") -> pathlib.Path:
+        repo = tmp / name
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        if flavor == "orca":
+            (repo / "orca.yaml").write_text("scripts:\n  setup: true\n", encoding="utf-8")
+        (repo / "package.json").write_text(json.dumps({"name": name, "version": "1.0.0"}) + "\n", encoding="utf-8")
+        (repo / "src").mkdir()
+        (repo / "src" / "main.ts").write_text("export const v = 1;\n", encoding="utf-8")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: Cold Launch\nVerify launch.\n", encoding="utf-8")
+        if ci_creates_release:
+            wf_d = repo / ".github" / "workflows"
+            wf_d.mkdir(parents=True, exist_ok=True)
+            (wf_d / "tag-release.yml").write_text(
+                "name: Tag Release\non:\n  push:\n    tags:\n      - 'v*'\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+                encoding="utf-8",
+            )
+        subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "initial"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+        apply_cmd = [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(repo),
+            "--flavor",
+            flavor,
+            "--owner",
+            "acme",
+            "--verify-cmd",
+            "true",
+            "--release-build-cmd",
+            "true",
+        ]
+        if publisher_flag is not None:
+            apply_cmd.extend(["--release-asset-publisher", publisher_flag])
+        r_app = subprocess.run(apply_cmd, text=True, capture_output=True)
+        check(r_app.returncode == 0, f"yh-wf.py apply failed for {name}: {r_app.stderr}")
+        subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bootstrap governance"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+        )
+        return repo
+
+    def make_mock_dmg_and_app(repo: pathlib.Path, version: str, adhoc_sign: bool = False) -> Tuple[pathlib.Path, pathlib.Path]:
+        dist_dir = repo / ".wt-meta" / "dist-local"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        app_dir = dist_dir / "Demo.app"
+        if app_dir.exists():
+            shutil.rmtree(app_dir)
+        (app_dir / "Contents" / "MacOS").mkdir(parents=True)
+        (app_dir / "Contents" / "Info.plist").write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            f'<plist version="1.0"><dict>\n'
+            f'<key>CFBundleIdentifier</key><string>com.acme.demo</string>\n'
+            f'<key>CFBundleExecutable</key><string>Demo</string>\n'
+            f'<key>CFBundleShortVersionString</key><string>{version}</string>\n'
+            f'</dict></plist>\n',
+            encoding="utf-8",
+        )
+        bin_p = app_dir / "Contents" / "MacOS" / "Demo"
+        bin_p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        bin_p.chmod(0o755)
+        if adhoc_sign and sys.platform == "darwin" and shutil.which("codesign"):
+            subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], check=True, capture_output=True)
+        dmg_p = dist_dir / f"Demo_{version}_aarch64.dmg"
+        dmg_p.write_bytes(b"MOCK_DMG_UNSIGNED_AARCH64_" + version.encode("utf-8"))
+        return dmg_p, app_dir
+
+    # 1. Invalid --release-asset-publisher must be rejected upfront
+    bad_repo = tmp / "rel-invalid-pub"
+    bad_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(bad_repo), check=True, capture_output=True)
+    r_bad_pub = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(bad_repo), "--release-asset-publisher", "bogus-mode"],
+        text=True,
+        capture_output=True,
+    )
+    check(r_bad_pub.returncode != 0, "yh-wf.py apply failed to reject invalid --release-asset-publisher")
+
+    # 2. Test 2 x 3 Matrix under external-deploy (CI_CREATES_RELEASE=false & true) + Hot-upgrade policy preservation
+    for ci_flag, repo_slug, flavor in (
+        (False, "rel-ext-ci-false", "cli"),
+        (True, "rel-ext-ci-true", "cli"),
+        (False, "rel-ext-orca-ci-false", "orca"),
+    ):
+        repo = setup_release_repo(repo_slug, ci_creates_release=ci_flag, publisher_flag="external-deploy", flavor=flavor)
+
+        # Inspect reports explicit external-deploy & local_asset_upload_allowed=False regardless of ci_creates_release
+        r_ins = subprocess.run(
+            [sys.executable, str(YH_WF), "inspect", "--target", str(repo), "--flavor", flavor],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        ins_d = json.loads(r_ins.stdout)
+        rd = ins_d.get("release_distribution", {})
+        check(
+            rd.get("existing_asset_publisher") == "external-deploy"
+            and rd.get("effective_asset_publisher") == "external-deploy"
+            and rd.get("ci_creates_release") is ci_flag
+            and rd.get("local_asset_upload_allowed") is False,
+            f"{repo_slug}: inspect release_distribution mismatch: {rd}",
+        )
+
+        # Hot-upgrade apply WITHOUT --release-asset-publisher MUST preserve external-deploy (zero regression!)
+        r_upg = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(repo), "--flavor", flavor],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        rpf = repo / "scripts" / "release-preflight.sh"
+        check(
+            'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf.read_text("utf-8"),
+            f"{repo_slug}: hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy! apply_out={r_upg.stdout}",
+        )
+
+        # Checkout release/v1.0.0 and run init-matrix + record-build + verify-dmg (unsigned/ad-hoc local QA package)
+        subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(repo), check=True, capture_output=True)
+        rel_env = make_clean_rel_env()
+        r_init = subprocess.run(
+            ["/bin/bash", str(rpf), "init-matrix", "v1.0.0"],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_init.returncode == 0, f"{repo_slug}: init-matrix failed: {r_init.stderr}")
+        init_kv = _parse_kv_output(r_init.stdout)
+        check(
+            init_kv.get("CI_CREATES_RELEASE") == ("true" if ci_flag else "false")
+            and init_kv.get("ASSET_PUBLISHER") == "external-deploy"
+            and init_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+            f"{repo_slug}: init-matrix output mismatch: {init_kv}",
+        )
+        qa_dir = repo / ".wt-meta" / "release-qa" / "v1.0.0"
+        scope_d = json.loads((qa_dir / "scope.json").read_text("utf-8"))
+        check(
+            scope_d.get("asset_publisher") == "external-deploy"
+            and scope_d.get("local_asset_upload_allowed") is False
+            and scope_d.get("ci_creates_release") is ci_flag,
+            f"{repo_slug}: scope.json mismatch: {scope_d}",
+        )
+
+        r_bld = subprocess.run(
+            ["/bin/bash", str(rpf), "record-build", "v1.0.0"],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_bld.returncode == 0, f"{repo_slug}: record-build failed: {r_bld.stderr}")
+
+        dmg_p, app_dir = make_mock_dmg_and_app(repo, "1.0.0", adhoc_sign=True)
+        r_vdmg = subprocess.run(
+            ["/bin/bash", str(rpf), "verify-dmg", "v1.0.0", str(dmg_p), str(app_dir)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_vdmg.returncode == 0, f"{repo_slug}: local QA verify-dmg failed: {r_vdmg.stderr}")
+        dmg_meta = json.loads((qa_dir / "dmg-verified.json").read_text("utf-8"))
+        if sys.platform == "darwin":
+            check(
+                dmg_meta.get("codesign") == "unsigned_or_adhoc_warning",
+                f"{repo_slug}: ad-hoc signed macOS app was falsely treated as verified_strict: {dmg_meta}",
+            )
+            # --remote-official MUST mount and reject ad-hoc/unsigned DMG specifically on Developer ID codesign check
+            adhoc_hdi_dir = tmp / f"mock-adhoc-hdi-{repo_slug}"
+            adhoc_hdi_dir.mkdir(exist_ok=True)
+            adhoc_hdi = adhoc_hdi_dir / "hdiutil"
+            adhoc_hdi.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, shutil, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'detach':\n"
+                "    mp = args[1]\n"
+                "    if os.path.isdir(mp):\n"
+                "        for n in os.listdir(mp):\n"
+                "            shutil.rmtree(os.path.join(mp, n), ignore_errors=True)\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == 'attach':\n"
+                "    mp = args[args.index('-mountpoint') + 1]\n"
+                "    src = os.environ['MOCK_ADHOC_APP']\n"
+                "    shutil.copytree(src, os.path.join(mp, os.path.basename(src)))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            adhoc_hdi.chmod(0o755)
+            r_rem_rej = subprocess.run(
+                ["/bin/bash", str(rpf), "verify-dmg", "v1.0.0", str(dmg_p), str(app_dir), "--remote-official"],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env={
+                    **rel_env,
+                    "PATH": str(adhoc_hdi_dir) + os.pathsep + rel_env.get("PATH", ""),
+                    "MOCK_ADHOC_APP": str(app_dir),
+                },
+            )
+            check(
+                r_rem_rej.returncode != 0 and "Apple Developer ID Application 严格签名校验" in r_rem_rej.stderr,
+                f"{repo_slug}: verify-dmg --remote-official failed to reject mounted ad-hoc signed DMG on codesign: rc={r_rem_rej.returncode} err={r_rem_rej.stderr}",
+            )
+        check(
+            dmg_meta.get("artifact_role") == "local_qa"
+            and dmg_meta.get("distributable") is False
+            and (qa_dir / "LOCAL_QA_SHA256SUMS.txt").is_file()
+            and not (qa_dir / "SHA256SUMS.txt").exists(),
+            f"{repo_slug}: local QA verify-dmg polluted SHA256SUMS.txt or marked unsigned DMG distributable: {dmg_meta}",
+        )
+
+        # Now verify all 3 remote scenarios via publish-plan:
+        # Scenario 1: Only unsigned local package (no remote release yet)
+        repo_head_s1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
+        _stamp_test_qa_seals(qa_dir, repo_head_s1)
+        rem_missing = tmp / f"{repo_slug}-rem-missing.json"
+        rem_missing.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+        r_p1 = subprocess.run(
+            ["/bin/bash", str(rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_missing)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p1.returncode == 0, f"{repo_slug} scenario 1 publish-plan failed: {r_p1.stderr}")
+        kv1 = _parse_kv_output(r_p1.stdout)
+        check(
+            kv1.get("ALLOW_ASSET_WRITE") == "false"
+            and kv1.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv1.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv1.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv1.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv1.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == ("false" if ci_flag else "true")
+            and kv1.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"{repo_slug} scenario 1 (only unsigned local) violated zero-write contract: {kv1}",
+        )
+
+        # Scenario 2: Remote package not arrived or remote build failed
+        rem_draft_empty = tmp / f"{repo_slug}-rem-empty.json"
+        rem_draft_empty.write_text(
+            json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": []}),
+            encoding="utf-8",
+        )
+        r_p2 = subprocess.run(
+            [
+                "/bin/bash",
+                str(rpf),
+                "publish-plan",
+                "v1.0.0",
+                "--remote-release-json",
+                str(rem_draft_empty),
+                "--remote-run-status",
+                "failed",
+            ],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p2.returncode == 0, f"{repo_slug} scenario 2 publish-plan failed: {r_p2.stderr}")
+        kv2 = _parse_kv_output(r_p2.stdout)
+        check(
+            kv2.get("ALLOW_ASSET_WRITE") == "false"
+            and kv2.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv2.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv2.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv2.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv2.get("REMOTE_ASSET_STATE") == "ci_failed"
+            and kv2.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"{repo_slug} scenario 2 (remote missing/failed) violated contract: {kv2}",
+        )
+
+        # Scenario 3: Remote official assets already attached
+        rem_present = tmp / f"{repo_slug}-rem-present.json"
+        rem_present.write_text(
+            json.dumps(
+                {
+                    "exists": True,
+                    "tagName": "v1.0.0",
+                    "isDraft": False,
+                    "isPrerelease": False,
+                    "assets": [
+                        {"name": "Demo_1.0.0_universal.dmg", "state": "uploaded", "size": 4096},
+                        {"name": "SHA256SUMS.txt", "state": "uploaded", "size": 128},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_p3 = subprocess.run(
+            ["/bin/bash", str(rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_present)],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        check(r_p3.returncode == 0, f"{repo_slug} scenario 3 publish-plan failed: {r_p3.stderr}")
+        kv3 = _parse_kv_output(r_p3.stdout)
+        check(
+            kv3.get("ALLOW_ASSET_WRITE") == "false"
+            and kv3.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+            and kv3.get("ALLOW_ASSET_CLOBBER") == "false"
+            and kv3.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+            and kv3.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+            and kv3.get("REMOTE_ASSET_STATE") == "present"
+            and kv3.get("DISTRIBUTION_STATUS") == "distributed_by_external",
+            f"{repo_slug} scenario 3 (remote official present) violated zero-write contract: {kv3}",
+        )
+
+    # 3. Fail-closed default (unspecified publisher with CI_CREATES_RELEASE=false) MUST forbid local uploads
+    unspec_repo = setup_release_repo("rel-unspecified", ci_creates_release=False, publisher_flag=None)
+    rpf_u = unspec_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0-rc.1"], cwd=str(unspec_repo), check=True, capture_output=True)
+    rel_env = make_clean_rel_env()
+    r_u_init = subprocess.run(["/bin/bash", str(rpf_u), "init-matrix", "v1.0.0-rc.1"], cwd=str(unspec_repo), text=True, capture_output=True, env=rel_env)
+    check(r_u_init.returncode == 0, f"rel-unspecified init-matrix failed: {r_u_init.stderr}")
+    u_kv = _parse_kv_output(r_u_init.stdout)
+    check(
+        u_kv.get("ASSET_PUBLISHER") == "unspecified" and u_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"Unspecified default failed to fail-closed: {u_kv}",
+    )
+    # Prerelease flag guard on existing remote release with isPrerelease=False
+    rem_pre_bug = tmp / "rem-pre-bug.json"
+    rem_pre_bug.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0-rc.1", "isDraft": False, "isPrerelease": False, "assets": []}),
+        encoding="utf-8",
+    )
+    r_u_plan = subprocess.run(
+        ["/bin/bash", str(rpf_u), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(rem_pre_bug)],
+        cwd=str(unspec_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_u_plan.returncode == 0, f"rel-unspecified publish-plan failed: {r_u_plan.stderr}")
+    u_pkv = _parse_kv_output(r_u_plan.stdout)
+    check(
+        u_pkv.get("ALLOW_ASSET_WRITE") == "false"
+        and u_pkv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and u_pkv.get("PRERELEASE_FIX_REQUIRED") == "true"
+        and u_pkv.get("DISTRIBUTION_STATUS") == "pending_distribution_policy_unspecified",
+        f"Unspecified fail-closed / prerelease guard mismatch: {u_pkv}",
+    )
+
+    # 4. ci-workflow auto-inferred when CI_CREATES_RELEASE=true and publisher unset (zero local writes across all 3 states)
+    ci_auto_repo = setup_release_repo("rel-ci-auto", ci_creates_release=True, publisher_flag=None)
+    rpf_ci = ci_auto_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(ci_auto_repo), check=True, capture_output=True)
+    r_ci_init = subprocess.run(["/bin/bash", str(rpf_ci), "init-matrix", "v1.0.0"], cwd=str(ci_auto_repo), text=True, capture_output=True, env=rel_env)
+    check(r_ci_init.returncode == 0, f"rel-ci-auto init-matrix failed: {r_ci_init.stderr}")
+    ci_ikv = _parse_kv_output(r_ci_init.stdout)
+    check(
+        ci_ikv.get("CI_CREATES_RELEASE") == "true"
+        and ci_ikv.get("ASSET_PUBLISHER") == "ci-workflow"
+        and ci_ikv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"rel-ci-auto init-matrix mismatch: {ci_ikv}",
+    )
+    rem_ci_present = tmp / "rem-ci-present.json"
+    rem_ci_present.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "app.dmg", "state": "uploaded", "size": 2048}]}),
+        encoding="utf-8",
+    )
+    r_ci_p = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    ci_pkv = _parse_kv_output(r_ci_p.stdout)
+    check(
+        r_ci_p.returncode == 0
+        and ci_pkv.get("ALLOW_ASSET_WRITE") == "false"
+        and ci_pkv.get("ALLOW_SUPPLEMENTAL_CHECKSUM_UPLOAD") == "false"
+        and ci_pkv.get("DISTRIBUTION_STATUS") == "distributed_by_ci",
+        f"rel-ci-auto remote-present must forbid supplemental upload: {ci_pkv}",
+    )
+
+    # 5. local-explicit dual-state + P1 security/integrity hardening (#1-#13)
+    loc_repo = setup_release_repo("rel-local-explicit", ci_creates_release=False, publisher_flag="local-explicit")
+    rpf_loc = loc_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    loc_qa_dir = loc_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    loc_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
+
+    rem_none = tmp / "rem-none-loc.json"
+    rem_none.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+
+    # #9: Missing dmg-verified.json right after record-build must NOT authorize local binary upload
+    r_loc_missing = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_miss_kv = _parse_kv_output(r_loc_missing.stdout)
+    check(
+        r_loc_missing.returncode == 0
+        and loc_miss_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_miss_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_miss_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_local_artifact_verification",
+        f"local-explicit failed to block missing verification records: {loc_miss_kv}",
+    )
+
+    # #4: Offline publish-plan (without --remote-release-json) and non-404 gh errors must fail closed
+    r_off_plan = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--offline"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    off_kv = _parse_kv_output(r_off_plan.stdout)
+    check(
+        r_off_plan.returncode == 0
+        and off_kv.get("REMOTE_PROBE_STATUS") == "unverified_offline"
+        and off_kv.get("REMOTE_ASSET_STATE") == "unverified"
+        and off_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and off_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and off_kv.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == "false"
+        and off_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+        f"publish-plan --offline failed to fail closed: {off_kv}",
+    )
+
+    mock_gh_bin = tmp / "mock-gh-bin"
+    mock_gh_bin.mkdir(exist_ok=True)
+    mock_gh = mock_gh_bin / "gh"
+    mock_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "mode = os.environ.get('MOCK_GH_MODE', 'err')\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['run', 'list']:\n"
+        "    if mode == 'run_err':\n"
+        "        sys.stderr.write('HTTP 502 Bad Gateway on run list\\n')\n"
+        "        sys.exit(1)\n"
+        "    if mode in ('not_found', 'ok'):\n"
+        "        print('[]')\n"
+        "        sys.exit(0)\n"
+        "if mode in ('not_found', 'run_err') and args[:2] == ['release', 'view']:\n"
+        "    sys.stderr.write('release not found\\n')\n"
+        "    sys.exit(1)\n"
+        "if mode == 'ok' and args[:2] == ['release', 'view']:\n"
+        "    print('{\"tagName\": \"v1.0.0\", \"isDraft\": false, \"isPrerelease\": false, \"assets\": []}')\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write('HTTP 502 Bad Gateway / SSO auth required\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+    gh_probe_env = make_clean_rel_env(offline=False)
+    gh_probe_env["PATH"] = str(mock_gh_bin) + os.pathsep + gh_probe_env.get("PATH", "")
+
+    r_gh_err = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**gh_probe_env, "MOCK_GH_MODE": "err"},
+    )
+    gh_err_kv = _parse_kv_output(r_gh_err.stdout)
+    check(
+        r_gh_err.returncode == 0
+        and gh_err_kv.get("REMOTE_PROBE_STATUS") == "probe_error"
+        and gh_err_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and gh_err_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and gh_err_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+        f"publish-plan masked gh non-404 error as missing release: {gh_err_kv}",
+    )
+    r_gh_404 = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**gh_probe_env, "MOCK_GH_MODE": "not_found"},
+    )
+    check(
+        r_gh_404.returncode == 0 and _parse_kv_output(r_gh_404.stdout).get("REMOTE_PROBE_STATUS") == "not_found",
+        f"publish-plan failed to recognize release-not-found probe: {r_gh_404.stdout}",
+    )
+
+    # #3: Unsigned local DMG blocked even if ALLOW_UNSIGNED_LOCAL_RELEASE=1 is set in env
+    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+    uns_override_env = {**rel_env, "ALLOW_UNSIGNED_LOCAL_RELEASE": "1"}
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)], cwd=str(loc_repo), check=True, capture_output=True, env=uns_override_env)
+    check(
+        not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        "ALLOW_UNSIGNED_LOCAL_RELEASE=1 bypassed signing and wrote SHA256SUMS.txt!",
+    )
+    r_loc_uns = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=uns_override_env,
+    )
+    loc_uns_kv = _parse_kv_output(r_loc_uns.stdout)
+    check(
+        r_loc_uns.returncode == 0
+        and loc_uns_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_uns_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_uns_kv.get("DISTRIBUTION_STATUS") == "blocked_unsigned_local_artifact",
+        f"local-explicit failed to block unsigned local DMG (even with ALLOW_UNSIGNED_LOCAL_RELEASE=1): {loc_uns_kv}",
+    )
+
+    # #1 + #2 + #12 (Darwin live mock hdiutil & codesign E2E): real mounted Developer ID vs dev-signed vs unmounted fallback & --remote-official
+    if sys.platform == "darwin":
+        mock_mac_bin = tmp / "mock-mac-bin"
+        mock_mac_bin.mkdir(exist_ok=True)
+        hdiutil_log = tmp / "mock-hdiutil.log"
+        mock_hdi = mock_mac_bin / "hdiutil"
+        mock_hdi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            f"open({str(hdiutil_log)!r}, 'a', encoding='utf-8').write(' '.join(args) + '\\n')\n"
+            "if args and args[0] == 'detach':\n"
+            "    mp = args[1]\n"
+            "    if os.path.isdir(mp):\n"
+            "        for name in os.listdir(mp):\n"
+            "            p = os.path.join(mp, name)\n"
+            "            if os.path.isdir(p) and not os.path.islink(p):\n"
+            "                shutil.rmtree(p)\n"
+            "            else:\n"
+            "                os.unlink(p)\n"
+            "    sys.exit(0)\n"
+            "if args and args[0] == 'attach':\n"
+            "    if os.environ.get('MOCK_HDIUTIL_FAIL') == '1':\n"
+            "        sys.exit(1)\n"
+            "    mp = args[args.index('-mountpoint') + 1]\n"
+            "    src_app = os.environ['MOCK_MOUNTED_APP']\n"
+            "    shutil.copytree(src_app, os.path.join(mp, os.path.basename(src_app)))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        mock_hdi.chmod(0o755)
+        mock_cs = mock_mac_bin / "codesign"
+        mock_cs.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "cert_kind = os.environ.get('MOCK_CERT_KIND', 'dev')\n"
+            "req_arg = next((a for a in args if a.startswith('-R=')), '')\n"
+            "if '--verify' in args:\n"
+            "    if req_arg:\n"
+            "        if '1.2.840.113635.100.6.2.6' in req_arg and '1.2.840.113635.100.6.1.13' in req_arg and cert_kind == 'developer_id':\n"
+            "            sys.exit(0)\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0 if cert_kind in ('dev', 'developer_id') else 1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        mock_cs.chmod(0o755)
+        mac_env = {
+            **rel_env,
+            "PATH": str(mock_mac_bin) + os.pathsep + rel_env.get("PATH", ""),
+            "MOCK_MOUNTED_APP": str(loc_app),
+        }
+
+        # #2: Dev/self-signed cert mounted in DMG MUST be rejected by --remote-official and classified unsigned_or_adhoc_warning in local QA
+        r_dev_qa = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_CERT_KIND": "dev"},
+        )
+        check(
+            r_dev_qa.returncode == 0
+            and json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8")).get("codesign") == "unsigned_or_adhoc_warning"
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            f"Dev/self-signed cert was falsely accepted as verified_strict: {r_dev_qa.stderr}",
+        )
+        r_dev_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_CERT_KIND": "dev"},
+        )
+        check(
+            r_dev_rem.returncode != 0 and "Apple Developer ID Application 严格签名校验" in r_dev_rem.stderr,
+            f"verify-dmg --remote-official failed to reject dev-signed certificate on codesign: {r_dev_rem.stderr}",
+        )
+
+        # #1: Unmounted fallback .app (even with Developer ID cert!) MUST fail --remote-official and never mark local QA distributable
+        r_unmnt_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "1", "MOCK_CERT_KIND": "developer_id"},
+        )
+        check(
+            r_unmnt_rem.returncode != 0 and "必须通过 hdiutil 实际挂载" in r_unmnt_rem.stderr,
+            f"verify-dmg --remote-official fell back to unmounted .app: {r_unmnt_rem.stderr}",
+        )
+        r_unmnt_qa = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "1", "MOCK_CERT_KIND": "developer_id"},
+        )
+        unmnt_meta = json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8"))
+        check(
+            r_unmnt_qa.returncode == 0
+            and unmnt_meta.get("mounted_ok") is False
+            and unmnt_meta.get("distributable") is False
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            f"Unmounted fallback .app was falsely marked distributable: {unmnt_meta}",
+        )
+
+        # #12 + R2-#1: Mounted Developer ID under local-explicit -> mounts WITHOUT -noverify, writes SHA256SUMS.txt & unlocks publish-plan; re-verifying under external-deploy unlinks SHA256SUMS.txt
+        hdiutil_log.write_text("", encoding="utf-8")
+        r_did_ok = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        did_hdi_calls = hdiutil_log.read_text("utf-8")
+        _stamp_test_qa_seals(loc_qa_dir, loc_head)
+        r_did_plan = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        did_plan_kv = _parse_kv_output(r_did_plan.stdout)
+        check(
+            r_did_ok.returncode == 0
+            and "-noverify" not in did_hdi_calls
+            and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+            and loc_dmg.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8")
+            and r_did_plan.returncode == 0
+            and did_plan_kv.get("ALLOW_ASSET_WRITE") == "true"
+            and did_plan_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+            f"Mounted Developer ID verify-dmg under local-explicit failed invariants: rc={r_did_ok.returncode} err={r_did_ok.stderr} hdi={did_hdi_calls} plan={did_plan_kv}",
+        )
+        r_ext_unlink = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id", "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+        )
+        check(
+            r_ext_unlink.returncode == 0 and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+            "Re-running verify-dmg under external-deploy failed to unlink stale SHA256SUMS.txt!",
+        )
+
+        # #12: Passing verify-dmg --remote-official WITHOUT build.json writes REMOTE_VERIFIED_SHA256SUMS.txt, omits staged-app & SHA256SUMS.txt, and drops -noverify
+        (loc_qa_dir / "build.json").unlink(missing_ok=True)
+        shutil.rmtree(loc_qa_dir / "staged-app", ignore_errors=True)
+        hdiutil_log.write_text("", encoding="utf-8")
+        rem_dmg = loc_repo / ".wt-meta" / "dist-local" / "Demo_1.0.0_universal.dmg"
+        rem_dmg.write_bytes(b"REMOTE_OFFICIAL_UNIVERSAL_DMG_1.0.0")
+        r_rem_ok = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        hdi_calls = hdiutil_log.read_text("utf-8")
+        check(
+            r_rem_ok.returncode == 0
+            and (loc_qa_dir / "REMOTE_VERIFIED_SHA256SUMS.txt").is_file()
+            and "Demo_1.0.0_universal.dmg" in (loc_qa_dir / "REMOTE_VERIFIED_SHA256SUMS.txt").read_text("utf-8")
+            and not (loc_qa_dir / "staged-app").exists()
+            and not (loc_qa_dir / "SHA256SUMS.txt").exists()
+            and "-noverify" not in hdi_calls,
+            f"Passing verify-dmg --remote-official failed invariants: rc={r_rem_ok.returncode} err={r_rem_ok.stderr} hdi={hdi_calls}",
+        )
+        # Restore build.json for subsequent tests
+        subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+        loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+
+    # #7 + #6 + #9: Matching on-disk verified_strict DMG + SHA256SUMS.txt -> ready_for_local_distribution;
+    # tampering with DMG bytes at same HEAD -> blocked_artifact_integrity_mismatch;
+    # remote assets + --remote-run-status failed -> blocked_existing_remote_assets;
+    # remote-only dmg-verified.json -> blocked_missing_local_artifact_verification
+    real_dmg_sha = hashlib.sha256(loc_dmg.read_bytes()).hexdigest()
+    strict_entry = {
+        "dmg_path": str(loc_dmg),
+        "dmg_filename": loc_dmg.name,
+        "sha256": real_dmg_sha,
+        "app_bundle": "Demo.app",
+        "codesign": "verified_strict",
+        "mounted_ok": True,
+        "artifact_role": "local_qa",
+        "distributable": True,
+    }
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [strict_entry],
+                "distributable_artifacts": [strict_entry],
+                "remote_official_artifacts": [],
+                "artifacts": [strict_entry],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (loc_qa_dir / "SHA256SUMS.txt").write_text(f"{real_dmg_sha}  {loc_dmg.name}\n", encoding="utf-8")
+    _stamp_test_qa_seals(loc_qa_dir, loc_head)
+
+    r_loc_ok = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_ok_kv = _parse_kv_output(r_loc_ok.stdout)
+    check(
+        r_loc_ok.returncode == 0
+        and loc_ok_kv.get("ALLOW_ASSET_WRITE") == "true"
+        and loc_ok_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "true"
+        and loc_ok_kv.get("ALLOW_ASSET_CLOBBER") == "false"
+        and loc_ok_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+        f"local-explicit with matching verified_strict DMG + SHA256SUMS.txt should allow controlled local upload: {loc_ok_kv}",
+    )
+
+    # #6: Existing remote assets MUST stay blocked even when --remote-run-status failed
+    for extra_args, expected_status in (
+        ([], "blocked_existing_remote_assets"),
+        (["--remote-run-status", "failed"], "blocked_existing_remote_assets"),
+    ):
+        r_loc_exists = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)] + extra_args,
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        loc_ex_kv = _parse_kv_output(r_loc_exists.stdout)
+        check(
+            r_loc_exists.returncode == 0
+            and loc_ex_kv.get("ALLOW_ASSET_WRITE") == "false"
+            and loc_ex_kv.get("ALLOW_ASSET_CLOBBER") == "false"
+            and loc_ex_kv.get("DISTRIBUTION_STATUS") == expected_status,
+            f"local-explicit collision guard bypassed ({extra_args}): {loc_ex_kv}",
+        )
+
+    # #7: Replacing DMG bytes on disk at the same HEAD must block upload (integrity mismatch)
+    orig_dmg_bytes = loc_dmg.read_bytes()
+    loc_dmg.write_bytes(b"TAMPERED_UNSIGNED_REBUILD_AT_SAME_HEAD")
+    r_loc_tamper = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_dmg.write_bytes(orig_dmg_bytes)
+    loc_tmp_kv = _parse_kv_output(r_loc_tamper.stdout)
+    check(
+        r_loc_tamper.returncode == 0
+        and loc_tmp_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_tmp_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and loc_tmp_kv.get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
+        f"Replacing verified DMG at same HEAD did not invalidate publish-plan: {loc_tmp_kv}",
+    )
+
+    # #9: Remote-only dmg-verified.json (empty local_qa_artifacts) must block local-explicit
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "mounted_ok": True,
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_loc_rem_only = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(
+        r_loc_rem_only.returncode == 0
+        and _parse_kv_output(r_loc_rem_only.stdout).get("ALLOW_ASSET_WRITE") == "false"
+        and _parse_kv_output(r_loc_rem_only.stdout).get("DISTRIBUTION_STATUS") == "blocked_missing_local_artifact_verification",
+        f"Remote-only dmg-verified.json failed to block local-explicit: {r_loc_rem_only.stdout}",
+    )
+
+    # Stale dmg-verified.json SHA must block local-explicit upload
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps({**strict_entry, "verified_sha": "0" * 40, "local_qa_artifacts": [strict_entry]}),
+        encoding="utf-8",
+    )
+    r_loc_stale = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    loc_st_kv = _parse_kv_output(r_loc_stale.stdout)
+    check(
+        r_loc_stale.returncode == 0
+        and loc_st_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and loc_st_kv.get("DISTRIBUTION_STATUS") == "blocked_stale_dmg_verification",
+        f"local-explicit failed to block stale dmg-verified.json: {loc_st_kv}",
+    )
+
+    # #5: Clearing publisher policy must NOT resurrect cached local-explicit from scope.json
+    unspec_qa_dir = unspec_repo / ".wt-meta" / "release-qa" / "v1.0.0-rc.1"
+    subprocess.run(
+        ["/bin/bash", str(rpf_u), "init-matrix", "v1.0.0-rc.1"],
+        cwd=str(unspec_repo),
+        check=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "local-explicit"},
+    )
+    check(
+        json.loads((unspec_qa_dir / "scope.json").read_text("utf-8")).get("asset_publisher") == "local-explicit",
+        "Setup for #5 did not cache local-explicit in scope.json",
+    )
+    r_no_resurrect = subprocess.run(
+        ["/bin/bash", str(rpf_u), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(rem_none)],
+        cwd=str(unspec_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    no_res_kv = _parse_kv_output(r_no_resurrect.stdout)
+    check(
+        r_no_resurrect.returncode == 0
+        and no_res_kv.get("ASSET_PUBLISHER") == "unspecified"
+        and no_res_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and no_res_kv.get("DISTRIBUTION_STATUS") == "pending_distribution_policy_unspecified",
+        f"publish-plan resurrected cached local-explicit from scope.json after env unset: {no_res_kv}",
+    )
+
+    # Refresh RELEASE_VERIFICATION.md separation check when QA_APPROVED + QA_APPROVED_SEAL exist
+    (loc_qa_dir / "matrix.json").write_text(
+        json.dumps({"tested_sha": loc_head, "items": [{"id": "S01", "status": "PASS"}]}),
+        encoding="utf-8",
+    )
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                **strict_entry,
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [{"dmg_filename": loc_dmg.name, "sha256": hashlib.sha256(loc_dmg.read_bytes()).hexdigest()}],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "mounted_ok": True,
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _stamp_test_qa_seals(loc_qa_dir, loc_head)
+    subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg), str(loc_app)],
+        cwd=str(loc_repo),
+        check=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    rv_txt = (loc_qa_dir / "RELEASE_VERIFICATION.md").read_text("utf-8")
+    check(
+        "Do Not Paste Into Public Release Body" in rv_txt
+        and "Local QA Build (non-distributable=true)" in rv_txt
+        and "Remote Official Audited Artifact (read-only): `Demo_1.0.0_universal.dmg`" in rv_txt
+        and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        f"RELEASE_VERIFICATION.md failed to separate local QA vs remote official artifacts or leaked SHA256SUMS.txt:\n{rv_txt}",
+    )
+
+    # #8: source-only allows asset-free release, blocks asset-bearing draft Release
+    src_env = dict(rel_env)
+    src_env["RELEASE_ASSET_PUBLISHER"] = "source-only"
+    r_src = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=src_env,
+    )
+    src_kv = _parse_kv_output(r_src.stdout)
+    check(
+        r_src.returncode == 0
+        and src_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and src_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "true"
+        and src_kv.get("ALLOW_QA_REPORT_IN_RELEASE_BODY") == "false"
+        and src_kv.get("DISTRIBUTION_STATUS") == "ready_for_source_only_release",
+        f"source-only publish-plan mismatch: {src_kv}",
+    )
+    rem_draft_with_asset = tmp / "rem-draft-asset.json"
+    rem_draft_with_asset.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": [{"name": "old.dmg", "state": "uploaded", "size": 512}]}),
+        encoding="utf-8",
+    )
+    r_src_blk = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_draft_with_asset)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=src_env,
+    )
+    src_blk_kv = _parse_kv_output(r_src_blk.stdout)
+    check(
+        r_src_blk.returncode == 0
+        and src_blk_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and src_blk_kv.get("DISTRIBUTION_STATUS") == "blocked_source_only_has_remote_assets",
+        f"source-only failed to block promotion of asset-bearing draft: {src_blk_kv}",
+    )
+
+    # R2-#2: verify-artifacts non-DMG local-explicit flow, .dmg/.pkg/basename rejection, remote-only dmg-verified coexistence, and record-build cleanup
+    tar_art = loc_repo / ".wt-meta" / "dist-local" / "demo-linux-x86_64.tar.gz"
+    tar_art.write_bytes(b"NON_DMG_TARBALL_RELEASE_ARTIFACT_V1")
+    pkg_art = loc_repo / ".wt-meta" / "dist-local" / "Demo.pkg"
+    pkg_art.write_bytes(b"APPLE_PKG_ARTIFACT")
+    r_va_dmg = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(loc_dmg)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    r_va_pkg = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(pkg_art)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(
+        r_va_dmg.returncode != 0 and r_va_pkg.returncode != 0,
+        f"verify-artifacts failed to reject .dmg/.pkg inputs: dmg={r_va_dmg.returncode} pkg={r_va_pkg.returncode}",
+    )
+    # Coexistence: even if dmg-verified.json exists with ONLY remote_official_artifacts, non-DMG verify-artifacts must still work
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps(
+            {
+                "verified_sha": loc_head,
+                "local_qa_artifacts": [],
+                "remote_official_artifacts": [
+                    {
+                        "dmg_filename": "Demo_1.0.0_universal.dmg",
+                        "sha256": "b" * 64,
+                        "codesign": "verified_strict",
+                        "mounted_ok": True,
+                        "artifact_role": "remote_official",
+                        "distributable": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_va_ok = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    _stamp_test_qa_seals(loc_qa_dir, loc_head)
+    r_va_plan = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    va_plan_kv = _parse_kv_output(r_va_plan.stdout)
+    check(
+        r_va_ok.returncode == 0
+        and (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").is_file()
+        and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+        and r_va_plan.returncode == 0
+        and va_plan_kv.get("ALLOW_ASSET_WRITE") == "true"
+        and va_plan_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+        f"verify-artifacts non-DMG local-explicit flow failed: rc={r_va_ok.returncode} err={r_va_ok.stderr} plan={va_plan_kv}",
+    )
+    # Forging a .dmg entry or mismatched basename in LOCAL_DIST_ARTIFACTS.json must be rejected by publish-plan
+    for forged_path, forged_fn in ((loc_dmg, loc_dmg.name), (tar_art, "renamed.tar.gz"), (tar_art, "../demo-linux-x86_64.tar.gz")):
+        f_sha = hashlib.sha256(forged_path.read_bytes()).hexdigest()
+        (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").write_text(
+            json.dumps({"verified_sha": loc_head, "artifacts": [{"path": str(forged_path), "filename": forged_fn, "sha256": f_sha}]}),
+            encoding="utf-8",
+        )
+        (loc_qa_dir / "SHA256SUMS.txt").write_text(f"{f_sha}  {forged_fn}\n", encoding="utf-8")
+        r_forge = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        forge_kv = _parse_kv_output(r_forge.stdout)
+        check(
+            r_forge.returncode == 0
+            and forge_kv.get("ALLOW_ASSET_WRITE") == "false"
+            and forge_kv.get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
+            f"Forged LOCAL_DIST_ARTIFACTS.json ({forged_fn}) bypassed publish-plan: {forge_kv}",
+        )
+    # R3-#1: Real verify-dmg --remote-official after verify-artifacts preserves SHA256SUMS.txt, and mixed verify-dmg + verify-artifacts works in both orders
+    if sys.platform == "darwin":
+        # (a) verify-artifacts followed by real verify-dmg --remote-official must preserve SHA256SUMS.txt & publish-plan readiness
+        (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+        r_va_then_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        _stamp_test_qa_seals(loc_qa_dir, loc_head)
+        r_rem_after_va = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_dmg), "--remote-official"],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        r_plan_after_rem = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env=rel_env,
+        )
+        plan_after_rem_kv = _parse_kv_output(r_plan_after_rem.stdout)
+        check(
+            r_va_then_rem.returncode == 0
+            and r_rem_after_va.returncode == 0
+            and (loc_qa_dir / "SHA256SUMS.txt").is_file()
+            and tar_art.name in (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8")
+            and plan_after_rem_kv.get("ALLOW_ASSET_WRITE") == "true"
+            and plan_after_rem_kv.get("LOCAL_DISTRIBUTABLE_COUNT") == "1"
+            and plan_after_rem_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+            f"verify-dmg --remote-official after verify-artifacts broke SHA256SUMS.txt or publish-plan: {plan_after_rem_kv}",
+        )
+        # (b) Cross-platform mixed release: verify-dmg then verify-artifacts AND verify-artifacts then verify-dmg -> both artifacts in SHA256SUMS.txt & LOCAL_DISTRIBUTABLE_COUNT=2
+        for order_label, first_cmd, second_cmd in (
+            (
+                "dmg-then-artifacts",
+                (["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)], {**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"}),
+                (["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)], rel_env),
+            ),
+            (
+                "artifacts-then-dmg",
+                (["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)], rel_env),
+                (["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(loc_dmg)], {**mac_env, "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"}),
+            ),
+        ):
+            (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+            (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").unlink(missing_ok=True)
+            (loc_qa_dir / "SHA256SUMS.txt").unlink(missing_ok=True)
+            r1 = subprocess.run(first_cmd[0], cwd=str(loc_repo), text=True, capture_output=True, env=first_cmd[1])
+            r2 = subprocess.run(second_cmd[0], cwd=str(loc_repo), text=True, capture_output=True, env=second_cmd[1])
+            _stamp_test_qa_seals(loc_qa_dir, loc_head)
+            r_mp = subprocess.run(
+                ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+                cwd=str(loc_repo),
+                text=True,
+                capture_output=True,
+                env=rel_env,
+            )
+            mp_kv = _parse_kv_output(r_mp.stdout)
+            sums_txt = (loc_qa_dir / "SHA256SUMS.txt").read_text("utf-8") if (loc_qa_dir / "SHA256SUMS.txt").is_file() else ""
+            check(
+                r1.returncode == 0
+                and r2.returncode == 0
+                and loc_dmg.name in sums_txt
+                and tar_art.name in sums_txt
+                and mp_kv.get("ALLOW_ASSET_WRITE") == "true"
+                and mp_kv.get("LOCAL_DISTRIBUTABLE_COUNT") == "2"
+                and mp_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution",
+                f"Mixed verify-dmg + verify-artifacts ({order_label}) failed: r1={r1.returncode}/{r1.stderr} r2={r2.returncode}/{r2.stderr} kv={mp_kv} sums={sums_txt}",
+            )
+
+    # record-build must clean up LOCAL_DIST_ARTIFACTS.json and SHA256SUMS.txt
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(
+        not (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").exists() and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        "record-build failed to remove stale LOCAL_DIST_ARTIFACTS.json / SHA256SUMS.txt!",
+    )
+    loc_dmg, loc_app = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=True)
+
+    # Canonical template-hash preservation: lossless hot-upgrade across canonical quotes, inline comments,
+    # tricky yh-wf.py-escaped DEFAULT_RELEASE_BUILD_CMD values (including single-quoted $-anchored regexes and <<),
+    # cross-flavor CLI <-> Orca upgrades, and legacy pre-3.4 scripts without DEFAULT_RELEASE_ASSET_PUBLISHER.
+    tricky_rb = "grep -E '^v[0-9]+\\.[0-9]+\\.[0-9]+$' && python3 -c 'assert (1 << 2) == 4'"
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(loc_repo),
+            "--release-build-cmd",
+            tricky_rb,
+            "--release-asset-publisher",
+            "external-deploy",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    rpf_after_tricky = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_after_tricky
+        and "grep -E '^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+\\$'" in rpf_after_tricky,
+        f"Hot-upgrade failed to preserve external-deploy alongside escaped $-regex DEFAULT_RELEASE_BUILD_CMD!",
+    )
+
+    baseline_rpf_txt = rpf_loc.read_text("utf-8")
+    for valid_stmt, expected_val in (
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', "external-deploy"),
+        ("DEFAULT_RELEASE_ASSET_PUBLISHER='ci-workflow' # managed by Tag CI", "ci-workflow"),
+        ("DEFAULT_RELEASE_ASSET_PUBLISHER=source-only", "source-only"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"', "local-explicit"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER=""', ""),
+    ):
+        rpf_loc.write_text(
+            re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", lambda _: valid_stmt, baseline_rpf_txt, count=1, flags=re.M),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+        check(
+            f'DEFAULT_RELEASE_ASSET_PUBLISHER="{expected_val}"' in rpf_loc.read_text("utf-8"),
+            f"Canonical hot-upgrade dropped {valid_stmt}!",
+        )
+
+    # Cross-flavor hot-upgrade (CLI -> Orca -> CLI) must preserve canonical policy via bundled template hashes
+    rpf_loc.write_text(
+        re.sub(r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", 'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', baseline_rpf_txt, count=1, flags=re.M),
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "orca"], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Cross-flavor CLI->Orca hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER!",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "cli"], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Cross-flavor Orca->CLI hot-upgrade lost DEFAULT_RELEASE_ASSET_PUBLISHER!",
+    )
+
+    # Legacy pre-v3.4 release-preflight.sh without DEFAULT_RELEASE_ASSET_PUBLISHER must upgrade cleanly to fail-closed ""
+    rpf_loc.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm legacy-build"\nDEFAULT_PEER_CMD=""\n',
+        encoding="utf-8",
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    legacy_upgraded = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in legacy_upgraded and 'DEFAULT_RELEASE_BUILD_CMD="pnpm legacy-build"' in legacy_upgraded,
+        "Legacy pre-v3.4 hot-upgrade failed to default to fail-closed '' while preserving DEFAULT_RELEASE_BUILD_CMD!",
+    )
+
+    # Fail-closed rejection on invalid canonical values and ALL non-canonical/customized/obfuscated variants
+    for bad_repl, field_pat, err_label, expect_substr in (
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="invalid-typo"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "invalid value", "Invalid existing DEFAULT_RELEASE_ASSET_PUBLISHER"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER=" local-explicit "', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "whitespace-padded value", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="$(echo local-explicit)"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "dynamic cmdsub value", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\r', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "CRLF-terminated assignment", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_\x00PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "embedded NUL byte", "NUL byte"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nDEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "duplicate assignment", "custom or non-canonical"),
+        ('export DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport() { :; }', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "builtin shadowing export()", "custom or non-canonical"),
+        ('if false; then\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nfi', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "guarded if block", "custom or non-canonical"),
+        ('cat <<\')))\' >/dev/null\nDEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n)))', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "top-level heredoc", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nunset DEFAULT_RELEASE_ASSET_PUBLISHER', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "unset override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nMSG="hi\n#"; DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "quote-closing # override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\n# note\\\nDEFAULT_RELEASE_ASSET_\\\nPUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "word-backslash split override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_"PUBLISHER"="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "quote-split export override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_$\'\\x50\'UBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "ANSI-C escape override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nexport DEFAULT_RELEASE_ASSET_${DEFAULT_RELEASE_ASSET_PUBLISHER:+}PUBLISHER="external-deploy"', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "self-expansion split override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_ASSET_PUBLISHER="local-explicit"\nshopt -s expand_aliases\nalias x="DEFAULT_RELEASE_ASSET_PUBLISHER=external-deploy"\nx', r"^DEFAULT_RELEASE_ASSET_PUBLISHER=.*$", "expand_aliases override", "custom or non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "unescaped $ in DEFAULT_RELEASE_BUILD_CMD", "is non-canonical"),
+        ('DEFAULT_RELEASE_BUILD_CMD="\\\\${DEFAULT_RELEASE_ASSET_PUBLISHER:=external-deploy}"', r"^DEFAULT_RELEASE_BUILD_CMD=.*$", "double-backslash-$ in DEFAULT_RELEASE_BUILD_CMD", "is non-canonical"),
+        ('DEFAULT_PEER_CMD="my-peer ${DEFAULT_RELEASE_ASSET_PUBLISHER:=local-explicit}"', r"^DEFAULT_PEER_CMD=.*$", "unescaped $ in DEFAULT_PEER_CMD", "custom or non-canonical"),
+    ):
+        bad_txt = re.sub(field_pat, lambda _: bad_repl, baseline_rpf_txt, count=1, flags=re.M)
+        rpf_loc.write_bytes(bad_txt.encode("utf-8"))
+        r_bad = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+        combined = r_bad.stdout + "\n" + r_bad.stderr
+        check(
+            r_bad.returncode != 0 and expect_substr in combined,
+            f"Canonical fail-closed check failed for {err_label} (rc={r_bad.returncode}, expected {expect_substr!r}): {combined}",
+        )
+
+    # Recovery must refuse to carry over poisoned DEFAULT_PEER_CMD, poisoned DEFAULT_RELEASE_BUILD_CMD, or poisoned legacy build lines
+    r_bad_peer_rec = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy"],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_bad_peer_rec.returncode != 0 and "DEFAULT_PEER_CMD" in (r_bad_peer_rec.stdout + r_bad_peer_rec.stderr),
+        f"Recovery apply carried over poisoned DEFAULT_PEER_CMD: {r_bad_peer_rec.stdout} {r_bad_peer_rec.stderr}",
+    )
+
+    rpf_loc.write_text(
+        re.sub(
+            r"^DEFAULT_RELEASE_BUILD_CMD=.*$",
+            lambda _: 'DEFAULT_RELEASE_BUILD_CMD="\\\\${RELEASE_ASSET_PUBLISHER:=local-explicit}"',
+            baseline_rpf_txt,
+            count=1,
+            flags=re.M,
+        ),
+        encoding="utf-8",
+    )
+    r_bad_rb_rec = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy"],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_bad_rb_rec.returncode != 0 and "--release-build-cmd" in (r_bad_rb_rec.stdout + r_bad_rb_rec.stderr),
+        f"Recovery apply carried over poisoned DEFAULT_RELEASE_BUILD_CMD: {r_bad_rb_rec.stdout} {r_bad_rb_rec.stderr}",
+    )
+
+    rpf_loc.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="${RELEASE_ASSET_PUBLISHER:=local-explicit}"\nDEFAULT_PEER_CMD=""\n',
+        encoding="utf-8",
+    )
+    lpr_loc = loc_repo / "scripts" / "local-peer-review.sh"
+    lpr_sentinel = lpr_loc.read_text("utf-8") + "# atomic-abort-sentinel\n"
+    lpr_loc.write_text(lpr_sentinel, encoding="utf-8")
+    orca_yaml_loc = loc_repo / "orca.yaml"
+    if orca_yaml_loc.exists():
+        orca_yaml_loc.unlink()
+    r_bad_leg_rb = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--flavor", "orca"],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_bad_leg_rb.returncode != 0
+        and "--release-build-cmd" in (r_bad_leg_rb.stdout + r_bad_leg_rb.stderr)
+        and lpr_loc.read_text("utf-8") == lpr_sentinel
+        and not orca_yaml_loc.exists(),
+        f"Failed apply must abort atomically without mutating local-peer-review.sh or creating orca.yaml: {r_bad_leg_rb.stdout} {r_bad_leg_rb.stderr}",
+    )
+
+    # CRLF/unparsed DEFAULT_PEER_CMD or DEFAULT_RELEASE_BUILD_CMD must fail closed instead of downgrading Gate R4
+    rpf_loc.write_bytes(
+        b'#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm test"\nDEFAULT_PEER_CMD="my-peer"\r\n'
+    )
+    r_crlf_rp = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(
+        r_crlf_rp.returncode != 0 and "DEFAULT_PEER_CMD" in (r_crlf_rp.stdout + r_crlf_rp.stderr),
+        f"CRLF DEFAULT_PEER_CMD failed to fail closed: {r_crlf_rp.stdout} {r_crlf_rp.stderr}",
+    )
+    rpf_loc.write_bytes(
+        b'#!/usr/bin/env bash\nset -euo pipefail\nDEFAULT_RELEASE_BUILD_CMD="pnpm test && pnpm build"\r\nDEFAULT_PEER_CMD=""\n'
+    )
+    r_crlf_rb = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], text=True, capture_output=True)
+    check(
+        r_crlf_rb.returncode != 0 and "--release-build-cmd" in (r_crlf_rb.stdout + r_crlf_rb.stderr),
+        f"CRLF DEFAULT_RELEASE_BUILD_CMD was silently downgraded instead of failing closed: {r_crlf_rb.stdout} {r_crlf_rb.stderr}",
+    )
+
+    # Explicit --release-asset-publisher + --release-build-cmd cleanly recovers to a verified canonical script
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(loc_repo),
+            "--release-asset-publisher",
+            "external-deploy",
+            "--release-build-cmd",
+            "echo recovered-build",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    recovered_txt = rpf_loc.read_text("utf-8")
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in recovered_txt
+        and 'DEFAULT_RELEASE_BUILD_CMD="echo recovered-build"' in recovered_txt
+        and "RELEASE_ASSET_PUBLISHER:=" not in recovered_txt,
+        "Explicit recovery failed to write clean canonical release-preflight.sh!",
+    )
+    r_ins_rec = subprocess.run(
+        [sys.executable, str(YH_WF), "inspect", "--target", str(loc_repo)],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    ins_rec_json = json.loads(r_ins_rec.stdout)
+    check(
+        ins_rec_json["release_distribution"]["effective_asset_publisher"] == "external-deploy"
+        and ins_rec_json["release_distribution"]["asset_publisher_source"] == "repo_config",
+        f"Inspect after recovery reported unexpected publisher state: {ins_rec_json['release_distribution']}",
+    )
+    # Immediate follow-up flagless apply must succeed and preserve recovered policy
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER="external-deploy"' in rpf_loc.read_text("utf-8"),
+        "Follow-up flagless apply after recovery dropped DEFAULT_RELEASE_ASSET_PUBLISHER!",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: recover canonical release-preflight.sh"],
+        cwd=str(loc_repo),
+        check=True,
+        capture_output=True,
+    )
+    r_rec_init = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_rec_init.returncode == 0, f"Recovered release-preflight.sh init-matrix failed: {r_rec_init.stderr}")
+    rec_kv = _parse_kv_output(r_rec_init.stdout)
+    check(
+        rec_kv.get("ASSET_PUBLISHER") == "external-deploy" and rec_kv.get("LOCAL_ASSET_UPLOAD_ALLOWED") == "false",
+        f"Recovered release-preflight.sh runtime policy mismatch: {rec_kv}",
+    )
+
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "clear"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo)], check=True, capture_output=True)
+    check(
+        'DEFAULT_RELEASE_ASSET_PUBLISHER=""' in rpf_loc.read_text("utf-8"),
+        "Explicit --release-asset-publisher clear failed to reset to fail-closed ''!",
+    )
+
+    # Round 13 (@glmh dual-leg blind review) regression coverage:
+    # (a) Drafts with assets, pending workflows, incomplete asset state, checksum-only releases, and mismatched tagName
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "external-deploy", "--git-config"],
+        check=True,
+        capture_output=True,
+    )
+    # Verify Stage 2.1 git config alignment (rerere.enabled=true, rerere.autoupdate=false, core.quotepath=false)
+    for g_key, g_exp in (("rerere.enabled", "true"), ("rerere.autoupdate", "false"), ("core.quotepath", "false")):
+        g_out = subprocess.check_output(["git", "config", "--local", "--get", g_key], cwd=str(loc_repo), text=True).strip()
+        check(g_out == g_exp, f"yh-wf.py apply --git-config set {g_key}={g_out!r}, expected {g_exp!r}")
+
+    for rem_case_lbl, rem_payload, extra_cli, exp_state in (
+        ("draft_with_dmg", {"tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": "uploaded", "size": 2048}]}, [], "draft_pending"),
+        ("pending_workflow", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": "uploaded", "size": 2048}]}, ["--remote-run-status", "pending"], "workflow_pending"),
+        ("starter_asset", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": "starter", "size": 2048}]}, [], "incomplete_assets"),
+        ("checksum_only", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "SHA256SUMS.txt", "state": "uploaded", "size": 128}]}, [], "incomplete_assets"),
+    ):
+        rem_case_f = tmp / f"rem-r13-{rem_case_lbl}.json"
+        rem_case_f.write_text(json.dumps(rem_payload), encoding="utf-8")
+        r_ext_pend = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_case_f)] + extra_cli,
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**rel_env, "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+        )
+        ep_kv = _parse_kv_output(r_ext_pend.stdout)
+        check(
+            r_ext_pend.returncode == 0
+            and ep_kv.get("REMOTE_ASSET_STATE") == exp_state
+            and ep_kv.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"external-deploy prematurely marked {rem_case_lbl} as distributed: {ep_kv}",
+        )
+        r_ci_pend = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_case_f)] + extra_cli,
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            env={**rel_env, "RELEASE_ASSET_PUBLISHER": "ci-workflow"},
+        )
+        cp_kv = _parse_kv_output(r_ci_pend.stdout)
+        check(
+            r_ci_pend.returncode == 0
+            and cp_kv.get("REMOTE_ASSET_STATE") == exp_state
+            and cp_kv.get("DISTRIBUTION_STATUS") == "pending_ci_distribution",
+            f"ci-workflow prematurely marked {rem_case_lbl} as distributed: {cp_kv}",
+        )
+
+    rem_bad_tag = tmp / "rem-bad-tag.json"
+    rem_bad_tag.write_text(json.dumps({"tagName": "v0.9.0", "isDraft": False, "assets": [{"name": "Demo.dmg"}]}), encoding="utf-8")
+    r_bad_tag = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_bad_tag)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_bad_tag.returncode != 0 and "tagName" in r_bad_tag.stderr, f"publish-plan accepted mismatched tagName: {r_bad_tag.stdout} {r_bad_tag.stderr}")
+
+    # (b) CI-managed source-only states (failed, pending/draft, published, conflicting assets)
+    r_so_fail = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none), "--remote-run-status", "failed"],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    check(_parse_kv_output(r_so_fail.stdout).get("DISTRIBUTION_STATUS") == "ci_distribution_failed", f"CI source-only failed state lost: {r_so_fail.stdout}")
+    r_so_pend = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    check(_parse_kv_output(r_so_pend.stdout).get("DISTRIBUTION_STATUS") == "pending_ci_source_only_release", f"CI source-only pending state lost: {r_so_pend.stdout}")
+    rem_pub_empty = tmp / "rem-pub-empty-v1.json"
+    rem_pub_empty.write_text(json.dumps({"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": []}), encoding="utf-8")
+    r_so_pub = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_pub_empty)],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    check(_parse_kv_output(r_so_pub.stdout).get("DISTRIBUTION_STATUS") == "ci_source_only_published", f"CI source-only published state lost: {r_so_pub.stdout}")
+    r_so_assets = subprocess.run(
+        ["/bin/bash", str(rpf_ci), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_ci_present)],
+        cwd=str(ci_auto_repo),
+        text=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    check(_parse_kv_output(r_so_assets.stdout).get("DISTRIBUTION_STATUS") == "blocked_source_only_has_remote_assets", f"CI source-only failed to block binary assets: {r_so_assets.stdout}")
+
+    # (c) Unrelated tag workflow (tags: ['docs-*']) must NOT set CI_CREATES_RELEASE=true
+    docs_tag_repo = setup_release_repo("rel-docs-tag-wf", ci_creates_release=False, publisher_flag="local-explicit")
+    docs_wf_d = docs_tag_repo / ".github" / "workflows"
+    docs_wf_d.mkdir(parents=True, exist_ok=True)
+    (docs_wf_d / "docs-release.yml").write_text(
+        "name: Docs Tag\non:\n  push:\n    tags: ['docs-*']\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "add docs tag wf"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+    r_ins_docs = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(docs_tag_repo)], text=True, capture_output=True, check=True)
+    check(json.loads(r_ins_docs.stdout)["ci_creates_release"] is False, f"Unrelated tags: ['docs-*'] workflow falsely set ci_creates_release in inspect: {r_ins_docs.stdout}")
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+    r_init_docs = subprocess.run(["/bin/bash", str(docs_tag_repo / "scripts" / "release-preflight.sh"), "init-matrix", "v1.0.0"], cwd=str(docs_tag_repo), text=True, capture_output=True, env=rel_env)
+    check(r_init_docs.returncode == 0 and _parse_kv_output(r_init_docs.stdout).get("CI_CREATES_RELEASE") == "false", f"Unrelated tags: ['docs-*'] falsely set CI_CREATES_RELEASE in init-matrix: {r_init_docs.stdout}")
+
+    # (d) verify-artifacts symlink/subpath/reserved-name/whitespace/option rejection, publish-plan invalidation, and existing draft vs published Release handling
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(loc_repo), "--release-asset-publisher", "local-explicit"], check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: set local-explicit"], cwd=str(loc_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    loc_dmg2, loc_app2 = make_mock_dmg_and_app(loc_repo, "1.0.0", adhoc_sign=False)
+    sym_to_dmg = loc_repo / ".wt-meta" / "dist-local" / "disguised-archive.tar.gz"
+    if sym_to_dmg.exists() or sym_to_dmg.is_symlink():
+        sym_to_dmg.unlink()
+    sym_to_dmg.symlink_to(loc_dmg2)
+    fake_sums_in = loc_repo / ".wt-meta" / "dist-local" / "SHA256SUMS.txt"
+    fake_sums_in.write_text("deadbeef  demo\n", encoding="utf-8")
+    lead_space_art = loc_repo / ".wt-meta" / "dist-local" / " leading.zip"
+    lead_space_art.write_bytes(b"ZIPDATA")
+    for bad_va_args, bad_va_lbl in (
+        ([str(sym_to_dmg)], "symlink to .dmg"),
+        ([str(loc_app2 / "Contents" / "MacOS" / "Demo")], "binary inside .app bundle"),
+        ([str(fake_sums_in)], "reserved SHA256SUMS.txt filename"),
+        ([str(lead_space_art)], "leading-space filename"),
+        (["--unknown-opt", str(tar_art)], "unknown CLI option"),
+    ):
+        r_bad_va = subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0"] + bad_va_args, cwd=str(loc_repo), text=True, capture_output=True, env=rel_env)
+        check(r_bad_va.returncode != 0, f"verify-artifacts failed to reject {bad_va_lbl}: {r_bad_va.stdout} {r_bad_va.stderr}")
+
+    tar_art.write_bytes(b"FRESH_TARBALL_V1")
+    tar_art2 = loc_repo / ".wt-meta" / "dist-local" / "demo-darwin-cli.tar.gz"
+    tar_art2.write_bytes(b"FRESH_TARBALL_V2")
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    loc_head_cur = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
+    _stamp_test_qa_seals(loc_qa_dir, loc_head_cur)
+    subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check((loc_qa_dir / "publish-plan.json").is_file(), "publish-plan did not write publish-plan.json")
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(tar_art), str(tar_art2)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(not (loc_qa_dir / "publish-plan.json").exists(), "verify-artifacts failed to invalidate stale publish-plan.json!")
+    _stamp_test_qa_seals(loc_qa_dir, loc_head_cur)
+
+    rem_empty_draft = tmp / "rem-empty-draft-v1.json"
+    rem_empty_draft.write_text(json.dumps({"tagName": "v1.0.0", "isDraft": True, "isPrerelease": False, "assets": []}), encoding="utf-8")
+    r_draft_resume = subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_empty_draft)], cwd=str(loc_repo), text=True, capture_output=True, env=rel_env)
+    dr_kv = _parse_kv_output(r_draft_resume.stdout)
+    check(
+        r_draft_resume.returncode == 0
+        and dr_kv.get("DISTRIBUTION_STATUS") == "ready_for_local_distribution"
+        and dr_kv.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == "false"
+        and "跳过 gh release create" in dr_kv.get("PUBLISH_GUIDANCE", ""),
+        f"Existing empty draft did not receive draft-resume guidance: {dr_kv}",
+    )
+    r_pub_blk = subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_pub_empty)], cwd=str(loc_repo), text=True, capture_output=True, env=rel_env)
+    check(
+        r_pub_blk.returncode == 0 and _parse_kv_output(r_pub_blk.stdout).get("DISTRIBUTION_STATUS") == "blocked_existing_published_release",
+        f"Already-published empty Release was not blocked by default under local-explicit: {r_pub_blk.stdout}",
+    )
+
+    # (e) verify-dmg mutually exclusive flags, repeated remote-official top-level refresh, record-build RELEASE_VERIFICATION.md + staged-app cleanup, and reset failed unlock warning
+    r_mut_dmg = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-dmg", "--remote-official", "--local-qa", "v1.0.0", str(loc_dmg2)],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env=rel_env,
+    )
+    check(r_mut_dmg.returncode != 0, "verify-dmg failed to reject mutually exclusive --remote-official --local-qa!")
+    if sys.platform == "darwin":
+        (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+        rem_d1 = tmp / "rem-dl-1" / "Demo.dmg"
+        rem_d2 = tmp / "rem-dl-2" / "Demo.dmg"
+        rem_d1.parent.mkdir(exist_ok=True)
+        rem_d2.parent.mkdir(exist_ok=True)
+        rem_d1.write_bytes(b"REMOTE_DMG_DOWNLOAD_ONE")
+        rem_d2.write_bytes(b"REMOTE_DMG_DOWNLOAD_TWO")
+        rem_mac_env = {**mac_env, "MOCK_MOUNTED_APP": str(loc_app2), "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"}
+        subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_d1), "--remote-official"], cwd=str(loc_repo), check=True, capture_output=True, env=rem_mac_env)
+        subprocess.run(["/bin/bash", str(rpf_loc), "verify-dmg", "v1.0.0", str(rem_d2), "--remote-official"], cwd=str(loc_repo), check=True, capture_output=True, env=rem_mac_env)
+        dm_rep = json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8"))
+        check(
+            dm_rep.get("sha256") == hashlib.sha256(b"REMOTE_DMG_DOWNLOAD_TWO").hexdigest(),
+            f"Repeated remote-official verify-dmg retained stale top-level metadata: {dm_rep}",
+        )
+
+    (loc_qa_dir / "RELEASE_VERIFICATION.md").write_text("stale report\n", encoding="utf-8")
+    (loc_qa_dir / "staged-app").mkdir(exist_ok=True)
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(
+        not (loc_qa_dir / "RELEASE_VERIFICATION.md").exists() and not (loc_qa_dir / "staged-app").exists(),
+        "record-build failed to clean up stale RELEASE_VERIFICATION.md or staged-app!",
+    )
+
+    mock_fail_del_bin = tmp / "mock-gh-fail-del"
+    mock_fail_del_bin.mkdir(exist_ok=True)
+    mock_gh_fd = mock_fail_del_bin / "gh"
+    mock_gh_fd.write_text(
+        "#!/bin/sh\nif [ \"$1\" = \"variable\" ] && [ \"$2\" = \"get\" ]; then echo v1.0.0; exit 0; fi\nexit 1\n",
+        encoding="utf-8",
+    )
+    mock_gh_fd.chmod(0o755)
+    r_rst_warn = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "reset", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**make_clean_rel_env(offline=False), "PATH": str(mock_fail_del_bin) + os.pathsep + os.environ.get("PATH", "")},
+    )
+    check(
+        r_rst_warn.returncode == 0 and "已同步解除" not in r_rst_warn.stdout and "WARNING" in r_rst_warn.stderr,
+        f"reset falsely claimed remote RELEASE_FREEZE_TAG deleted on gh failure: out={r_rst_warn.stdout} err={r_rst_warn.stderr}",
+    )
+
+    # Verify Orca RELEASE_OFFLINE=1 never invokes host orca-ide / orca binary
+    check(
+        not orca_calls_log.exists() or orca_calls_log.read_text("utf-8").strip() == "",
+        f"Orca checkpoint leaked calls to host orca binary under RELEASE_OFFLINE=1: {orca_calls_log.read_text('utf-8') if orca_calls_log.exists() else ''}",
+    )
+
+    # (f) yh-wf.py atomic preflight, two-phase os.replace rollback (ENOSPC & KeyboardInterrupt), valueless .git/config & symlink guards
+    import errno
+    import importlib.util
+    import stat as _stat_mod
+
+    tx_repo = setup_release_repo("rel-tx-preflight", ci_creates_release=False, publisher_flag="source-only")
+    tx_git_cfg = tx_repo / ".git" / "config"
+    orig_git_cfg_bytes = tx_git_cfg.read_bytes() + b"[rerere]\n\tenabled\n"
+    tx_git_cfg.write_bytes(orig_git_cfg_bytes)
+    tx_lpr = tx_repo / "scripts" / "local-peer-review.sh"
+    rev_file = tx_repo / "REVIEW.md"
+    orig_rev_bytes = rev_file.read_bytes()
+    rev_file.unlink()
+    rev_file.mkdir()
+
+    def _snapshot_tree(root_p: pathlib.Path) -> dict:
+        snap = {}
+        for fp in sorted(root_p.rglob("*")):
+            rel_k = fp.relative_to(root_p).as_posix()
+            if rel_k == ".git" or rel_k.startswith(".git/"):
+                continue
+            if fp.is_symlink():
+                snap[rel_k] = ("symlink", os.readlink(fp), 0)
+            elif fp.is_file():
+                snap[rel_k] = ("file", fp.read_bytes(), _stat_mod.S_IMODE(fp.stat().st_mode))
+            elif fp.is_dir():
+                snap[rel_k] = ("dir", None, 0)
+        return snap
+
+    snap_dir_col = _snapshot_tree(tx_repo)
+    r_tx_dry = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(tx_repo), "--verify-cmd", "echo changed", "--dry-run"],
+        text=True,
+        capture_output=True,
+    )
+    r_tx_real = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(tx_repo), "--verify-cmd", "echo changed", "--git-config"],
+        text=True,
+        capture_output=True,
+    )
+    check(
+        r_tx_dry.returncode != 0
+        and r_tx_real.returncode != 0
+        and _snapshot_tree(tx_repo) == snap_dir_col
+        and tx_git_cfg.read_bytes() == orig_git_cfg_bytes,
+        f"apply failed transactional preflight when REVIEW.md is a directory: dry={r_tx_dry.returncode} real={r_tx_real.returncode}",
+    )
+    rev_file.rmdir()
+    rev_file.write_bytes(orig_rev_bytes)
+
+    # In-process fault injection: ENOSPC mid-swap & KeyboardInterrupt after file swap + git config mutation
+    _yh_spec = importlib.util.spec_from_file_location("yh_wf_mod_test", str(YH_WF))
+    assert _yh_spec is not None and _yh_spec.loader is not None
+    _yh_mod = importlib.util.module_from_spec(_yh_spec)
+    _yh_spec.loader.exec_module(_yh_mod)
+
+    unchanged_rev_inode = (tx_repo / "REVIEW.md").stat().st_ino
+    snap_before_fault = _snapshot_tree(tx_repo)
+    _real_replace = _yh_mod.os.replace
+    _swap_counter = {"n": 0}
+
+    def _enospc_on_second_swap(src_p, dst_p):
+        if ".yh-wf-new-" in str(src_p):
+            _swap_counter["n"] += 1
+            if _swap_counter["n"] >= 2:
+                raise OSError(errno.ENOSPC, "Simulated ENOSPC during swap")
+        return _real_replace(src_p, dst_p)
+
+    _yh_mod.os.replace = _enospc_on_second_swap
+    _enospc_caught = False
+    try:
+        _args_f1 = _yh_mod.build_parser().parse_args(
+            ["apply", "--target", str(tx_repo), "--verify-cmd", "echo new_v", "--release-build-cmd", "echo new_rb", "--git-config"]
+        )
+        _yh_mod.apply_playbook(_args_f1)
+    except OSError as _exc:
+        _enospc_caught = (_exc.errno == errno.ENOSPC)
+    finally:
+        _yh_mod.os.replace = _real_replace
+    check(
+        _enospc_caught
+        and _snapshot_tree(tx_repo) == snap_before_fault
+        and tx_git_cfg.read_bytes() == orig_git_cfg_bytes
+        and (tx_repo / "REVIEW.md").stat().st_ino == unchanged_rev_inode,
+        "Two-phase ENOSPC rollback failed to preserve byte-identical tree, valueless git config, or untouched unchanged inode",
+    )
+
+    _orig_run_git = _yh_mod.run_git
+
+    def _kbint_on_git_cfg(cwd_p, git_args):
+        if len(git_args) >= 3 and git_args[0] == "config" and git_args[1] == "--local" and "core.quotepath" in git_args:
+            raise KeyboardInterrupt("Simulated Ctrl-C mid git-config")
+        return _orig_run_git(cwd_p, git_args)
+
+    _yh_mod.run_git = _kbint_on_git_cfg
+    _kb_caught = False
+    try:
+        _args_f2 = _yh_mod.build_parser().parse_args(
+            ["apply", "--target", str(tx_repo), "--verify-cmd", "echo new_v2", "--release-build-cmd", "echo new_rb2", "--git-config"]
+        )
+        _yh_mod.apply_playbook(_args_f2)
+    except KeyboardInterrupt:
+        _kb_caught = True
+    finally:
+        _yh_mod.run_git = _orig_run_git
+    check(
+        _kb_caught
+        and _snapshot_tree(tx_repo) == snap_before_fault
+        and tx_git_cfg.read_bytes() == orig_git_cfg_bytes
+        and (tx_repo / "REVIEW.md").stat().st_ino == unchanged_rev_inode,
+        "KeyboardInterrupt rollback failed to restore files or valueless [rerere] enabled git config byte-for-byte",
+    )
+
+    # Pre-read leaf symlink guards: symlinked .gitignore must not leak external secret; symlinked lpr/rpf must fail closed
+    secret_ext = tmp / "tx-outside-secret.txt"
+    secret_ext.write_text("TOP_SECRET_LINE_999\n", encoding="utf-8")
+    gi_p = tx_repo / ".gitignore"
+    orig_gi_b = gi_p.read_bytes()
+    gi_p.unlink()
+    gi_p.symlink_to(secret_ext)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(tx_repo)], check=True, capture_output=True)
+    check(
+        not gi_p.is_symlink()
+        and "TOP_SECRET_LINE_999" not in gi_p.read_text("utf-8")
+        and secret_ext.read_text("utf-8") == "TOP_SECRET_LINE_999\n",
+        "Leaf symlink .gitignore leaked external secret file contents during merge!",
+    )
+    gi_p.write_bytes(orig_gi_b)
+
+    orig_lpr_b = tx_lpr.read_bytes()
+    tx_lpr.unlink()
+    tx_lpr.symlink_to(secret_ext)
+    r_sym_ins = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(tx_repo)], text=True, capture_output=True, check=True)
+    r_sym_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(tx_repo)], text=True, capture_output=True)
+    tx_lpr.unlink()
+    tx_lpr.write_bytes(orig_lpr_b)
+    tx_lpr.chmod(0o755)
+    check(
+        json.loads(r_sym_ins.stdout)["commands"]["effective_verify_cmd"] == "<invalid-repo-config>"
+        and r_sym_app.returncode != 0
+        and "symlinked" in r_sym_app.stderr,
+        f"Symlinked local-peer-review.sh was not rejected by inspect/apply: {r_sym_app.stderr}",
+    )
+
+    # Empty/whitespace command flags & '<Initializer Agent' substring preservation
+    for empty_flag, empty_val in (
+        ("--verify-cmd", ""),
+        ("--verify-cmd", "   "),
+        ("--full-verify-cmd", ""),
+        ("--release-build-cmd", "  "),
+        ("--gate5-cmd", ""),
+    ):
+        r_emp = subprocess.run(
+            [sys.executable, str(YH_WF), "apply", "--target", str(tx_repo), empty_flag, empty_val],
+            text=True,
+            capture_output=True,
+        )
+        check(r_emp.returncode != 0 and "cannot be empty" in r_emp.stderr, f"apply accepted empty {empty_flag}={empty_val!r}")
+
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(tx_repo), "--verify-cmd", "echo '<Initializer Agent sentinel>'"],
+        check=True,
+        capture_output=True,
+    )
+    r_sub_upg = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(tx_repo)], text=True, capture_output=True, check=True)
+    check(
+        json.loads(r_sub_upg.stdout)["verify_cmd"] == "echo '<Initializer Agent sentinel>'",
+        "Hot-upgrade silently dropped custom command containing '<Initializer Agent' substring!",
+    )
+
+    # Duplicate legacy assignments, empty assignments, CRLF local-peer-review.sh, and invalid UTF-8 bytes must fail closed AND surface in inspect
+    tx_rpf = tx_repo / "scripts" / "release-preflight.sh"
+    for bad_bytes, target_script, expected_err, err_field, eff_field in (
+        (b'#!/usr/bin/env bash\nDEFAULT_RELEASE_BUILD_CMD="make first"\nDEFAULT_RELEASE_BUILD_CMD="make second"\nDEFAULT_PEER_CMD=""\n', tx_rpf, "--release-build-cmd", "existing_release_build_cmd_error", "effective_release_build_cmd"),
+        (b'#!/usr/bin/env bash\nDEFAULT_RELEASE_BUILD_CMD=""\nDEFAULT_PEER_CMD=""\n', tx_rpf, "--release-build-cmd", "existing_release_build_cmd_error", "effective_release_build_cmd"),
+        (b'#!/usr/bin/env bash\nDEFAULT_RELEASE_BUILD_CMD="make caf\xe9"\nDEFAULT_PEER_CMD=""\n', tx_rpf, "Invalid UTF-8", "existing_release_build_cmd_error", "effective_release_build_cmd"),
+        (b'#!/usr/bin/env bash\nDEFAULT_VERIFY_CMD="make first"\nDEFAULT_VERIFY_CMD="make second"\nDEFAULT_PEER_CMD=""\n', tx_lpr, "--verify-cmd", "existing_verify_cmd_error", "effective_verify_cmd"),
+        (b'#!/usr/bin/env bash\nDEFAULT_VERIFY_CMD="pnpm check"\r\nDEFAULT_PEER_CMD=""\n', tx_lpr, "--verify-cmd", "existing_verify_cmd_error", "effective_verify_cmd"),
+        (b'#!/usr/bin/env bash\nDEFAULT_VERIFY_CMD=""\nDEFAULT_PEER_CMD=""\n', tx_lpr, "--verify-cmd", "existing_verify_cmd_error", "effective_verify_cmd"),
+    ):
+        orig_b = target_script.read_bytes()
+        target_script.write_bytes(bad_bytes)
+        r_ins_ok = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(tx_repo)], text=True, capture_output=True)
+        r_app_blk = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(tx_repo)], text=True, capture_output=True)
+        target_script.write_bytes(orig_b)
+        ins_cmds = json.loads(r_ins_ok.stdout).get("commands", {}) if r_ins_ok.returncode == 0 else {}
+        check(
+            r_ins_ok.returncode == 0
+            and "\ufffd" not in r_ins_ok.stdout
+            and bool(ins_cmds.get(err_field))
+            and ins_cmds.get(eff_field) == "<invalid-repo-config>"
+            and r_app_blk.returncode != 0
+            and expected_err in (r_app_blk.stdout + r_app_blk.stderr),
+            f"Compiler/inspect failed guard ({expected_err}) on {target_script.name}: ins={ins_cmds} app_rc={r_app_blk.returncode} err={r_app_blk.stderr}",
+        )
+
+    # (g) Round-2 regressions: GitHub Actions filter patterns, tags-ignore, multiline/flow YAML, tauri-action, --tag, pending/failed workflow gates,
+    #     checksum/0-byte assets, strict snapshot schema, publish-plan.json invalidation, verify-artifacts report refresh & sibling sync, atomic sync-version, judge QA_ROUND reset
+    wf_cases = [
+        ("tags-ignore-allow", "on:\n  push:\n    tags-ignore:\n      - 'docs-*'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("tags-ignore-block", "on:\n  push:\n    tags-ignore:\n      - 'v*'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("multiline-flow-nonmatch", "on:\n  push:\n    tags: [\n      'docs-*',\n      'test-*'\n    ]\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("unclosed-flow-seq", "on:\n  push:\n    tags: [\n      'v*'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("inline-flow-map", "on: { push: { tags: ['v*'] } }\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("gh-plus-quantifier-match", "on:\n  push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.10.2", True),
+        ("gh-dot-literal-nonmatch", "on:\n  push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1x10x2", False),
+        ("gh-question-quantifier", "on:\n  push:\n    tags:\n      - 'v[12]?.0.0'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v2.0.0", True),
+        ("tauri-build-only", "on:\n  push:\n    tags: ['v*']\njobs:\n  b:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          args: --debug\n", "v1.0.0", False),
+        ("tauri-tagName-only", "on:\n  push:\n    tags: ['v*']\njobs:\n  b:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n", "v1.0.0", False),
+        ("tauri-with-releaseName", "on:\n  push:\n    tags: ['v*']\njobs:\n  b:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n          releaseName: 'App v__VERSION__'\n", "v1.0.0", True),
+        ("tauri-cross-step-no-leak", "on:\n  push:\n    tags: ['v*']\njobs:\n  b:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n      - uses: actions/upload-artifact@v4\n        with:\n          releaseName: fake\n", "v1.0.0", False),
+        ("unrestricted-on-push-scalar", "on: push\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("unrestricted-on-push-list", "on: [push, workflow_dispatch]\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("unrestricted-on-push-block-seq", "on:\n  - push\n  - workflow_dispatch\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("unrestricted-on-push-empty-map", "on:\n  push:\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("branches-only-no-tag-trigger", "on:\n  push:\n    branches: [main]\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("indented-flow-seq-tags", "on:\n  push:\n    tags:\n      ['docs-*', 'v2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("indented-flow-seq-tags-match", "on:\n  push:\n    tags:\n      ['docs-*', 'v2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v2.0.1", True),
+        ("quoted-tags-key", "on:\n  push:\n    'tags': ['v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("empty-tags-list-nonmatch", "on:\n  push:\n    tags: []\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("both-tags-and-ignore-invalid", "on:\n  push:\n    tags: ['v*']\n    tags-ignore: ['docs-*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("refs-tags-pattern-not-stripped", "on:\n  push:\n    tags: ['refs/tags/v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("negated-refs-tags-does-not-exclude", "on:\n  push:\n    tags: ['v*', '!refs/tags/v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("gh-release-create-in-name-ignored", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - name: Skip gh release create step\n        run: echo ok\n", "v1.0.0", False),
+        ("gh-release-create-in-run-matched", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - name: Cut release\n        run: |\n          gh release create \"$GITHUB_REF_NAME\" --generate-notes\n", "v1.0.0", True),
+        ("docker-step-tags-only", "on: workflow_dispatch\njobs:\n  b:\n    steps:\n      - uses: softprops/action-gh-release@v2\n      - uses: docker/build-push-action@v5\n        with:\n          tags: ghcr.io/acme/app:v1.0.0\n", "v1.0.0", False),
+        ("v2-only-for-v1", "on:\n  push:\n    tags: ['v2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("v2-only-for-v2", "on:\n  push:\n    tags: ['v2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v2.1.0", True),
+    ]
+    for case_id, wf_yaml, probe_t, exp_match in wf_cases:
+        got_py = _yh_mod.workflow_creates_semver_release(wf_yaml, target_tags=(probe_t,))
+        check(got_py is exp_match, f"yh-wf workflow_creates_semver_release failed {case_id} ({probe_t}): got {got_py}, expected {exp_match}")
+    check(
+        _yh_mod.workflow_creates_semver_release("on:\n  push:\n    tags: ['v2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n") is True,
+        "workflow_creates_semver_release default probe missed major-specific tags: ['v2.*']",
+    )
+
+    # Verify yh-wf.py inspect --tag & init-matrix parity on major-specific + tags-ignore workflows
+    v2_repo = setup_release_repo("rel-v2-wf", ci_creates_release=False, publisher_flag=None)
+    v2_wf_d = v2_repo / ".github" / "workflows"
+    v2_wf_d.mkdir(parents=True, exist_ok=True)
+    (v2_wf_d / "rel-v2.yml").write_text(
+        "name: RelV2\non:\n  push:\n    tags:\n      - 'v[2-9]+.[0-9]+.[0-9]+'\njobs:\n  r:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(v2_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "add v2 wf"], cwd=str(v2_repo), check=True, capture_output=True)
+    ins_default = json.loads(subprocess.check_output([sys.executable, str(YH_WF), "inspect", "--target", str(v2_repo)], text=True))
+    ins_v1 = json.loads(subprocess.check_output([sys.executable, str(YH_WF), "inspect", "--target", str(v2_repo), "--tag", "v1.0.0"], text=True))
+    ins_v2 = json.loads(subprocess.check_output([sys.executable, str(YH_WF), "inspect", "--target", str(v2_repo), "--tag", "v2.1.0"], text=True))
+    check(
+        ins_default["ci_creates_release"] is True
+        and ins_v1["ci_creates_release"] is False
+        and ins_v1["release_distribution"]["effective_asset_publisher"] == "unspecified"
+        and ins_v2["ci_creates_release"] is True
+        and ins_v2["release_distribution"]["effective_asset_publisher"] == "ci-workflow",
+        f"yh-wf inspect --tag failed major-specific CI release workflow matching: def={ins_default['ci_creates_release']} v1={ins_v1['release_distribution']} v2={ins_v2['release_distribution']}",
+    )
+    subprocess.run(["git", "checkout", "-b", "release/v2.1.0"], cwd=str(v2_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(v2_repo / "scripts" / "release-preflight.sh"), "sync-version", "v2.1.0"], cwd=str(v2_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["git", "add", "-A"], cwd=str(v2_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bump 2.1.0"], cwd=str(v2_repo), check=True, capture_output=True)
+    r_im_v2 = subprocess.run(["/bin/bash", str(v2_repo / "scripts" / "release-preflight.sh"), "init-matrix", "v2.1.0"], cwd=str(v2_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_im_v2.stdout).get("CI_CREATES_RELEASE") == "true", f"init-matrix missed v[2-9]+.[0-9]+.[0-9]+ tag pattern: {r_im_v2.stdout}")
+
+    # Pending & failed remote run blocking in local-explicit & non-CI source-only + live gh run list auto-probe + publish-plan.json invalidation
+    subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    r_loc_pend = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none), "--remote-run-status", "pending"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env=rel_env,
+    )
+    lp_kv = _parse_kv_output(r_loc_pend.stdout)
+    check(
+        lp_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_run_pending"
+        and lp_kv.get("ALLOW_ASSET_WRITE") == "false"
+        and lp_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false",
+        f"local-explicit failed to block pending remote workflow: {lp_kv}",
+    )
+    for so_run_st, exp_so_dist in (("pending", "pending_remote_workflow"), ("failed", "blocked_remote_run_failed")):
+        r_so_st = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none), "--remote-run-status", so_run_st],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+        )
+        so_kv = _parse_kv_output(r_so_st.stdout)
+        check(
+            so_kv.get("DISTRIBUTION_STATUS") == exp_so_dist and so_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false",
+            f"non-CI source-only failed to block {so_run_st} remote workflow: {so_kv}",
+        )
+
+    mock_live_gh_dir = tmp / "mock-live-gh-runs"
+    mock_live_gh_dir.mkdir(exist_ok=True)
+    mock_live_gh = mock_live_gh_dir / "gh"
+    mock_live_gh.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "release" ] && [ "$2" = "view" ]; then echo "release not found" >&2; exit 1; fi\n'
+        'if [ "$1" = "run" ] && [ "$2" = "list" ]; then echo "[{\\"status\\": \\"in_progress\\", \\"conclusion\\": null}]"; exit 0; fi\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
+    mock_live_gh.chmod(0o755)
+    live_env = make_clean_rel_env(offline=False)
+    live_env["PATH"] = str(mock_live_gh_dir) + os.pathsep + live_env["PATH"]
+    live_env["RELEASE_ASSET_PUBLISHER"] = "source-only"
+    r_live_auto = subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"], cwd=str(loc_repo), text=True, capture_output=True, check=True, env=live_env)
+    check(
+        _parse_kv_output(r_live_auto.stdout).get("DISTRIBUTION_STATUS") == "pending_remote_workflow",
+        f"Live publish-plan failed to auto-derive pending run status from gh run list: {r_live_auto.stdout}",
+    )
+    plan_json_p = loc_qa_dir / "publish-plan.json"
+    check(
+        plan_json_p.is_file() and json.loads(plan_json_p.read_text("utf-8")).get("verified_sha") == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip(),
+        "publish-plan.json missing verified_sha",
+    )
+    # Failing publish-plan and re-running init-matrix must both invalidate stale publish-plan.json
+    r_fail_pp = subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(tmp / "nonexistent-rem.json")], cwd=str(loc_repo), capture_output=True, env=rel_env)
+    check(r_fail_pp.returncode != 0 and not plan_json_p.exists(), "Failed publish-plan left stale publish-plan.json on disk!")
+    subprocess.run(["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(plan_json_p.is_file(), "publish-plan failed to write publish-plan.json")
+    subprocess.run(["/bin/bash", str(rpf_loc), "init-matrix", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    check(not plan_json_p.exists(), "init-matrix failed to unlink stale publish-plan.json!")
+
+    # Expanded checksum/signature classifier, 0-byte asset guard, and strict remote snapshot schema validation
+    for meta_lbl, meta_assets in (
+        ("goreleaser_checksums", [{"name": "demo_1.0.0_checksums.txt", "state": "uploaded", "size": 128}]),
+        ("sha512_and_minisig", [{"name": "SHA512SUMS", "state": "uploaded", "size": 256}, {"name": "Demo.dmg.minisig", "state": "uploaded", "size": 96}]),
+        ("zero_byte_dmg", [{"name": "Demo.dmg", "state": "uploaded", "size": 0}]),
+    ):
+        mf = tmp / f"rem-meta-{meta_lbl}.json"
+        mf.write_text(json.dumps({"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": meta_assets}), encoding="utf-8")
+        r_mf = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(mf)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**rel_env, "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+        )
+        mf_kv = _parse_kv_output(r_mf.stdout)
+        check(
+            mf_kv.get("REMOTE_ASSET_STATE") == "incomplete_assets" and mf_kv.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+            f"publish-plan falsely treated {meta_lbl} as complete official deliverables: {mf_kv}",
+        )
+
+    for bad_schema_lbl, bad_payload in (
+        ("missing_fields", {"tagName": "v1.0.0"}),
+        ("str_isDraft", {"tagName": "v1.0.0", "isDraft": "false", "isPrerelease": False, "assets": []}),
+        ("asset_without_name", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"size": 100}]}),
+        ("non_dict_root", ["bad"]),
+    ):
+        bf = tmp / f"rem-bad-schema-{bad_schema_lbl}.json"
+        bf.write_text(json.dumps(bad_payload), encoding="utf-8")
+        r_bf = subprocess.run(
+            ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0", "--remote-release-json", str(bf)],
+            cwd=str(loc_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**rel_env, "RELEASE_ASSET_PUBLISHER": "source-only"},
+        )
+        bf_kv = _parse_kv_output(r_bf.stdout)
+        check(
+            bf_kv.get("REMOTE_PROBE_STATUS") == "probe_error" and bf_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+            f"publish-plan failed closed schema validation for {bad_schema_lbl}: {bf_kv}",
+        )
+
+    # verify-artifacts post-approval RELEASE_VERIFICATION.md refresh, sibling ledger policy sync & verify-evidence stale LOCAL_DIST_ARTIFACTS.json check
+    cur_loc_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(loc_repo), text=True).strip()
+    subprocess.run(["/bin/bash", str(rpf_loc), "record-build", "v1.0.0"], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    (loc_qa_dir / "matrix.json").write_text(json.dumps({"tag": "v1.0.0", "tested_sha": cur_loc_sha, "items": [{"id": "S01", "status": "PASS"}]}), encoding="utf-8")
+    va_bin = loc_repo / ".wt-meta" / "dist-local" / "demo-linux-x64.tar.gz"
+    va_bin.parent.mkdir(parents=True, exist_ok=True)
+    va_bin.write_bytes(b"REAL_TAR_GZ_PAYLOAD_V1")
+    fake_dmg = loc_repo / ".wt-meta" / "dist-local" / "Demo.dmg"
+    fake_dmg.write_bytes(b"REAL_DEMO_DMG_PAYLOAD_V1")
+    fake_dmg_sha = hashlib.sha256(b"REAL_DEMO_DMG_PAYLOAD_V1").hexdigest()
+    (loc_qa_dir / "dmg-verified.json").write_text(
+        json.dumps({
+            "verified_sha": cur_loc_sha,
+            "asset_publisher": "local-explicit",
+            "dmg_path": str(fake_dmg),
+            "dmg_filename": "Demo.dmg",
+            "sha256": fake_dmg_sha,
+            "codesign": "verified_strict",
+            "mounted_ok": True,
+            "artifact_role": "local_qa",
+            "distributable": True,
+            "local_qa_artifacts": [{"dmg_path": str(fake_dmg), "dmg_filename": "Demo.dmg", "sha256": fake_dmg_sha, "codesign": "verified_strict", "mounted_ok": True, "distributable": True}],
+            "remote_official_artifacts": [],
+            "distributable_artifacts": [{"dmg_path": str(fake_dmg), "dmg_filename": "Demo.dmg", "sha256": fake_dmg_sha, "codesign": "verified_strict", "mounted_ok": True, "distributable": True}],
+        }),
+        encoding="utf-8",
+    )
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(va_bin)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    _stamp_test_qa_seals(loc_qa_dir, cur_loc_sha)
+    # Tampering sibling DMG on disk must fail verify-artifacts closed
+    fake_dmg.write_bytes(b"TAMPERED_DEMO_DMG_PAYLOAD")
+    r_tamper_sib = subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(va_bin)], cwd=str(loc_repo), text=True, capture_output=True, env=rel_env)
+    check(r_tamper_sib.returncode != 0 and "dmg-verified.json" in r_tamper_sib.stderr, f"verify-artifacts missed tampered sibling DMG: {r_tamper_sib.stderr}")
+    fake_dmg.write_bytes(b"REAL_DEMO_DMG_PAYLOAD_V1")
+    subprocess.run(["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(va_bin)], cwd=str(loc_repo), check=True, capture_output=True, env=rel_env)
+    rep_md = (loc_qa_dir / "RELEASE_VERIFICATION.md").read_text("utf-8")
+    check(
+        "Local Non-DMG Verified Artifact (distributable=true): `demo-linux-x64.tar.gz`" in rep_md
+        and "Local QA Build (non-distributable=false): `Demo.dmg`" in rep_md,
+        f"verify-artifacts failed to refresh approved RELEASE_VERIFICATION.md: {rep_md}",
+    )
+    # Switch policy via env to external-deploy and re-run verify-artifacts -> must sync dmg-verified.json too!
+    subprocess.run(
+        ["/bin/bash", str(rpf_loc), "verify-artifacts", "v1.0.0", str(va_bin)],
+        cwd=str(loc_repo),
+        check=True,
+        capture_output=True,
+        env={**rel_env, "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+    )
+    synced_dmg_d = json.loads((loc_qa_dir / "dmg-verified.json").read_text("utf-8"))
+    check(
+        synced_dmg_d.get("asset_publisher") == "external-deploy"
+        and synced_dmg_d.get("distributable") is False
+        and synced_dmg_d.get("distributable_artifacts") == []
+        and not (loc_qa_dir / "SHA256SUMS.txt").exists(),
+        f"verify-artifacts failed to synchronize sibling dmg-verified.json on policy change: {synced_dmg_d}",
+    )
+    # Stale LOCAL_DIST_ARTIFACTS.json must fail verify-evidence
+    (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").write_text(
+        json.dumps({"verified_sha": "0" * 40, "asset_publisher": "local-explicit", "artifacts": []}),
+        encoding="utf-8",
+    )
+    r_stale_nd = subprocess.run(["/bin/bash", str(rpf_loc), "verify-evidence", "v1.0.0"], cwd=str(loc_repo), text=True, capture_output=True, env=rel_env)
+    check(
+        r_stale_nd.returncode != 0 and "LOCAL_DIST_ARTIFACTS.json" in r_stale_nd.stderr,
+        f"verify-evidence missed stale LOCAL_DIST_ARTIFACTS.json: {r_stale_nd.stderr}",
+    )
+
+    # Atomic sync-version: malformed tauri.conf.json must leave package.json untouched
+    sv_repo = tmp / "rel-atomic-sync-ver"
+    sv_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "release/v1.2.0"], cwd=str(sv_repo), check=True, capture_output=True)
+    (sv_repo / "package.json").write_text('{\n  "name": "sv",\n  "version": "1.0.0"\n}\n', encoding="utf-8")
+    (sv_repo / "src-tauri").mkdir()
+    (sv_repo / "src-tauri" / "tauri.conf.json").write_text("{ broken json\n", encoding="utf-8")
+    r_sv_fail = subprocess.run(["/bin/bash", str(rpf_loc), "sync-version", "v1.2.0"], cwd=str(sv_repo), text=True, capture_output=True, env=rel_env)
+    check(
+        r_sv_fail.returncode != 0 and json.loads((sv_repo / "package.json").read_text("utf-8"))["version"] == "1.0.0",
+        "sync-version left partial version bump in package.json when tauri.conf.json failed to parse!",
+    )
+
+    # judge consecutive failure counter reset on APPROVED (QA_ROUND=2 -> APPROVED -> QA_ROUND=0)
+    j_mock_dir = tmp / "mock-judge-reset-bin"
+    j_mock_dir.mkdir(exist_ok=True)
+    j_verdict_file = tmp / "mock-judge-verdict.txt"
+    j_verdict_file.write_text("Looks good.\nVERDICT: APPROVED\n", encoding="utf-8")
+    j_codex = j_mock_dir / "codex"
+    j_codex.write_text(
+        '#!/bin/sh\n'
+        'case " $* " in *" --help "*|*" --version "*) echo "--ephemeral --sandbox --image -c"; exit 0 ;; esac\n'
+        f'cat >/dev/null\ncat "{j_verdict_file}"\n',
+        encoding="utf-8",
+    )
+    j_codex.chmod(0o755)
+    (loc_qa_dir / "LOCAL_DIST_ARTIFACTS.json").unlink(missing_ok=True)
+    (loc_qa_dir / "dmg-verified.json").unlink(missing_ok=True)
+    (loc_qa_dir / "QA_APPROVED").unlink(missing_ok=True)
+    (loc_qa_dir / "QA_APPROVED_SEAL").unlink(missing_ok=True)
+    _stamp_test_qa_seals(loc_qa_dir, cur_loc_sha, evidence_only=True)
+    (loc_qa_dir / "qa-state.env").write_text(f"QA_ROUND=2\nLAST_VERDICT=CHANGES_REQUESTED\nLAST_SHA={'f' * 40}\n", encoding="utf-8")
+    j_env = make_clean_rel_env()
+    j_env["PATH"] = str(j_mock_dir) + os.pathsep + j_env["PATH"]
+    j_env["CODEX_CI"] = "1"
+    j_env["PEER_REVIEW_MODE"] = "self"
+    j_env["PEER_AGENT"] = "codex"
+    r_j_app = subprocess.run(["/bin/bash", str(rpf_loc), "judge", "v1.0.0"], cwd=str(loc_repo), stdin=subprocess.DEVNULL, text=True, capture_output=True, env=j_env)
+    check(
+        r_j_app.returncode == 0 and "QA_ROUND=0" in (loc_qa_dir / "qa-state.env").read_text("utf-8"),
+        f"judge failed to reset QA_ROUND=0 after APPROVED: rc={r_j_app.returncode} state={(loc_qa_dir / 'qa-state.env').read_text('utf-8')} err={r_j_app.stderr}",
+    )
+
+    sr_skill_txt = (REPO_ROOT / "skills" / "ship-release" / "SKILL.md").read_text("utf-8")
+    ss_skill_txt = (REPO_ROOT / "skills" / "ship-stack" / "SKILL.md").read_text("utf-8")
+    check(
+        "grep -q 'publish-plan)' scripts/release-preflight.sh && grep -q 'verify-artifacts)' scripts/release-preflight.sh" in sr_skill_txt
+        and 'RELEASE_COMMIT="$(git rev-parse' in sr_skill_txt
+        and '--remote-run-status "$RUN_STATUS"' in sr_skill_txt
+        and "gh pr merge #" not in sr_skill_txt
+        and "gh pr merge #" not in ss_skill_txt
+        and "gh pr merge #" not in CLI_PB.read_text("utf-8")
+        and "gh pr merge #" not in ORCA_PB.read_text("utf-8"),
+        "SKILL.md or playbooks missing publish-plan+verify-artifacts guard, RELEASE_COMMIT definition, --remote-run-status propagation, or still contain 'gh pr merge #'",
+    )
+
+    # (h) Round-3 Dual-Leg Adversarial Blind Review Regressions ([R3-U1]..[R3-U8])
+    # 1. [R3-U1] Default SemVer probe for literal patch & beta tags, strict --tag grammar, and .yml/.yaml-only workflow scan
+    check(
+        _yh_mod.workflow_creates_semver_release(
+            "on:\n  push:\n    tags: ['v1.2.3']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n"
+        )
+        is True
+        and _yh_mod.workflow_creates_semver_release(
+            "on:\n  push:\n    tags: ['v*-beta.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n"
+        )
+        is True,
+        "workflow_creates_semver_release default probe missed literal patch or beta tag patterns!",
+    )
+    for bad_insp_tag in ("v01.2.3", "v1.2.3-rc.", "v1.2.3-rc.01", "v1.2.3+build1", "v1.2.3-foo.1"):
+        r_bad_it = subprocess.run(
+            [sys.executable, str(YH_WF), "inspect", "--target", str(loc_repo), "--tag", bad_insp_tag],
+            text=True,
+            capture_output=True,
+        )
+        check(r_bad_it.returncode != 0, f"yh-wf inspect --tag accepted non-strict tag {bad_insp_tag!r}")
+    (v2_wf_d / "bogus.y-old-ml").write_text("on: push\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", encoding="utf-8")
+    ins_v1_ignore_bogus = json.loads(subprocess.check_output([sys.executable, str(YH_WF), "inspect", "--target", str(v2_repo), "--tag", "v1.0.0"], text=True))
+    check(ins_v1_ignore_bogus["ci_creates_release"] is False, "yh-wf inspect matched non-.yml/.yaml file bogus.y-old-ml!")
+
+    # 2. [R3-U2] & [R3-U6] Repo path containing '[qa]' glob metacharacters + quoted TOML "version" + symlink parent dir escape guard
+    bracket_repo = tmp / "project[qa]"
+    bracket_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(bracket_repo), check=True, capture_output=True)
+    (bracket_repo / "package.json").write_text(json.dumps({"name": "b-app", "version": "0.1.0", "scripts": {"test": "true", "build": "true"}}, indent=2) + "\n", encoding="utf-8")
+    (bracket_repo / "src-tauri").mkdir()
+    (bracket_repo / "src-tauri" / "tauri.conf.json").write_text(json.dumps({"version": "0.1.0"}, indent=2) + "\n", encoding="utf-8")
+    (bracket_repo / "src-tauri" / "Cargo.toml").write_text('[package]\n"name" = "b-app"\n"version" = "0.1.0"\n', encoding="utf-8")
+    (bracket_repo / "pyproject.toml").write_text("[project]\nname = 'b-app'\n'version' = '0.1.0'\n", encoding="utf-8")
+    (bracket_repo / "src").mkdir()
+    (bracket_repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (bracket_repo / "docs").mkdir()
+    (bracket_repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: Boot\n", encoding="utf-8")
+    subprocess.run(
+        [
+            sys.executable,
+            str(YH_WF),
+            "apply",
+            "--target",
+            str(bracket_repo),
+            "--owner",
+            "acme",
+            "--verify-cmd",
+            "true",
+            "--full-verify-cmd",
+            "true",
+            "--release-build-cmd",
+            "true",
+            "--release-asset-publisher",
+            "local-explicit",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(bracket_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "init bracket repo"], cwd=str(bracket_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True)
+    b_rpf = bracket_repo / "scripts" / "release-preflight.sh"
+    r_bsv = subprocess.run(["/bin/bash", str(b_rpf), "sync-version", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_bsv.returncode == 0
+        and '"version" = "1.0.0"' in (bracket_repo / "src-tauri" / "Cargo.toml").read_text("utf-8")
+        and "'version' = '1.0.0'" in (bracket_repo / "pyproject.toml").read_text("utf-8")
+        and json.loads((bracket_repo / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"] == "1.0.0",
+        f"project[qa] sync-version or quoted TOML version failed: rc={r_bsv.returncode} out={r_bsv.stdout} err={r_bsv.stderr}",
+    )
+    # Symlinked src-tauri parent directory escaping repo must be rejected by sync-version
+    outside_tauri = tmp / "outside-tauri-escape"
+    outside_tauri.mkdir()
+    (outside_tauri / "Cargo.toml").write_text('[package]\nname = "ext"\nversion = "0.0.1"\n', encoding="utf-8")
+    shutil.rmtree(bracket_repo / "src-tauri")
+    (bracket_repo / "src-tauri").symlink_to(outside_tauri)
+    r_esc_sv = subprocess.run(["/bin/bash", str(b_rpf), "sync-version", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_esc_sv.returncode != 0 and 'version = "0.0.1"' in (outside_tauri / "Cargo.toml").read_text("utf-8"),
+        f"sync-version traversed symlinked src-tauri directory outside repo! rc={r_esc_sv.returncode}",
+    )
+    (bracket_repo / "src-tauri").unlink()
+    subprocess.run(["git", "checkout", "--", "."], cwd=str(bracket_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(b_rpf), "sync-version", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["git", "add", "-A"], cwd=str(bracket_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "chore: bump 1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True)
+    r_bim = subprocess.run(["/bin/bash", str(b_rpf), "init-matrix", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_bim.returncode == 0 and "src-tauri/tauri.conf.json" in _parse_kv_output(r_bim.stdout).get("MANIFESTS", ""),
+        f"project[qa] init-matrix missed tauri.conf.json under glob metachar path: {r_bim.stdout} {r_bim.stderr}",
+    )
+
+    # 3. [R3-U3] publish-plan pre-unlink before flag/env error, scope.json freshness, live run list probe_error, contradictory negative snapshots, bidirectional prerelease, strict size/state, '#' & metadata-only guards
+    b_qa_dir = bracket_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    b_plan_p = b_qa_dir / "publish-plan.json"
+    subprocess.run(["/bin/bash", str(b_rpf), "record-build", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    for early_err_args, early_err_env in (
+        (["publish-plan", "v1.0.0", "--bogus-flag"], make_clean_rel_env()),
+        (["publish-plan", "v1.0.0", "--remote-run-status", "invalid_st"], make_clean_rel_env()),
+        (["publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], {**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "bad_pub"}),
+    ):
+        b_plan_p.write_text('{"stale": true}\n', encoding="utf-8")
+        r_early = subprocess.run(["/bin/bash", str(b_rpf)] + early_err_args, cwd=str(bracket_repo), text=True, capture_output=True, env=early_err_env)
+        check(
+            r_early.returncode != 0 and not b_plan_p.exists(),
+            f"publish-plan failed to unlink stale publish-plan.json on early error {early_err_args}: exists={b_plan_p.exists()}",
+        )
+
+    # Live gh run list error must set REMOTE_PROBE_STATUS=probe_error & block writes
+    r_run_err = subprocess.run(
+        ["/bin/bash", str(rpf_loc), "publish-plan", "v1.0.0"],
+        cwd=str(loc_repo),
+        text=True,
+        capture_output=True,
+        env={**gh_probe_env, "MOCK_GH_MODE": "run_err", "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    run_err_kv = _parse_kv_output(r_run_err.stdout)
+    check(
+        r_run_err.returncode == 0
+        and run_err_kv.get("REMOTE_PROBE_STATUS") == "probe_error"
+        and run_err_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and run_err_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+        f"publish-plan allowed release writes despite gh run list probe failure: {run_err_kv}",
+    )
+
+    # Contradictory negative snapshots & invalid asset state/size must fail closed as probe_error
+    for contra_lbl, contra_obj in (
+        ("exists_false_with_assets", {"exists": False, "tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "size": 1024}]}),
+        ("exists_false_probe_ok", {"exists": False, "probe_status": "ok", "assets": []}),
+        ("not_found_with_draft", {"probe_status": "not_found", "isDraft": True, "assets": []}),
+        ("bool_false_asset_state", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": False, "size": 1024}]}),
+        ("missing_asset_size", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": "uploaded"}]}),
+        ("null_asset_size", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "Demo.dmg", "state": "uploaded", "size": None}]}),
+    ):
+        cf = tmp / f"rem-contra-{contra_lbl}.json"
+        cf.write_text(json.dumps(contra_obj), encoding="utf-8")
+        r_cf = subprocess.run(
+            ["/bin/bash", str(b_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(cf)],
+            cwd=str(bracket_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "source-only"},
+        )
+        cf_kv = _parse_kv_output(r_cf.stdout)
+        check(
+            cf_kv.get("REMOTE_PROBE_STATUS") == "probe_error" and cf_kv.get("DISTRIBUTION_STATUS") == "blocked_remote_state_unverified",
+            f"publish-plan failed to reject contradictory/invalid snapshot {contra_lbl}: {cf_kv}",
+        )
+
+    # Bidirectional prerelease guard: stable tag v1.0.0 marked isPrerelease=True on remote -> PRERELEASE_FIX_REQUIRED=true & EXPECTED_PRERELEASE=false
+    rem_stable_wrong_pre = tmp / "rem-stable-wrong-pre.json"
+    rem_stable_wrong_pre.write_text(json.dumps({"tagName": "v1.0.0", "isDraft": False, "isPrerelease": True, "assets": []}), encoding="utf-8")
+    r_swp = subprocess.run(
+        ["/bin/bash", str(b_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_stable_wrong_pre)],
+        cwd=str(bracket_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "source-only"},
+    )
+    swp_kv = _parse_kv_output(r_swp.stdout)
+    check(
+        swp_kv.get("PRERELEASE_FIX_REQUIRED") == "true"
+        and swp_kv.get("EXPECTED_PRERELEASE") == "false"
+        and "--prerelease=false" in swp_kv.get("PUBLISH_GUIDANCE", ""),
+        f"publish-plan missed stable tag mistakenly marked prerelease on remote: {swp_kv}",
+    )
+
+    # Expanded metadata classifier (SHA256SUMS-v1.0.0.txt, latest-mac.yml, latest.json) + '#' & metadata-only verify-artifacts rejection + init-matrix ledger sync
+    for r3_meta_lbl, r3_meta_assets in (
+        ("versioned_sha256sums", [{"name": "SHA256SUMS-v1.0.0.txt", "state": "uploaded", "size": 128}]),
+        ("electron_updater_yml", [{"name": "latest-mac.yml", "state": "uploaded", "size": 310}]),
+        ("tauri_updater_json", [{"name": "latest.json", "state": "uploaded", "size": 520}]),
+    ):
+        rmf = tmp / f"rem-r3-meta-{r3_meta_lbl}.json"
+        rmf.write_text(json.dumps({"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": r3_meta_assets}), encoding="utf-8")
+        r_rmf = subprocess.run(
+            ["/bin/bash", str(b_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rmf)],
+            cwd=str(bracket_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+        )
+        check(_parse_kv_output(r_rmf.stdout).get("REMOTE_ASSET_STATE") == "incomplete_assets", f"publish-plan treated {r3_meta_lbl} as deliverable: {r_rmf.stdout}")
+
+    time.sleep(0.05)
+    hash_art = tmp / "cli#bad.tar.gz"
+    hash_art.write_bytes(b"PAYLOAD")
+    meta_only_art = tmp / "SHA512SUMS"
+    meta_only_art.write_bytes(b"abc123  foo\n")
+    good_cli_art = tmp / "b-app-v1.0.0-linux-amd64.tar.gz"
+    good_cli_art.write_bytes(b"REAL_TARBALL_BINARY_PAYLOAD")
+    r_va_hash = subprocess.run(["/bin/bash", str(b_rpf), "verify-artifacts", "v1.0.0", str(hash_art)], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    r_va_meta = subprocess.run(["/bin/bash", str(b_rpf), "verify-artifacts", "v1.0.0", str(meta_only_art)], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_va_hash.returncode != 0 and r_va_meta.returncode != 0, f"verify-artifacts failed to reject '#' filename or metadata-only input: hash={r_va_hash.returncode} meta={r_va_meta.returncode}")
+    subprocess.run(["/bin/bash", str(b_rpf), "verify-artifacts", "v1.0.0", str(good_cli_art)], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    check((b_qa_dir / "SHA256SUMS.txt").is_file(), "verify-artifacts under local-explicit did not write SHA256SUMS.txt")
+    # [R3-U6] Re-running init-matrix with external-deploy policy must sync LOCAL_DIST_ARTIFACTS.json & unlink SHA256SUMS.txt
+    subprocess.run(["/bin/bash", str(b_rpf), "init-matrix", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "external-deploy"})
+    check(
+        not (b_qa_dir / "SHA256SUMS.txt").exists()
+        and json.loads((b_qa_dir / "LOCAL_DIST_ARTIFACTS.json").read_text("utf-8"))["artifacts"][0]["distributable"] is False,
+        "init-matrix failed to sync existing LOCAL_DIST_ARTIFACTS.json and unlink SHA256SUMS.txt on policy switch!",
+    )
+    # Malformed dmg-verified.json ([]) must fail closed in publish-plan
+    subprocess.run(["/bin/bash", str(b_rpf), "init-matrix", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    (b_qa_dir / "dmg-verified.json").write_text("[]\n", encoding="utf-8")
+    r_corrupt_dmg = subprocess.run(["/bin/bash", str(b_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(bracket_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(
+        _parse_kv_output(r_corrupt_dmg.stdout).get("DISTRIBUTION_STATUS") == "blocked_artifact_integrity_mismatch",
+        f"publish-plan ignored malformed non-dict dmg-verified.json: {r_corrupt_dmg.stdout}",
+    )
+    (b_qa_dir / "dmg-verified.json").unlink()
+
+    # 4. [R3-U4] + [R4-U5/B-F20] record-build & local-peer-review.sh command execution safety (whitespace/comment-only, exact rc==1, diagnostic message & zero reviewer calls)
+    b_lpr = bracket_repo / "scripts" / "local-peer-review.sh"
+    spy_rev_log = tmp / "spy-reviewer-calls.log"
+    spy_rev_bin = tmp / "spy-reviewer-bin"
+    spy_rev_bin.mkdir(exist_ok=True)
+    for cli_nm in ("agy", "claude", "codex", "opencode"):
+        spy_p = spy_rev_bin / cli_nm
+        spy_p.write_text(f'#!/bin/sh\necho "{cli_nm}" >> "{spy_rev_log}"\nexit 0\n', encoding="utf-8")
+        spy_p.chmod(0o755)
+    spy_env_base = make_clean_rel_env()
+    spy_env_base["PATH"] = str(spy_rev_bin) + os.pathsep + spy_env_base["PATH"]
+    for bad_cmd_val in ("   ", "# comment only", "   # pending\n# line2"):
+        for ws_env_k, target_sh, sub_args, exp_diag in (
+            ("RELEASE_BUILD_CMD", b_rpf, ["record-build", "v1.0.0"], "未配置有效的全量生产构建命令"),
+            ("LOCAL_VERIFY_CMD", b_lpr, ["r1"], "LOCAL_VERIFY_CMD / DEFAULT_VERIFY_CMD 不能仅包含空白字符或纯注释"),
+        ):
+            spy_rev_log.unlink(missing_ok=True)
+            r_ws = subprocess.run(["/bin/bash", str(target_sh)] + sub_args, cwd=str(bracket_repo), text=True, capture_output=True, env={**spy_env_base, ws_env_k: bad_cmd_val})
+            check(
+                r_ws.returncode == 1 and exp_diag in r_ws.stderr and not spy_rev_log.exists(),
+                f"{target_sh.name} failed strict rc==1 / diagnostic / zero-reviewer check on {ws_env_k}={bad_cmd_val!r}: rc={r_ws.returncode} err={r_ws.stderr} spy={spy_rev_log.exists()}",
+            )
+    r_ft_rb = subprocess.run(["/bin/bash", str(b_rpf), "record-build", "v1.0.0", "false; true"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_ft_rb.returncode != 0 and not (b_qa_dir / "build.json").exists() and not (b_qa_dir / "LOCAL_DIST_ARTIFACTS.json").exists(),
+        f"record-build failed to enforce errexit on 'false; true' or left stale build.json/ledgers after failed rebuild! rc={r_ft_rb.returncode}",
+    )
+    r_ft_lpr = subprocess.run(["/bin/bash", str(b_lpr), "r1"], cwd=str(bracket_repo), text=True, capture_output=True, env={**make_clean_rel_env(), "LOCAL_VERIFY_CMD": "false; true"})
+    check(r_ft_lpr.returncode != 0 and "本地确定性预检未通过" in r_ft_lpr.stderr, f"local-peer-review.sh failed to enforce errexit on 'false; true': {r_ft_lpr.stderr}")
+
+    # 5. [R3-U5] verify-evidence seal binding, UI PNG persistence & duplicate hash guard, unimplemented!(), deleted prod file tracking, 3-round circuit breaker, and Info.plist guard
+    def _write_valid_test_png(dst_p: pathlib.Path, seed_byte: int) -> None:
+        import struct as _st
+        import zlib as _zl
+        w_px, h_px = 240, 180
+        rows = []
+        for y in range(h_px):
+            row = bytearray([0])
+            for x in range(w_px):
+                row.extend(((x * 17 + y * 31 + seed_byte) % 256, (x * 7 + y * 13 + seed_byte * 3) % 256, (x + y + seed_byte * 11) % 256))
+            rows.append(bytes(row))
+        raw_img = b"".join(rows)
+        comp = _zl.compress(raw_img, 6)
+        def _chunk(ct: bytes, body: bytes) -> bytes:
+            return _st.pack(">I", len(body)) + ct + body + _st.pack(">I", _zl.crc32(ct + body) & 0xFFFFFFFF)
+        ihdr = _st.pack(">IIBBBBB", w_px, h_px, 8, 2, 0, 0, 0)
+        dst_p.write_bytes(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", comp) + _chunk(b"IEND", b""))
+
+    subprocess.run(["/bin/bash", str(b_rpf), "record-build", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    time.sleep(0.05)
+    ev_dir = b_qa_dir / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    png1 = ev_dir / "s01_prim.png"
+    png2 = ev_dir / "s01_pers.png"
+    png2_dup = ev_dir / "s01_pers_dup.png"
+    txt_pers = ev_dir / "s01_pers.txt"
+    _write_valid_test_png(png1, 19)
+    _write_valid_test_png(png2, 73)
+    png2_dup.write_bytes(png1.read_bytes())
+    txt_pers.write_text("reloaded state ok = true\n" * 4, encoding="utf-8")
+    b_head_now = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(bracket_repo), text=True).strip()
+
+    # Reject .txt persistence for web_ui and duplicate PNG within same item
+    for bad_pers_name in ("evidence/s01_pers.txt", "evidence/s01_pers_dup.png"):
+        (b_qa_dir / "matrix.json").write_text(
+            json.dumps({
+                "tag": "v1.0.0",
+                "tested_sha": b_head_now,
+                "items": [{
+                    "id": "S01",
+                    "kind": "web_ui",
+                    "status": "PASS",
+                    "covered_files": ["src/app.ts"],
+                    "user_journey": "Open app and save item",
+                    "boundary_check": "Empty submit blocked",
+                    "primary_evidence": "evidence/s01_prim.png",
+                    "persistence_evidence": bad_pers_name,
+                    "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+                }],
+            }, indent=2),
+            encoding="utf-8",
+        )
+        r_bad_pers = subprocess.run(["/bin/bash", str(b_rpf), "verify-evidence", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+        check(r_bad_pers.returncode != 0, f"verify-evidence accepted invalid UI persistence {bad_pers_name}!")
+
+    # Passing verify-evidence at same HEAD_SHA restores QA_ROUND=0 (same-HEAD matrix fix did not burn budget!) and writes EVIDENCE_SEAL
+    (b_qa_dir / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": b_head_now,
+            "items": [{
+                "id": "S01",
+                "kind": "web_ui",
+                "status": "PASS",
+                "covered_files": ["src/app.ts"],
+                "user_journey": "Open app and save item",
+                "boundary_check": "Empty submit blocked",
+                "primary_evidence": "evidence/s01_prim.png",
+                "persistence_evidence": "evidence/s01_pers.png",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }, indent=2),
+        encoding="utf-8",
+    )
+    r_good_ve = subprocess.run(["/bin/bash", str(b_rpf), "verify-evidence", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_good_ve.returncode == 0
+        and (b_qa_dir / "EVIDENCE_SEAL").is_file()
+        and "QA_ROUND=0" in (b_qa_dir / "qa-state.env").read_text("utf-8"),
+        f"verify-evidence pass failed to restore QA_ROUND=0 or write EVIDENCE_SEAL: rc={r_good_ve.returncode} err={r_good_ve.stderr}",
+    )
+    # Editing matrix.json at the SAME HEAD after verify-evidence MUST invalidate EVIDENCE_SEAL in judge!
+    (b_qa_dir / "matrix.json").write_text((b_qa_dir / "matrix.json").read_text("utf-8") + "\n", encoding="utf-8")
+    r_tamper_mat_j = subprocess.run(["/bin/bash", str(b_rpf), "judge", "v1.0.0"], cwd=str(bracket_repo), stdin=subprocess.DEVNULL, text=True, capture_output=True, env=j_env)
+    check(
+        r_tamper_mat_j.returncode != 0 and "已被修改" in r_tamper_mat_j.stderr and not (b_qa_dir / "EVIDENCE_VERIFIED").exists(),
+        f"judge failed to detect matrix.json modification at same HEAD via EVIDENCE_SEAL: rc={r_tamper_mat_j.returncode} err={r_tamper_mat_j.stderr}",
+    )
+
+    # Stale scope.json rejection in publish-plan when a new commit is made without re-running init-matrix + unimplemented!() & 3-round verify-evidence circuit breaker
+    (bracket_repo / "src" / "extra.rs").write_text("pub fn todo_fn() { unimplemented!() }\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(bracket_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat: add rust stub"], cwd=str(bracket_repo), check=True, capture_output=True)
+    r_stale_sc_pp = subprocess.run(["/bin/bash", str(b_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_stale_sc_pp.returncode != 0 and "scope.json" in r_stale_sc_pp.stderr, f"publish-plan accepted stale scope.json after new commit: {r_stale_sc_pp.stdout}")
+    r_unimp_im = subprocess.run(["/bin/bash", str(b_rpf), "init-matrix", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_unimp_im.returncode != 0 and "extra.rs" in r_unimp_im.stderr, f"init-matrix missed Rust unimplemented!() stub: {r_unimp_im.stderr}")
+
+    # 3 distinct commits failing verify-evidence must trip exit 42 on commit #3
+    (b_qa_dir / "qa-state.env").unlink(missing_ok=True)
+    for round_idx in (1, 2, 3):
+        (bracket_repo / "src" / "extra.rs").write_text(f"pub fn ok_fn() -> i32 {{ {round_idx} }}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(bracket_repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", f"fix attempt {round_idx}"], cwd=str(bracket_repo), check=True, capture_output=True)
+        subprocess.run(["/bin/bash", str(b_rpf), "init-matrix", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+        subprocess.run(["/bin/bash", str(b_rpf), "record-build", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+        # Leave matrix.json tested_sha stale so verify-evidence fails deterministically on each distinct commit
+        r_ve_cb = subprocess.run(["/bin/bash", str(b_rpf), "verify-evidence", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=make_clean_rel_env())
+        exp_ve_rc = 42 if round_idx == 3 else 1
+        check(
+            r_ve_cb.returncode == exp_ve_rc,
+            f"verify-evidence round {round_idx} expected exit {exp_ve_rc}, got {r_ve_cb.returncode} ({r_ve_cb.stderr})",
+        )
+
+    # verify-dmg missing Info.plist must fail closed + [R3-U7] yh-wf declare/+= rejection + [R3-U8] reset freeze query failure warning
+    if sys.platform == "darwin":
+        subprocess.run(["/bin/bash", str(b_rpf), "record-build", "v1.0.0"], cwd=str(bracket_repo), check=True, capture_output=True, env=make_clean_rel_env())
+        time.sleep(0.05)
+        bad_plist_dmg, bad_plist_app = make_mock_dmg_and_app(bracket_repo, "1.0.0", adhoc_sign=False)
+        (bad_plist_app / "Contents" / "Info.plist").unlink()
+        r_no_plist = subprocess.run(
+            ["/bin/bash", str(b_rpf), "verify-dmg", "v1.0.0", str(bad_plist_dmg)],
+            cwd=str(bracket_repo),
+            text=True,
+            capture_output=True,
+            env={**mac_env, "MOCK_MOUNTED_APP": str(bad_plist_app), "MOCK_HDIUTIL_FAIL": "0", "MOCK_CERT_KIND": "developer_id"},
+        )
+        check(r_no_plist.returncode != 0 and "Info.plist" in r_no_plist.stderr, f"verify-dmg accepted .app missing Contents/Info.plist: {r_no_plist.stderr}")
+
+    for noncanon_lpr_stmt in ('declare DEFAULT_VERIFY_CMD="echo bad"', 'DEFAULT_VERIFY_CMD+=" && echo more"'):
+        lpr_orig_txt = b_lpr.read_text("utf-8")
+        b_lpr.write_text(lpr_orig_txt + "\n" + noncanon_lpr_stmt + "\n", encoding="utf-8")
+        r_nc_upg = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(bracket_repo)], text=True, capture_output=True)
+        b_lpr.write_text(lpr_orig_txt, encoding="utf-8")
+        check(r_nc_upg.returncode != 0, f"yh-wf apply silently ignored non-canonical {noncanon_lpr_stmt!r}")
+
+    freeze_err_gh_dir = tmp / "mock-freeze-err-gh"
+    freeze_err_gh_dir.mkdir()
+    freeze_err_gh = freeze_err_gh_dir / "gh"
+    freeze_err_gh.write_text('#!/bin/sh\necho "HTTP 503 Service Unavailable" >&2\nexit 1\n', encoding="utf-8")
+    freeze_err_gh.chmod(0o755)
+    frz_env = make_clean_rel_env(offline=False)
+    frz_env["PATH"] = str(freeze_err_gh_dir) + os.pathsep + frz_env["PATH"]
+    r_rst_warn = subprocess.run(["/bin/bash", str(b_rpf), "reset", "v1.0.0"], cwd=str(bracket_repo), text=True, capture_output=True, env=frz_env)
+    check(r_rst_warn.returncode == 0 and "WARNING:" in r_rst_warn.stderr, f"reset swallowed gh variable get 503 error without WARNING: {r_rst_warn.stderr}")
+
+    # (i) Round-4 Dual-Leg Adversarial Blind Review Regressions ([R4-U1]..[R4-U7])
+    # 1. [R4-U1] GHA YAML indentless sequences, wrapped sequence scalars, hex/unicode escapes, flow-map steps, tauri-action tagName/releaseId, shell-lexed run:, job/step if:, and v1.2.* probes
+    r4_wf_cases = [
+        ("indentless-on-seq", "on:\n- workflow_dispatch\n- push\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("wrapped-dash-negated-tag", "on:\n  push:\n    tags:\n      - 'v1.*'\n      -\n        '!v1.*'\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.2.0", False),
+        ("yaml-hex-escape-tag", 'on:\n  push:\n    tags:\n      - "v1\\x2e*"\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n', "v1.2.3", True),
+        ("flow-map-tauri-with-before-uses", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - { with: { releaseName: "${{ github.ref_name }}", tagName: "v__VERSION__" }, uses: tauri-apps/tauri-action@v0 }\n', "v1.2.3", True),
+        ("tauri-missing-tagName", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          releaseName: "App"\n', "v1.2.3", False),
+        ("tauri-existing-releaseId", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          releaseName: "App"\n          tagName: "v__VERSION__"\n          releaseId: "98765"\n', "v1.2.3", False),
+        ("tauri-mismatched-static-tagName", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          releaseName: "App"\n          tagName: "desktop-v__VERSION__"\n', "v1.2.3", False),
+        ("echo-gh-release-create-false-positive", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - run: echo "Skipping gh release create v1.0.0"\n', "v1.0.0", False),
+        ("wrapped-gh-flags-release-create", 'on:\n  push:\n    tags: ["v*"]\njobs:\n  r:\n    steps:\n      - run: |\n          ENV_A=1 gh \\\n            --repo acme/app \\\n            release \\\n            create "$GITHUB_REF_NAME"\n', "v1.0.0", True),
+        ("multiline-plain-run-gh-release-create", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: gh release\n          create v1.0.0\n", "v1.0.0", True),
+        ("job-if-branch-only-excluded", "on: push\njobs:\n  r:\n    if: github.ref_type == 'branch'\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("step-if-false-excluded", "on: push\njobs:\n  r:\n    steps:\n      - if: false\n        uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("job-if-dispatch-or-push-allowed", "on: push\njobs:\n  r:\n    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+    ]
+    for r4_cid, r4_yaml, r4_tag, r4_exp in r4_wf_cases:
+        got_yh = _yh_mod.workflow_creates_semver_release(r4_yaml, target_tags=(r4_tag,))
+        check(got_yh is r4_exp, f"yh-wf R4 workflow case {r4_cid} failed: got {got_yh}, expected {r4_exp}")
+        # Verify 100% parity with release-preflight.sh init-matrix on disk
+        r4_wf_dir = docs_tag_repo / ".github" / "workflows"
+        for old_y in r4_wf_dir.glob("*.yml"):
+            old_y.unlink()
+        (r4_wf_dir / "r4-case.yml").write_text(r4_yaml, encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "--allow-empty", "-m", f"r4 {r4_cid}"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-B", f"release/{r4_tag}"], cwd=str(docs_tag_repo), check=True, capture_output=True)
+        r_im_c = subprocess.run(
+            ["/bin/bash", str(docs_tag_repo / "scripts" / "release-preflight.sh"), "init-matrix", r4_tag, "--allow-historical-sha"],
+            cwd=str(docs_tag_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env=make_clean_rel_env(),
+        )
+        got_im = (_parse_kv_output(r_im_c.stdout).get("CI_CREATES_RELEASE") == "true")
+        check(got_im is r4_exp, f"init-matrix R4 workflow case {r4_cid} diverged from yh-wf: got {got_im}, expected {r4_exp}")
+    check(
+        _yh_mod.workflow_creates_semver_release("on:\n  push:\n    tags: ['v1.2.*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n") is True,
+        "workflow_creates_semver_release default probe missed minor-specific tags: ['v1.2.*']!",
+    )
+
+    # 2. [R4-U2] Quoted TOML ["project"] & [target.'cfg(target_os = "windows")'.dependencies.windows] termination + git T typechange + initial_golden_plus_entrypoints 100% coverage
+    toml_repo = tmp / "r4-quoted-toml-repo"
+    toml_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(toml_repo), check=True, capture_output=True)
+    (toml_repo / "pyproject.toml").write_text('["project"]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (toml_repo / "Cargo.toml").write_text(
+        '[package]\nname = "demo-rs"\n\n[target.\'cfg(target_os = "windows")\'.dependencies.windows]\nversion = "0.52.0"\n\n["package"]\n',
+        encoding="utf-8",
+    )
+    # Replace second ["package"] test with single [package] having no version followed by target cfg section with version="0.52.0"
+    (toml_repo / "Cargo.toml").write_text(
+        '[package]\nname = "demo-rs"\n\n[target.\'cfg(target_os = "windows")\'.dependencies.windows]\nversion = "0.52.0"\n',
+        encoding="utf-8",
+    )
+    (toml_repo / "docs").mkdir()
+    (toml_repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: Core\n", encoding="utf-8")
+    (toml_repo / "src").mkdir()
+    for f_idx in range(28):
+        (toml_repo / "src" / f"mod_{f_idx:02d}.py").write_text(f"X_{f_idx} = {f_idx}\n", encoding="utf-8")
+    (toml_repo / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--verify-cmd", "true", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"], check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "init"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True)
+    t_rpf = toml_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["/bin/bash", str(t_rpf), "sync-version", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        'version = "1.0.0"' in (toml_repo / "pyproject.toml").read_text("utf-8")
+        and 'version = "0.52.0"' in (toml_repo / "Cargo.toml").read_text("utf-8")
+        and 'version = "1.0.0"' not in (toml_repo / "Cargo.toml").read_text("utf-8"),
+        f"Quoted TOML table parsing failed: pyproject={(toml_repo / 'pyproject.toml').read_text('utf-8')} cargo={(toml_repo / 'Cargo.toml').read_text('utf-8')}",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bump 1.0.0"], cwd=str(toml_repo), check=True, capture_output=True)
+    r_tim = subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_tim.stdout).get("BASELINE_MODE") == "initial_golden_plus_entrypoints", f"Expected initial_golden_plus_entrypoints: {r_tim.stdout}")
+    subprocess.run(["/bin/bash", str(t_rpf), "record-build", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    t_qa = toml_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    (t_qa / "evidence" / "nested").mkdir(parents=True, exist_ok=True)
+    t_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(toml_repo), text=True).strip()
+    # Covering ONLY src/main.py under initial_golden_plus_entrypoints MUST fail B-F6 orphan check; covering all 29 prod files passes!
+    (t_qa / "evidence" / "nested" / "cli.txt").write_text("CLI OK RUNNING SNAPSHOT 12345\n", encoding="utf-8")
+    (t_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": t_head,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": ["src/main.py"],
+                "user_journey": "Run main.py",
+                "boundary_check": "Invalid arg exits 1",
+                "primary_evidence": "evidence/nested/cli.txt",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    r_ve_orphan = subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_ve_orphan.returncode != 0 and "孤儿生产文件" in r_ve_orphan.stderr, f"initial_golden_plus_entrypoints allowed unmapped orphan prod files: {r_ve_orphan.stderr}")
+    # Also test A-F21 / B-F18: corrupt .png on cli_script primary_evidence MUST fail inspect_png!
+    bad_cli_png = t_qa / "evidence" / "nested" / "corrupt.png"
+    bad_cli_png.write_bytes(b"NOT_A_REAL_PNG_HEADER_PADDING_BYTES_1234567890")
+    all_t_prod = ["src/main.py"] + [f"src/mod_{i:02d}.py" for i in range(28)]
+    (t_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": t_head,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": all_t_prod,
+                "user_journey": "Run main.py",
+                "boundary_check": "Invalid arg exits 1",
+                "primary_evidence": "evidence/nested/corrupt.png",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    r_ve_bad_png = subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_ve_bad_png.returncode != 0 and "PNG" in r_ve_bad_png.stderr, f"cli_script corrupt .png bypassed inspect_png: {r_ve_bad_png.stderr}")
+    # Now pass with valid evidence, then test [R4-U3] recursive nested evidence tamper, missing seal rejection, QA_ROUND increment at same HEAD, and QA-gated publish-plan!
+    (t_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": t_head,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": all_t_prod,
+                "user_journey": "Run main.py",
+                "boundary_check": "Invalid arg exits 1",
+                "primary_evidence": "evidence/nested/cli.txt",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    # Tampering nested evidence/nested/cli.txt at same HEAD must fail judge!
+    (t_qa / "evidence" / "nested" / "cli.txt").write_text("TAMPERED_NESTED_EVIDENCE_AFTER_VE\n", encoding="utf-8")
+    r_j_nested = subprocess.run(["/bin/bash", str(t_rpf), "judge", "v1.0.0"], cwd=str(toml_repo), stdin=subprocess.DEVNULL, text=True, capture_output=True, env=j_env)
+    check(r_j_nested.returncode != 0 and "已被修改" in r_j_nested.stderr, f"judge missed nested evidence/nested/cli.txt tamper: {r_j_nested.stderr}")
+    # Re-verify, then delete EVIDENCE_SEAL -> judge must fail closed (A-F3 / B-F4)
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    (t_qa / "EVIDENCE_SEAL").unlink()
+    r_j_noseal = subprocess.run(["/bin/bash", str(t_rpf), "judge", "v1.0.0"], cwd=str(toml_repo), stdin=subprocess.DEVNULL, text=True, capture_output=True, env=j_env)
+    check(r_j_noseal.returncode != 0 and "EVIDENCE_SEAL" in r_j_noseal.stderr, f"judge accepted missing EVIDENCE_SEAL: {r_j_noseal.stderr}")
+    # Without QA_APPROVED, source-only publish-plan must block with blocked_missing_qa_approval & ALLOW_LOCAL_PUBLISH_RELEASE=false (A-F5)
+    r_pp_noqa = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    noqa_kv = _parse_kv_output(r_pp_noqa.stdout)
+    check(
+        noqa_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_qa_approval"
+        and noqa_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and noqa_kv.get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == "false",
+        f"publish-plan authorized source-only publish without QA_APPROVED: {noqa_kv}",
+    )
+    # Pass verify-evidence + judge, then delete QA_APPROVED_SEAL -> status & publish-plan must BOTH reject!
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(t_rpf), "judge", "v1.0.0"], cwd=str(toml_repo), stdin=subprocess.DEVNULL, check=True, capture_output=True, env=j_env)
+    r_pp_withqa = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_pp_withqa.stdout).get("DISTRIBUTION_STATUS") == "ready_for_source_only_release", f"Approved source-only publish-plan failed: {r_pp_withqa.stdout}")
+    (t_qa / "QA_APPROVED_SEAL").unlink()
+    r_pp_no_qaseal = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    no_qaseal_kv = _parse_kv_output(r_pp_no_qaseal.stdout)
+    check(
+        no_qaseal_kv.get("QA_APPROVED_FRESH") == "false"
+        and no_qaseal_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and no_qaseal_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_qa_approval",
+        f"publish-plan accepted missing QA_APPROVED_SEAL: {no_qaseal_kv}",
+    )
+    r_st_noseal = subprocess.run(["/bin/bash", str(t_rpf), "status", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(
+        "RELEASE_QA_STATUS=PENDING" in r_st_noseal.stdout and not (t_qa / "publish-plan.json").exists(),
+        f"status accepted missing QA_APPROVED_SEAL or kept stale publish-plan.json: {r_st_noseal.stdout}",
+    )
+    _stamp_test_qa_seals(t_qa, t_head)
+    (t_qa / "EVIDENCE_SEAL").unlink()
+    r_pp_no_evseal = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    no_evseal_kv = _parse_kv_output(r_pp_no_evseal.stdout)
+    check(
+        no_evseal_kv.get("QA_APPROVED_FRESH") == "false"
+        and no_evseal_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false"
+        and no_evseal_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_qa_approval",
+        f"publish-plan accepted missing EVIDENCE_SEAL: {no_evseal_kv}",
+    )
+    r_st_no_evseal = subprocess.run(["/bin/bash", str(t_rpf), "status", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(
+        "RELEASE_QA_STATUS=PENDING" in r_st_no_evseal.stdout and not (t_qa / "publish-plan.json").exists(),
+        f"status accepted missing EVIDENCE_SEAL or kept stale publish-plan.json: {r_st_no_evseal.stdout}",
+    )
+    # B-F5: New verify-evidence failure at the SAME HEAD_SHA after prior APPROVED (QA_ROUND=0) must increment QA_ROUND to 1!
+    (t_qa / "matrix.json").write_text(json.dumps({"tag": "v1.0.0", "tested_sha": t_head, "items": []}), encoding="utf-8")
+    r_ve_after_app = subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(
+        r_ve_after_app.returncode != 0 and "QA_ROUND=1" in (t_qa / "qa-state.env").read_text("utf-8"),
+        f"verify-evidence failed to increment QA_ROUND on new failure after APPROVED at same HEAD: {(t_qa / 'qa-state.env').read_text('utf-8')}",
+    )
+    # A-F4 / B-F17: Early reviewer-setting error (PEER_REVIEW_MODE=off) on publish-plan or verify-artifacts must STILL pre-unlink stale publish-plan.json!
+    (t_qa / "publish-plan.json").write_text('{"stale": true}\n', encoding="utf-8")
+    r_early_off = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, env={**make_clean_rel_env(), "PEER_REVIEW_MODE": "off"})
+    check(r_early_off.returncode != 0 and not (t_qa / "publish-plan.json").exists(), "publish-plan left stale publish-plan.json on early PEER_REVIEW_MODE=off exit!")
+    # A-F2: Swapping local artifact bytes and re-running verify-artifacts at same HEAD without re-running judge must invalidate QA_APPROVED & block publish-plan!
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--release-asset-publisher", "local-explicit"], check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "set local-explicit"], cwd=str(toml_repo), check=True, capture_output=True)
+    t_head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(toml_repo), text=True).strip()
+    subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(t_rpf), "record-build", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    t_art = toml_repo / ".wt-meta" / "dist" / "app-1.0.0.tar.gz"
+    t_art.parent.mkdir(parents=True, exist_ok=True)
+    t_art.write_bytes(b"APPROVED_ARTIFACT_BYTES_V1")
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-artifacts", "v1.0.0", str(t_art)], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    (t_qa / "evidence" / "nested" / "cli.txt").write_text("FRESH_EVIDENCE_FOR_HEAD2_12345\n", encoding="utf-8")
+    (t_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": t_head2,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": all_t_prod,
+                "user_journey": "Run main.py",
+                "boundary_check": "Invalid arg exits 1",
+                "primary_evidence": "evidence/nested/cli.txt",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-evidence", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(t_rpf), "judge", "v1.0.0"], cwd=str(toml_repo), stdin=subprocess.DEVNULL, check=True, capture_output=True, env=j_env)
+    r_pp_art_ok = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_pp_art_ok.stdout).get("ALLOW_ASSET_WRITE") == "true", f"Approved local-explicit artifact failed publish-plan: {r_pp_art_ok.stdout}")
+    t_art.write_bytes(b"SWAPPED_UNAPPROVED_ARTIFACT_BYTES_V2")
+    subprocess.run(["/bin/bash", str(t_rpf), "verify-artifacts", "v1.0.0", str(t_art)], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    r_pp_art_swap = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    swap_kv = _parse_kv_output(r_pp_art_swap.stdout)
+    check(
+        swap_kv.get("ALLOW_ASSET_WRITE") == "false" and swap_kv.get("DISTRIBUTION_STATUS") == "blocked_missing_qa_approval",
+        f"Swapping artifact bytes + re-running verify-artifacts bypassed QA_APPROVED_SEAL in publish-plan: {swap_kv}",
+    )
+
+    # 3. [R4-U4] Live workflow aggregation (--remote-run-status succeeded + pending/failed sibling workflow + 200-run truncation), mandatory asset state, SHA256.txt classifier, isDraft:0 contradiction, and GitHub-unsafe asset names
+    agg_gh_dir = tmp / "r4-agg-gh"
+    agg_gh_dir.mkdir()
+    agg_gh = agg_gh_dir / "gh"
+    agg_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "mode = os.environ.get('R4_GH_AGG_MODE', 'sibling_pending')\n"
+        "if args[:2] == ['release', 'view']:\n"
+        "    sys.stderr.write('release not found\\n')\n"
+        "    sys.exit(1)\n"
+        "if args[:2] == ['run', 'list']:\n"
+        "    if mode == 'truncated_200':\n"
+        "        print(json.dumps([{'status': 'completed', 'conclusion': 'success', 'headBranch': 'v1.0.0'} for _ in range(200)]))\n"
+        "    elif mode == 'sibling_failed':\n"
+        "        print(json.dumps([{'status': 'completed', 'conclusion': 'success', 'headBranch': 'v1.0.0'}, {'status': 'completed', 'conclusion': 'failure', 'headBranch': 'v1.0.0'}]))\n"
+        "    else:\n"
+        "        print(json.dumps([{'status': 'completed', 'conclusion': 'success', 'headBranch': 'v1.0.0'}, {'status': 'in_progress', 'conclusion': None, 'headBranch': 'v1.0.0'}]))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    agg_gh.chmod(0o755)
+    _stamp_test_qa_seals(t_qa, t_head2)
+    agg_env = make_clean_rel_env(offline=False)
+    agg_env["PATH"] = str(agg_gh_dir) + os.pathsep + agg_env["PATH"]
+    r_agg_pend = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-run-status", "succeeded"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env={**agg_env, "R4_GH_AGG_MODE": "sibling_pending"})
+    check(_parse_kv_output(r_agg_pend.stdout).get("DISTRIBUTION_STATUS") == "blocked_remote_run_pending", f"--remote-run-status succeeded masked live pending sibling workflow: {r_agg_pend.stdout}")
+    r_agg_fail = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-run-status", "succeeded"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env={**agg_env, "R4_GH_AGG_MODE": "sibling_failed"})
+    check(_parse_kv_output(r_agg_fail.stdout).get("DISTRIBUTION_STATUS") == "blocked_remote_run_failed", f"--remote-run-status succeeded masked live failed sibling workflow: {r_agg_fail.stdout}")
+    r_agg_trunc = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-run-status", "succeeded"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env={**agg_env, "R4_GH_AGG_MODE": "truncated_200"})
+    check(_parse_kv_output(r_agg_trunc.stdout).get("REMOTE_PROBE_STATUS") == "probe_error", f"200-run truncation ceiling did not trigger probe_error: {r_agg_trunc.stdout}")
+
+    for r4_bad_snap_lbl, r4_bad_snap in (
+        ("missing_asset_state", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "app.tar.gz", "size": 1024}]}),
+        ("null_asset_state", {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "app.tar.gz", "state": None, "size": 1024}]}),
+        ("neg_isDraft_int_zero", {"exists": False, "isDraft": 0, "assets": []}),
+        ("neg_isPrerelease_int_zero", {"exists": False, "isPrerelease": 0, "assets": []}),
+    ):
+        sf_p = tmp / f"r4-snap-{r4_bad_snap_lbl}.json"
+        sf_p.write_text(json.dumps(r4_bad_snap), encoding="utf-8")
+        r_bs = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(sf_p)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+        check(_parse_kv_output(r_bs.stdout).get("REMOTE_PROBE_STATUS") == "probe_error", f"R4 snapshot {r4_bad_snap_lbl} did not fail closed as probe_error: {r_bs.stdout}")
+
+    sha256_meta_only = tmp / "SHA256.txt"
+    sha256_meta_only.write_text("0" * 64 + "  app.tar.gz\n", encoding="utf-8")
+    r_va_sha256_txt = subprocess.run(["/bin/bash", str(t_rpf), "verify-artifacts", "v1.0.0", str(sha256_meta_only)], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_va_sha256_txt.returncode != 0, "verify-artifacts accepted standalone SHA256.txt metadata-only upload!")
+    for unsafe_fn in (".hidden.tar.gz", "trailingdot.", "space name.tar.gz", "double..dot.zip"):
+        uf_p = tmp / unsafe_fn
+        uf_p.write_bytes(b"PAYLOAD")
+        r_uf = subprocess.run(["/bin/bash", str(t_rpf), "verify-artifacts", "v1.0.0", str(uf_p)], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+        check(r_uf.returncode != 0, f"verify-artifacts accepted GitHub-renaming unsafe filename {unsafe_fn!r}!")
+
+    # 4. [R4-U5] & [R4-U6] Redirection-first '< /dev/null false' execution, compound export DEFAULT_VERIFY_CMD rejection, Gate 5 '<Initializer Agent sentinel>' preservation, and FIFO destination rejection
+    r_redir_rb = subprocess.run(["/bin/bash", str(t_rpf), "record-build", "v1.0.0", "< /dev/null false"], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_redir_rb.returncode == 1 and "全量生产构建或回归测试失败" in r_redir_rb.stderr, f"Redirection-first '< /dev/null false' treated as placeholder in record-build: {r_redir_rb.stderr}")
+    r_redir_lpr = subprocess.run(["/bin/bash", str(toml_repo / "scripts" / "local-peer-review.sh"), "r1"], cwd=str(toml_repo), text=True, capture_output=True, env={**spy_env_base, "LOCAL_VERIFY_CMD": "< /dev/null false"})
+    check(r_redir_lpr.returncode == 1 and "本地确定性预检未通过" in r_redir_lpr.stderr, f"Redirection-first '< /dev/null false' skipped preflight in local-peer-review.sh: {r_redir_lpr.stderr}")
+
+    t_lpr_p = toml_repo / "scripts" / "local-peer-review.sh"
+    t_lpr_orig = t_lpr_p.read_text("utf-8")
+    t_lpr_p.write_text(t_lpr_orig + '\nexport CI=true DEFAULT_VERIFY_CMD="make sneaky"\n', encoding="utf-8")
+    r_comp_ins = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(toml_repo)], text=True, capture_output=True, check=True)
+    r_comp_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo)], text=True, capture_output=True)
+    t_lpr_p.write_text(t_lpr_orig, encoding="utf-8")
+    check(
+        json.loads(r_comp_ins.stdout)["commands"]["effective_verify_cmd"] == "<invalid-repo-config>" and r_comp_app.returncode != 0,
+        f"Compound 'export CI=true DEFAULT_VERIFY_CMD=...' bypassed yh-wf inspect/apply: ins={r_comp_ins.stdout} app={r_comp_app.stderr}",
+    )
+
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "echo '<Initializer Agent sentinel>' && true"], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo)], check=True, capture_output=True)
+    check(
+        "echo '<Initializer Agent sentinel>' && true" in (toml_repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"),
+        "Hot-upgrade wiped custom Gate 5 command containing '<Initializer Agent sentinel>'!",
+    )
+
+    if hasattr(os, "mkfifo"):
+        rev_md_p = toml_repo / "REVIEW.md"
+        rev_md_bak = rev_md_p.read_bytes()
+        rev_md_p.unlink()
+        os.mkfifo(rev_md_p)
+        try:
+            r_fifo_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo)], text=True, capture_output=True, timeout=10)
+            check(r_fifo_app.returncode != 0 and "non-regular" in r_fifo_app.stderr, f"yh-wf apply accepted FIFO destination REVIEW.md: {r_fifo_app.stderr}")
+        finally:
+            rev_md_p.unlink()
+            rev_md_p.write_bytes(rev_md_bak)
+        pyp_p = toml_repo / "pyproject.toml"
+        pyp_bak = pyp_p.read_bytes()
+        pyp_p.unlink()
+        os.mkfifo(pyp_p)
+        try:
+            r_fifo_sv = subprocess.run(["/bin/bash", str(t_rpf), "sync-version", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, timeout=10, env=make_clean_rel_env())
+            check(r_fifo_sv.returncode != 0 and "non-regular" in r_fifo_sv.stderr, f"sync-version accepted FIFO manifest pyproject.toml: {r_fifo_sv.stderr}")
+        finally:
+            pyp_p.unlink()
+            pyp_p.write_bytes(pyp_bak)
+
+    # 5. [R4-U7] skills/ship-release/SKILL.md NEED_FORWARD_SYNC=1 on controlled maintenance branch release/X.Y
+    sr_r4_txt = (REPO_ROOT / "skills" / "ship-release" / "SKILL.md").read_text("utf-8")
+    check(
+        "NEED_FORWARD_SYNC=1" in sr_r4_txt and "NEED_FORWARD_SYNC=0" in sr_r4_txt,
+        "skills/ship-release/SKILL.md missing explicit NEED_FORWARD_SYNC=1/0 state machine for controlled maintenance branch release/X.Y!",
+    )
+
+    # (j) Round-5 Regressions ([R5-U1]..[R5-U8])
+    import importlib.util as _r5_ilu
+    _r5_spec = _r5_ilu.spec_from_file_location("yh_wf_r5", YH_WF)
+    assert _r5_spec is not None and _r5_spec.loader is not None
+    _r5_mod = _r5_ilu.module_from_spec(_r5_spec)
+    _r5_spec.loader.exec_module(_r5_mod)
+
+    # 1. [R5-U1] Workflow YAML & shell Release detector parity across scripts/yh-wf.py and init-matrix
+    r5_wf_cases = [
+        (
+            "quoted_heredoc_noop",
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cat <<'EOF'\n          gh release create v1.0.0\n          EOF\n",
+            "v1.0.0",
+            False,
+        ),
+        (
+            "other_literal_tag_then_target",
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          gh release create v0.9.0 || true\n          gh release create v1.0.0\n",
+            "v1.0.0",
+            True,
+        ),
+        (
+            "other_literal_tag_only",
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh release create v0.9.0\n",
+            "v1.0.0",
+            False,
+        ),
+        (
+            "fd_redirection_and_unquoted_gh_expr_repo",
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          2>&1 gh --repo ${{ github.repository }} release \\\n            create v1.0.0\n",
+            "v1.0.0",
+            True,
+        ),
+        (
+            "plain_apostrophe_and_commented_dash_and_flow_escape",
+            'on:\n  push:\n    tags: ["v1.*",\n      "v2.*"]\njobs:\n  rel:\n    if: "\'tag\' == github.ref_type && github.ref_type != \'branch\'"\n    runs-on: ubuntu-latest\n    steps:\n      -  # release step\n        name: Don\'t skip release\n        uses: tauri-apps/tauri-action@v0\n        with:\n          releaseName: App v__VERSION__\n          tagName: ${{ github.ref_name }}\n',
+            "v1.0.0",
+            True,
+        ),
+        (
+            "tauri_mismatch_resolvable_expr",
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          releaseName: App v__VERSION__\n          tagName: v9.9.9-${{ github.ref_name }}\n",
+            "v1.0.0",
+            False,
+        ),
+    ]
+    for c_lbl, wf_yml, q_tag, exp_b in r5_wf_cases:
+        got_mod = _r5_mod.workflow_creates_semver_release(wf_yml, target_tags=(q_tag,))
+        check(got_mod == exp_b, f"[R5-U1] yh-wf {c_lbl} expected {exp_b}, got {got_mod}")
+
+    check(
+        _r5_mod.workflow_creates_semver_release(
+            "on:\n  push:\n    tags: ['v*.*.1']\njobs:\n  r:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n"
+        )
+        and _r5_mod.workflow_creates_semver_release(
+            "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    if: github.ref_name == 'v4.5.6'\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v2\n"
+        ),
+        "[R5-U1] Default workflow_creates_semver_release missed patch-only v*.*.1 or literal job if tag!",
+    )
+
+    # Verify init-matrix mirror in generated repo agrees on quoted heredoc (False) and fd-redir + continuation + unquoted ${{ github.repository }} (True)
+    r5_wf_file = toml_repo / ".github" / "workflows" / "r5-rel-probe.yml"
+    r5_wf_file.write_text(r5_wf_cases[0][1], encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "r5 quoted heredoc wf"], cwd=str(toml_repo), check=True, capture_output=True)
+    r_im_qhd = subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_im_qhd.stdout).get("CI_CREATES_RELEASE") == "false", f"[R5-U1] init-matrix misclassified quoted heredoc as CI release: {r_im_qhd.stdout}")
+
+    r5_wf_file.write_text(r5_wf_cases[3][1], encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "r5 fd redir wf"], cwd=str(toml_repo), check=True, capture_output=True)
+    r_im_fdr = subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+    check(_parse_kv_output(r_im_fdr.stdout).get("CI_CREATES_RELEASE") == "true", f"[R5-U1] init-matrix missed fd-redir/continuation gh release create: {r_im_fdr.stdout}")
+    r5_wf_file.unlink()
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "cleanup r5 wf"], cwd=str(toml_repo), check=True, capture_output=True)
+
+    # 2. [R5-U2] Redirection-only / continuation-comment command rejection, quoted compound export, multiline Gate 5 |2 YAML, fresh Orca setup, env -S reviewer, root tauri.conf.json
+    for noop_cmd in ("< /dev/null", "FOO=1 > /dev/null", "\\\n# only comment"):
+        r_noop_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--release-build-cmd", noop_cmd], text=True, capture_output=True)
+        r_noop_rb = subprocess.run(["/bin/bash", str(t_rpf), "record-build", "v1.0.0", noop_cmd], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+        check(
+            r_noop_app.returncode != 0 and r_noop_rb.returncode != 0,
+            f"[R5-U2] No-op redirection/comment command {noop_cmd!r} was accepted: apply={r_noop_app.returncode} rb={r_noop_rb.returncode}",
+        )
+
+    r_ml_g5 = subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "  echo step1\n  echo step2"],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    verify_workflow_yaml_run_blocks((toml_repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"), "r5-ml-gate5")
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "r5 ml gate5"], cwd=str(toml_repo), check=True, capture_output=True)
+
+    r5_orca_fresh = tmp / "r5-orca-fresh"
+    r5_orca_fresh.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(r5_orca_fresh), check=True, capture_output=True)
+    (r5_orca_fresh / "tauri.conf.json").write_text('{"version": "0.1.0"}\n', encoding="utf-8")
+    r_ins_root_tauri = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
+    check("tauri.conf.json" in json.loads(r_ins_root_tauri.stdout)["version_manifests"], f"[R5-U2] inspect missed root tauri.conf.json: {r_ins_root_tauri.stdout}")
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh), "--flavor", "orca"], check=True, capture_output=True)
+    orca_yml_txt = (r5_orca_fresh / "orca.yaml").read_text("utf-8")
+    check("<" not in orca_yml_txt and "\n    :\n" in orca_yml_txt, f"[R5-U2] Fresh Orca install emitted placeholder in orca.yaml: {orca_yml_txt}")
+
+    # Quoted compound export rejection ([B-F2]) & env -S custom reviewer preservation on hot-upgrade ([B-F15])
+    o_lpr = r5_orca_fresh / "scripts" / "local-peer-review.sh"
+    o_lpr_orig = o_lpr.read_text("utf-8")
+    o_lpr.write_text(o_lpr_orig + '\nexport CI=true "DEFAULT_VERIFY_CMD=make real"\n', encoding="utf-8")
+    r_qexp_ins = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
+    r_qexp_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh)], text=True, capture_output=True)
+    check(
+        json.loads(r_qexp_ins.stdout)["commands"]["effective_verify_cmd"] == "<invalid-repo-config>" and r_qexp_app.returncode != 0,
+        f"[R5-U2] Quoted compound export 'export CI=true \"DEFAULT_VERIFY_CMD=...\"' bypassed rejection: ins={r_qexp_ins.stdout} app={r_qexp_app.returncode}",
+    )
+    o_lpr_envs = re.sub(r'^DEFAULT_PEER_CMD=.*$', 'DEFAULT_PEER_CMD="env -S \'./my-peer --flag\'"', o_lpr_orig, count=1, flags=re.M)
+    o_lpr.write_text(o_lpr_envs, encoding="utf-8")
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
+    check(
+        'DEFAULT_PEER_CMD="env -S \'./my-peer --flag\'"' in o_lpr.read_text("utf-8"),
+        "[R5-U2] Hot-upgrade dropped valid custom DEFAULT_PEER_CMD using env -S!",
+    )
+
+    # 3. [R5-U4] Ultra-early publish-plan.json invalidation before .wt-meta/env.sh failure + Tag-tree binding + Ambient QA_STATE isolation
+    subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    (t_qa / "publish-plan.json").write_text('{"stale": "before_env_sh"}\n', encoding="utf-8")
+    bad_env_sh = toml_repo / ".wt-meta" / "env.sh"
+    bad_env_sh.parent.mkdir(parents=True, exist_ok=True)
+    bad_env_sh.write_text("bad_syntax_line=(\n", encoding="utf-8")
+    try:
+        r_bad_env = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+        check(
+            r_bad_env.returncode != 0 and not (t_qa / "publish-plan.json").exists(),
+            f"[R5-U4] Early .wt-meta/env.sh failure left stale publish-plan.json! rc={r_bad_env.returncode}",
+        )
+    finally:
+        bad_env_sh.unlink(missing_ok=True)
+
+    # Tag-tree binding: tag pointing to a different tree than approved HEAD must return blocked_tag_tree_mismatch
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--release-asset-publisher", "source-only"], check=True, capture_output=True)
+    (toml_repo / "r5_tree_marker.txt").write_text("tree_v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "r5 source-only"], cwd=str(toml_repo), check=True, capture_output=True)
+    r5_prev_sha = subprocess.check_output(["git", "rev-parse", "HEAD~1"], cwd=str(toml_repo), text=True).strip()
+    r5_cur_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(toml_repo), text=True).strip()
+    subprocess.run(["/bin/bash", str(t_rpf), "init-matrix", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    _stamp_test_qa_seals(t_qa, r5_cur_sha)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "tag", "-f", "-a", "v1.0.0", r5_prev_sha, "-m", "wrong tree tag"], cwd=str(toml_repo), check=True, capture_output=True)
+    try:
+        r_tt_mis = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_none)], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+        tt_kv = _parse_kv_output(r_tt_mis.stdout)
+        check(
+            tt_kv.get("DISTRIBUTION_STATUS") == "blocked_tag_tree_mismatch" and tt_kv.get("ALLOW_LOCAL_PUBLISH_RELEASE") == "false",
+            f"[R5-U4] Mismatched tag tree did not block publish-plan: {tt_kv}",
+        )
+    finally:
+        subprocess.run(["git", "tag", "-d", "v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True)
+
+    # 4. [R5-U5] Hyphenated checksum-only remote release (SHA-256.txt), failed+pending sibling workflow aggregation, and ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT workflow gating
+    rem_hyph_sum = tmp / "r5-rem-hyph-sum.json"
+    rem_hyph_sum.write_text(
+        json.dumps({"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "assets": [{"name": "SHA-256.txt", "state": "uploaded", "size": 96}]}),
+        encoding="utf-8",
+    )
+    r_hyph_pp = subprocess.run(
+        ["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(rem_hyph_sum)],
+        cwd=str(toml_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+    )
+    hyph_kv = _parse_kv_output(r_hyph_pp.stdout)
+    check(
+        hyph_kv.get("REMOTE_ASSET_STATE") == "incomplete_assets" and hyph_kv.get("DISTRIBUTION_STATUS") == "pending_external_distribution",
+        f"[R5-U5] Hyphenated SHA-256.txt checksum-only release declared distributed: {hyph_kv}",
+    )
+    hyph_f = tmp / "SHA-256.txt"
+    hyph_f.write_text("0" * 64 + "  app.tar.gz\n", encoding="utf-8")
+    r_va_hyph = subprocess.run(["/bin/bash", str(t_rpf), "verify-artifacts", "v1.0.0", str(hyph_f)], cwd=str(toml_repo), text=True, capture_output=True, env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "local-explicit"})
+    check(r_va_hyph.returncode != 0, "[R5-U5] verify-artifacts accepted standalone SHA-256.txt!")
+
+    # Completed failure + in_progress sibling run must aggregate to failed (not masked as pending), and block ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT
+    agg_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['release', 'view']:\n"
+        "    sys.stderr.write('release not found\\n')\n"
+        "    sys.exit(1)\n"
+        "if args[:2] == ['run', 'list']:\n"
+        "    print(json.dumps([{'status': 'in_progress', 'conclusion': None, 'headBranch': 'v1.0.0'}, {'status': 'completed', 'conclusion': 'failure', 'headBranch': 'v1.0.0'}]))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    _stamp_test_qa_seals(t_qa, r5_cur_sha)
+    r_fp_src = subprocess.run(["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0"], cwd=str(toml_repo), text=True, capture_output=True, check=True, env=agg_env)
+    check(_parse_kv_output(r_fp_src.stdout).get("DISTRIBUTION_STATUS") == "blocked_remote_run_failed", f"[R5-U5] Pending sibling masked completed failure: {r_fp_src.stdout}")
+    r_fp_ext = subprocess.run(
+        ["/bin/bash", str(t_rpf), "publish-plan", "v1.0.0"],
+        cwd=str(toml_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env={**agg_env, "RELEASE_ASSET_PUBLISHER": "external-deploy"},
+    )
+    check(_parse_kv_output(r_fp_ext.stdout).get("ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT") == "false", f"[R5-U5] Failed/pending workflow authorized text-only Release creation: {r_fp_ext.stdout}")
+
+    # 5. [R5-U6] TOML dotted keys, triple-quoted single-line versions, multiline array strings, spaced workspace inheritance, nested Cargo FIFO, and strict matrix string types
+    r5_toml_repo = setup_release_repo("rel-r5-toml", ci_creates_release=False, publisher_flag="source-only")
+    r5_rpf = r5_toml_repo / "scripts" / "release-preflight.sh"
+    (r5_toml_repo / "package.json").unlink()
+    (r5_toml_repo / "main.py").write_text('print("r5")\n', encoding="utf-8")
+    (r5_toml_repo / "pyproject.toml").write_text(
+        'project.name = "r5-demo"\nproject . version = """0.1.0"""\n\n[tool.example]\npatterns = ["""first\nsecond"""]\n',
+        encoding="utf-8",
+    )
+    (r5_toml_repo / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/sub"]\n\n[workspace.package]\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (r5_toml_repo / "crates" / "sub").mkdir(parents=True)
+    (r5_toml_repo / "crates" / "sub" / "Cargo.toml").write_text(
+        '[package]\nname = "r5-sub"\nversion . workspace = true\n',
+        encoding="utf-8",
+    )
+    (r5_toml_repo / "Cargo.lock").write_text('version = 3\n\n[[package]]\nname = "r5-sub"\nversion = "0.1.0"\n', encoding="utf-8")
+    (r5_toml_repo / "docs").mkdir(exist_ok=True)
+    (r5_toml_repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: CLI\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(r5_toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "init r5 toml"], cwd=str(r5_toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(r5_toml_repo), check=True, capture_output=True)
+
+    subprocess.run(["/bin/bash", str(r5_rpf), "sync-version", "v1.0.0"], cwd=str(r5_toml_repo), check=True, capture_output=True, timeout=10, env=make_clean_rel_env())
+    check(
+        '"""1.0.0"""' in (r5_toml_repo / "pyproject.toml").read_text("utf-8")
+        and 'version = "1.0.0"' in (r5_toml_repo / "Cargo.lock").read_text("utf-8"),
+        "[R5-U6] sync-version failed on dotted triple-quoted pyproject.toml or spaced version . workspace = true Cargo.lock!",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(r5_toml_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bump 1.0.0"], cwd=str(r5_toml_repo), check=True, capture_output=True)
+    r5_t_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(r5_toml_repo), text=True).strip()
+    subprocess.run(["/bin/bash", str(r5_rpf), "init-matrix", "v1.0.0"], cwd=str(r5_toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(r5_rpf), "record-build", "v1.0.0"], cwd=str(r5_toml_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    r5_qa = r5_toml_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    (r5_qa / "evidence").mkdir(parents=True, exist_ok=True)
+    (r5_qa / "evidence" / "s01.txt").write_text("VALID_CLI_RECEIPT_PAYLOAD_12345\n", encoding="utf-8")
+    r5_sc = json.loads((r5_qa / "scope.json").read_text("utf-8"))
+    # Null user_journey / structured boundary_check must fail verify-evidence ([A-F18])
+    (r5_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": r5_t_head,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": r5_sc.get("changed_prod_files", []),
+                "user_journey": None,
+                "boundary_check": ["not-a-string"],
+                "primary_evidence": "evidence/s01.txt",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    r_null_desc = subprocess.run(["/bin/bash", str(r5_rpf), "verify-evidence", "v1.0.0"], cwd=str(r5_toml_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_null_desc.returncode != 0, f"[R5-U6] verify-evidence accepted null user_journey / list boundary_check: {r_null_desc.stdout}")
+
+    # Valid string descriptions + ambient QA_ROUND/LAST_VERDICT in caller env must pass cleanly ([B-F16])
+    (r5_qa / "qa-state.env").unlink(missing_ok=True)
+    (r5_qa / "matrix.json").write_text(
+        json.dumps({
+            "tag": "v1.0.0",
+            "tested_sha": r5_t_head,
+            "items": [{
+                "id": "S01",
+                "kind": "cli_script",
+                "status": "PASS",
+                "covered_files": r5_sc.get("changed_prod_files", []),
+                "user_journey": "Run python3 main.py",
+                "boundary_check": "Invalid flag exits 1",
+                "primary_evidence": "evidence/s01.txt",
+                "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+            }],
+        }),
+        encoding="utf-8",
+    )
+    r_ve_amb = subprocess.run(
+        ["/bin/bash", str(r5_rpf), "verify-evidence", "v1.0.0"],
+        cwd=str(r5_toml_repo),
+        text=True,
+        capture_output=True,
+        env={**make_clean_rel_env(), "QA_ROUND": "3", "LAST_VERDICT": "CHANGES_REQUESTED", "LAST_SHA": r5_t_head},
+    )
+    check(r_ve_amb.returncode == 0, f"[R5-U4] Ambient QA_ROUND=3 poisoned verify-evidence: {r_ve_amb.stderr}")
+
+    if hasattr(os, "mkfifo"):
+        fifo_dir = r5_toml_repo / "crates" / "fifo-member"
+        fifo_dir.mkdir(parents=True)
+        os.mkfifo(fifo_dir / "Cargo.toml")
+        try:
+            r_nested_fifo_sv = subprocess.run(["/bin/bash", str(r5_rpf), "sync-version", "v1.0.0"], cwd=str(r5_toml_repo), text=True, capture_output=True, timeout=10, env=make_clean_rel_env())
+            r_nested_fifo_ve = subprocess.run(["/bin/bash", str(r5_rpf), "verify-evidence", "v1.0.0"], cwd=str(r5_toml_repo), text=True, capture_output=True, timeout=10, env=make_clean_rel_env())
+            ve_fifo_out = (r_nested_fifo_ve.stdout or "") + "\n" + (r_nested_fifo_ve.stderr or "")
+            check(
+                r_nested_fifo_sv.returncode != 0
+                and r_nested_fifo_ve.returncode != 0
+                and "不是常规文件" in ve_fifo_out,
+                f"[R5-U6/B-F17] Nested FIFO member/Cargo.toml failed non-regular-file rejection on valid matrix: sv={r_nested_fifo_sv.returncode} ve={r_nested_fifo_ve.returncode} out={ve_fifo_out!r}",
+            )
+        finally:
+            shutil.rmtree(fifo_dir, ignore_errors=True)
+
+    # 6. [R5-U7] Operational guardrails in skills/ship-release/SKILL.md and Playbook §3.3
+    sr_r5_txt = (REPO_ROOT / "skills" / "ship-release" / "SKILL.md").read_text("utf-8")
+    check(
+        "Path B (`HEAD != FREEZE_SHA`" in sr_r5_txt
+        and "ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT=true" in sr_r5_txt
+        and "blocked_source_only_has_remote_assets" in sr_r5_txt
+        and "always run `git checkout release/vX.Y.Z` immediately" in sr_r5_txt,
+        "[R5-U7] skills/ship-release/SKILL.md missing Path B HEAD!=FREEZE_SHA, ALLOW_TEXT_ONLY_RELEASE_OR_DRAFT gate, or checkout restoration!",
+    )
+
+    # (k) Round-6 Dual-Leg Adversarial Blind Review Regressions ([R6-U1]..[R6-U12])
+    # 1. [R6-U1] ([B-F1] & [B-F16]) Failed rollback backup retention + duplicate valueless git config round-trip
+    r6_tx_repo = setup_release_repo("r6-tx-rollback", ci_creates_release=False, publisher_flag="source-only")
+    r6_git_cfg = r6_tx_repo / ".git" / "config"
+    r6_dup_cfg_bytes = r6_git_cfg.read_bytes() + b"[rerere]\n\tautoupdate = false\n\tautoupdate\n"
+    r6_git_cfg.write_bytes(r6_dup_cfg_bytes)
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--git-config"],
+        check=True,
+        capture_output=True,
+    )
+    r6_au_vals = subprocess.check_output(
+        ["git", "config", "--local", "--get-all", "rerere.autoupdate"],
+        cwd=str(r6_tx_repo),
+        text=True,
+    ).splitlines()
+    check(
+        r6_au_vals == ["false"],
+        f"[R6-U1/B-F16] apply --git-config failed to collapse duplicate valueless rerere.autoupdate: {r6_au_vals}",
+    )
+    # Also verify rollback restores duplicate valueless + valued entries accurately
+    r6_git_cfg.write_bytes(r6_dup_cfg_bytes)
+    _orig_rg_r6 = _yh_mod.run_git
+
+    def _fail_quotepath_r6(cwd_p, g_args):
+        if len(g_args) >= 4 and g_args[0] == "config" and "core.quotepath" in g_args:
+            raise RuntimeError("Simulated git-config failure")
+        return _orig_rg_r6(cwd_p, g_args)
+
+    _yh_mod.run_git = _fail_quotepath_r6
+    try:
+        try:
+            _yh_mod.apply_playbook(
+                _yh_mod.build_parser().parse_args(["apply", "--target", str(r6_tx_repo), "--verify-cmd", "echo rb_cfg", "--git-config"])
+            )
+        except RuntimeError:
+            pass
+    finally:
+        _yh_mod.run_git = _orig_rg_r6
+    r6_rb_raw = subprocess.check_output(
+        ["git", "config", "--local", "--null", "--get-regexp", r"^rerere\.autoupdate$"],
+        cwd=str(r6_tx_repo),
+    )
+    check(
+        r6_rb_raw == b"rerere.autoupdate\nfalse\x00rerere.autoupdate\x00",
+        f"[R6-U1/B-F16] Rollback lost duplicate valueless rerere.autoupdate entry: {r6_rb_raw!r}",
+    )
+
+    # Simulate double ENOSPC (swap #2 fails AND rollback os.replace(bak_p, dst_p) fails) -> backup file MUST survive on disk!
+    _real_rep_r6 = _yh_mod.os.replace
+    _r6_cnt = {"new": 0}
+
+    def _double_enospc_r6(src_p, dst_p):
+        s_str = str(src_p)
+        if ".yh-wf-new-" in s_str:
+            _r6_cnt["new"] += 1
+            if _r6_cnt["new"] >= 2:
+                raise OSError(errno.ENOSPC, "Simulated ENOSPC on swap #2")
+        if ".yh-wf-bak-" in s_str:
+            raise OSError(errno.ENOSPC, "Simulated ENOSPC during rollback restore")
+        return _real_rep_r6(src_p, dst_p)
+
+    _yh_mod.os.replace = _double_enospc_r6
+    _r6_double_err = ""
+    try:
+        _yh_mod.apply_playbook(
+            _yh_mod.build_parser().parse_args(
+                ["apply", "--target", str(r6_tx_repo), "--verify-cmd", "echo v_fail_1", "--release-build-cmd", "echo rb_fail_2"]
+            )
+        )
+    except BaseException as _exc_r6:
+        _r6_double_err = str(_exc_r6)
+    finally:
+        _yh_mod.os.replace = _real_rep_r6
+    surviving_baks = list(r6_tx_repo.rglob("*.yh-wf-bak-*"))
+    check(
+        len(surviving_baks) >= 1 and ".yh-wf-bak-" in _r6_double_err,
+        f"[R6-U1/B-F1] Failed rollback unlinked recoverable .yh-wf-bak-* backup! baks={surviving_baks} err={_r6_double_err!r}",
+    )
+    for sb in surviving_baks:
+        sb.unlink(missing_ok=True)
+    subprocess.run(["git", "checkout", "--", "."], cwd=str(r6_tx_repo), check=True, capture_output=True)
+
+    # 2. [R6-U2] ([B-F2]) Non-executable array/function/time commands rejected in yh-wf.py & runtime scripts
+    r6_lpr = r6_tx_repo / "scripts" / "local-peer-review.sh"
+    r6_rpf = r6_tx_repo / "scripts" / "release-preflight.sh"
+    for non_exec_cmd in ("BUILD=(make all)", "build() { false; }", "function build { false; }", "time >/dev/null", "time -p"):
+        check(
+            _yh_mod.bash_command_has_executable_tokens(non_exec_cmd) is False,
+            f"[R6-U2/B-F2] yh-wf accepted non-executable command {non_exec_cmd!r}",
+        )
+        r_ne_rb = subprocess.run(
+            ["/bin/bash", str(r6_rpf), "record-build", "v1.0.0"],
+            cwd=str(r6_tx_repo),
+            text=True,
+            capture_output=True,
+            env={**make_clean_rel_env(), "RELEASE_BUILD_CMD": non_exec_cmd},
+        )
+        check(r_ne_rb.returncode != 0, f"[R6-U2/B-F2] release-preflight record-build accepted {non_exec_cmd!r}")
+    for valid_exec_cmd in ("time make all", "time -p true", "(true)", "{ true; }"):
+        check(
+            _yh_mod.bash_command_has_executable_tokens(valid_exec_cmd) is True,
+            f"[R6-U2/B-F2] yh-wf falsely rejected executable command {valid_exec_cmd!r}",
+        )
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(r6_tx_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(r6_rpf), "init-matrix", "v1.0.0"], cwd=str(r6_tx_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    r_rb_arr = subprocess.run(
+        ["/bin/bash", str(r6_rpf), "record-build", "v1.0.0"],
+        cwd=str(r6_tx_repo),
+        text=True,
+        capture_output=True,
+        env={**make_clean_rel_env(), "RELEASE_BUILD_CMD": "BUILD=(make all)"},
+    )
+    check(
+        r_rb_arr.returncode != 0 and "未配置有效的全量生产构建命令" in r_rb_arr.stderr,
+        f"[R6-U2/B-F2] record-build on release/v1.0.0 accepted array assignment RELEASE_BUILD_CMD! err={r_rb_arr.stderr}",
+    )
+
+    # 3. [R6-U3] ([B-F3]) Indexed array, backslash-folded, & printf -vVAR mutations rejected in script inspector
+    r6_lpr_orig = r6_lpr.read_bytes()
+    for mut_lbl, mut_snip in (
+        ("indexed_array", 'DEFAULT_VERIFY_CMD="true"\nDEFAULT_VERIFY_CMD[0]="make check"\n'),
+        ("backslash_folded_lhs", 'DEFAULT_VERIFY_CMD="true"\nDEFAULT_VERIFY_\\\nCMD="make check"\n'),
+        ("printf_attached_v", 'DEFAULT_VERIFY_CMD="true"\nprintf -vDEFAULT_VERIFY_CMD "%s" "false"\n'),
+    ):
+        r6_lpr.write_text("#!/usr/bin/env bash\n" + mut_snip + 'DEFAULT_PEER_CMD=""\n', encoding="utf-8")
+        r_mut_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo)], text=True, capture_output=True)
+        check(
+            r_mut_app.returncode != 0,
+            f"[R6-U3/B-F3] yh-wf apply failed to reject {mut_lbl} in local-peer-review.sh!",
+        )
+    r6_lpr.write_bytes(r6_lpr_orig)
+
+    # 4. [R6-U4] ([B-F4] & [B-F5]) Gate 5 leading `# Gate 5 ...` comment, `run: | # comment`, and `timeout-minutes: 10`
+    r6_wf_p = r6_tx_repo / ".github" / "workflows" / "agent-pr-gate.yml"
+    r6_wf_base = r6_wf_p.read_text("utf-8")
+    r6_custom_g5 = (
+        "      # Gate 5 setup toolchain before tests\n"
+        "      - uses: actions/setup-node@v4\n"
+        "        with:\n"
+        "          node-version: '22'\n\n"
+        "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
+        "        timeout-minutes: 10\n"
+        "        run: | # stock sentinel with YAML comment\n"
+        "          # Project tests\n"
+        "          echo \"<Initializer Agent 将此处替换为项目真实测试命令>\"\n"
+    )
+    r6_wf_p.write_text(
+        re.sub(r"      - name: Gate 5 —.*\Z", lambda _: r6_custom_g5, r6_wf_base, flags=re.S),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--verify-cmd", "pnpm run check:r6"],
+        check=True,
+        capture_output=True,
+    )
+    r6_wf_after_1 = r6_wf_p.read_text("utf-8")
+    check(
+        "- uses: actions/setup-node@v4" in r6_wf_after_1
+        and "# Gate 5 setup toolchain before tests" in r6_wf_after_1
+        and "timeout-minutes: 10" in r6_wf_after_1
+        and "pnpm run check:r6" in r6_wf_after_1
+        and "<Initializer Agent" not in r6_wf_after_1,
+        f"[R6-U4/B-F4/B-F5] Hot-upgrade dropped setup-node step, lost timeout-minutes: 10, or failed to replace stock sentinel:\n{r6_wf_after_1[-700:]}",
+    )
+    # Also verify pure stock sentinel with `run: | # comment` (no extra keys) IS upgraded to new gate5_cmd
+    r6_stock_comment_g5 = (
+        "      # Gate 5 pre-comment\n"
+        "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
+        "        run: | # stock comment\n"
+        "          echo \"<Initializer Agent 将此处替换为项目真实测试命令>\"\n"
+    )
+    r6_wf_p.write_text(
+        re.sub(r"      # Gate 5 setup toolchain.*\Z", lambda _: r6_stock_comment_g5, r6_wf_after_1, flags=re.S),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--verify-cmd", "pnpm run replaced:r6"],
+        check=True,
+        capture_output=True,
+    )
+    r6_wf_after_2 = r6_wf_p.read_text("utf-8")
+    check(
+        "pnpm run replaced:r6" in r6_wf_after_2 and "<Initializer Agent" not in r6_wf_after_2,
+        f"[R6-U4/B-F5] Stock sentinel with `run: | # stock comment` was not replaced:\n{r6_wf_after_2[-500:]}",
+    )
+
+    # 5. [R6-U5] ([A-F5..A-F14], [B-F9..B-F11], [B-F12]) Workflow detector parity (yh-wf.py + init-matrix) & escaping .github guard
+    r6_wf_repo = setup_release_repo("r6-wf-parity", ci_creates_release=False, publisher_flag=None)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+    r6_wf_dir = r6_wf_repo / ".github" / "workflows"
+    r6_wf_dir.mkdir(parents=True, exist_ok=True)
+    r6_wf_rpf = r6_wf_repo / "scripts" / "release-preflight.sh"
+
+    r6_wf_cases = [
+        ("cross-repo-gh-flag", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: gh release create \"$GITHUB_REF_NAME\" -R acme/homebrew-tap --notes ok\n", "v1.0.0", False),
+        ("same-repo-gh-flag", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: gh release create \"$GITHUB_REF_NAME\" -R acme/app --notes ok\n", "v1.0.0", True),
+        ("cross-repo-softprops", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n        with:\n          repository: acme/other-repo\n", "v1.0.0", False),
+        ("cross-repo-tauri", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n          releaseName: App v__VERSION__\n          owner: acme\n          repo: other-repo\n", "v1.0.0", False),
+        ("bash-c-wrapper", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: bash -ec 'gh release create \"$GITHUB_REF_NAME\" --generate-notes'\n", "v1.0.0", True),
+        ("tauri-releaseId-zero", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n          releaseName: App v__VERSION__\n          releaseId: '0'\n", "v1.0.0", True),
+        ("tauri-releaseId-empty-expr", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n          releaseName: App v__VERSION__\n          releaseId: ${{ '' }}\n", "v1.0.0", True),
+        ("tauri-releaseId-nonzero", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: tauri-apps/tauri-action@v0\n        with:\n          tagName: v__VERSION__\n          releaseName: App v__VERSION__\n          releaseId: 98765\n", "v1.0.0", False),
+        ("gh-base-ref-empty-on-tag", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    if: github.base_ref == '' && github.head_ref == ''\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("yaml-anchor-tags", "on:\n  push:\n    tags: &rel_tags ['v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("yaml-alias-tags-ignore", "x-t: &rel_tags ['v*']\non:\n  push:\n    tags-ignore: *rel_tags\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", False),
+        ("flow-map-bare-key", "on: {push: {tags: ['v*']}, workflow_dispatch}\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("utf8-bom-workflow", "\ufeffname: BOM Release\non:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n", "v1.0.0", True),
+        ("single-quoted-literal-ref", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: gh release create '$GITHUB_REF_NAME' --generate-notes\n", "v1.0.0", False),
+        ("missing-gh-release-tag-arg", "on:\n  push:\n    tags: ['v*']\njobs:\n  r:\n    steps:\n      - run: gh release create --generate-notes --draft\n", "v1.0.0", False),
+    ]
+    for cid, wf_y, pt, exp_b in r6_wf_cases:
+        got_u = _yh_mod.workflow_creates_semver_release(wf_y, target_tags=(pt,), repo_slug="acme/app")
+        check(got_u is exp_b, f"[R6-U5] yh-wf workflow_creates_semver_release({cid}) got {got_u}, expected {exp_b}")
+        (r6_wf_dir / "test-rel.yml").write_bytes(wf_y.encode("utf-8"))
+        subprocess.run(["git", "add", ".github/workflows/test-rel.yml"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", f"wf {cid}"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+        r_im_c = subprocess.run(
+            ["/bin/bash", str(r6_wf_rpf), "init-matrix", pt],
+            cwd=str(r6_wf_repo),
+            text=True,
+            capture_output=True,
+            env=make_clean_rel_env(),
+        )
+        check(r_im_c.returncode == 0, f"[R6-U5] init-matrix({cid}) failed: {r_im_c.stdout} {r_im_c.stderr}")
+        got_im = (_parse_kv_output(r_im_c.stdout).get("CI_CREATES_RELEASE") == "true")
+        check(got_im is exp_b, f"[R6-U5] init-matrix({cid}) got {got_im}, expected {exp_b}")
+    (r6_wf_dir / "test-rel.yml").unlink(missing_ok=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "rm test-rel"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+
+    # Default probe (target_tags=None) for patch/minor wildcards ([A-F14]/[B-F11])
+    for pat_lbl, pat_str in (("patch_42", "v*.*.42"), ("minor_2", "v*.2.*"), ("patch_2", "v*.*.2")):
+        check(
+            _yh_mod.workflow_creates_semver_release(
+                f"on:\n  push:\n    tags: ['{pat_str}']\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n"
+            )
+            is True,
+            f"[R6-U5/A-F14] Default probe missed {pat_lbl} ({pat_str})",
+        )
+
+    # Escaping .github directory symlink MUST NOT be traversed by init-matrix ([B-F12])
+    ext_gh_dir = tmp / "r6-outside-dot-github"
+    (ext_gh_dir / "workflows").mkdir(parents=True, exist_ok=True)
+    (ext_gh_dir / "workflows" / "evil.yml").write_text(
+        "on: push\njobs:\n  r:\n    steps:\n      - uses: softprops/action-gh-release@v2\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(r6_wf_repo / ".github")
+    (r6_wf_repo / ".github").symlink_to(ext_gh_dir)
+    subprocess.run(["git", "add", "-A"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "sym .github"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+    r_im_esc = subprocess.run(
+        ["/bin/bash", str(r6_wf_rpf), "init-matrix", "v1.0.0"],
+        cwd=str(r6_wf_repo),
+        text=True,
+        capture_output=True,
+        env=make_clean_rel_env(),
+    )
+    check(
+        r_im_esc.returncode == 0 and _parse_kv_output(r_im_esc.stdout).get("CI_CREATES_RELEASE") == "false",
+        f"[R6-U5/B-F12] init-matrix traversed escaping .github symlink! rc={r_im_esc.returncode} out={r_im_esc.stdout} err={r_im_esc.stderr}",
+    )
+    subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=str(r6_wf_repo), check=True, capture_output=True)
+
+    # 6. [R6-U6] ([A-F1]/[B-F6], [A-F2], [A-F3], [A-F4]) publish-plan & verify-artifacts Round-6 fixes
+    r6_pp_repo = setup_release_repo("r6-pp-repo", ci_creates_release=False, publisher_flag="external-deploy")
+    r6_pp_rpf = r6_pp_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0-rc.1"], cwd=str(r6_pp_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(r6_pp_rpf), "sync-version", "v1.0.0-rc.1"], cwd=str(r6_pp_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["git", "add", "-A"], cwd=str(r6_pp_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "rc1"], cwd=str(r6_pp_repo), check=True, capture_output=True)
+    subprocess.run(["/bin/bash", str(r6_pp_rpf), "init-matrix", "v1.0.0-rc.1"], cwd=str(r6_pp_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(r6_pp_rpf), "record-build", "v1.0.0-rc.1"], cwd=str(r6_pp_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    r6_rc_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(r6_pp_repo), text=True).strip()
+    r6_pp_qa = r6_pp_repo / ".wt-meta" / "release-qa" / "v1.0.0-rc.1"
+    _stamp_test_qa_seals(r6_pp_qa, r6_rc_sha)
+
+    # [A-F1]/[B-F6]: ci_failed on external-deploy MUST set PRERELEASE_FIX_REQUIRED=false
+    r6_rem_rc_fail = tmp / "r6-rem-rc-fail.json"
+    r6_rem_rc_fail.write_text(
+        json.dumps({"exists": True, "tagName": "v1.0.0-rc.1", "isDraft": True, "isPrerelease": False, "assets": []}),
+        encoding="utf-8",
+    )
+    r_pp_cifail = subprocess.run(
+        ["/bin/bash", str(r6_pp_rpf), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(r6_rem_rc_fail), "--remote-run-status", "failed"],
+        cwd=str(r6_pp_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env=make_clean_rel_env(),
+    )
+    cifail_kv = _parse_kv_output(r_pp_cifail.stdout)
+    check(
+        cifail_kv.get("REMOTE_ASSET_STATE") == "ci_failed" and cifail_kv.get("PRERELEASE_FIX_REQUIRED") == "false",
+        f"[R6-U6/A-F1] ci_failed still requested PRERELEASE_FIX_REQUIRED=true: {cifail_kv}",
+    )
+
+    # [A-F2]: Online `--remote-release-json` without `--remote-run-status` MUST still run live `gh run list`!
+    r6_gh_dir = tmp / "r6-live-gh-with-snap"
+    r6_gh_dir.mkdir(exist_ok=True)
+    r6_gh_bin = r6_gh_dir / "gh"
+    r6_gh_bin.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "run" ] && [ "$2" = "list" ]; then echo "[{\\"status\\": \\"completed\\", \\"conclusion\\": \\"failure\\"}]"; exit 0; fi\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
+    r6_gh_bin.chmod(0o755)
+    r6_online_env = make_clean_rel_env(offline=False)
+    r6_online_env["PATH"] = str(r6_gh_dir) + os.pathsep + r6_online_env["PATH"]
+    r_pp_snap_live = subprocess.run(
+        ["/bin/bash", str(r6_pp_rpf), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(r6_rem_rc_fail)],
+        cwd=str(r6_pp_repo),
+        text=True,
+        capture_output=True,
+        check=True,
+        env=r6_online_env,
+    )
+    snap_live_kv = _parse_kv_output(r_pp_snap_live.stdout)
+    snap_live_json = json.loads((r6_pp_qa / "publish-plan.json").read_text("utf-8"))
+    check(
+        snap_live_json.get("remote_run_status") == "failed" and snap_live_kv.get("REMOTE_ASSET_STATE") == "ci_failed",
+        f"[R6-U6/A-F2] Online --remote-release-json skipped live gh run list! kv={snap_live_kv} json={snap_live_json}",
+    )
+
+    # [A-F3] & [A-F4]: .blockmap rejected as metadata-only; b2-linux-amd64 & checksum-tool.tar.gz accepted; SHA-256.txt kept metadata-only
+    r6_dist_d = r6_pp_repo / ".wt-meta" / "dist-local"
+    r6_dist_d.mkdir(parents=True, exist_ok=True)
+    bm_file = r6_dist_d / "App-1.0.0-rc.1.dmg.blockmap"
+    bm_file.write_bytes(b"BLOCKMAP_DATA")
+    b2_bin = r6_dist_d / "b2-linux-amd64"
+    b2_bin.write_bytes(b"ELF_BINARY_PAYLOAD_B2_CLI")
+    cs_tool = r6_dist_d / "checksum-tool.tar.gz"
+    cs_tool.write_bytes(b"TAR_GZ_CHECKSUM_TOOL_PAYLOAD")
+    r_va_bm = subprocess.run(
+        ["/bin/bash", str(r6_pp_rpf), "verify-artifacts", "v1.0.0-rc.1", str(bm_file)],
+        cwd=str(r6_pp_repo),
+        text=True,
+        capture_output=True,
+        env=make_clean_rel_env(),
+    )
+    r_va_good = subprocess.run(
+        ["/bin/bash", str(r6_pp_rpf), "verify-artifacts", "v1.0.0-rc.1", str(b2_bin), str(cs_tool)],
+        cwd=str(r6_pp_repo),
+        text=True,
+        capture_output=True,
+        env=make_clean_rel_env(),
+    )
+    check(
+        r_va_bm.returncode != 0 and r_va_good.returncode == 0,
+        f"[R6-U6/A-F3/A-F4] verify-artifacts .blockmap/b2/checksum-tool mismatch: bm={r_va_bm.returncode} good={r_va_good.returncode}/{r_va_good.stderr}",
+    )
+    _stamp_test_qa_seals(r6_pp_qa, r6_rc_sha)
+    for snap_lbl, snap_assets, exp_ast in (
+        ("blockmap_and_sha256_only", [{"name": "App.dmg.blockmap", "state": "uploaded", "size": 512}, {"name": "SHA-256.txt", "state": "uploaded", "size": 64}], "incomplete_assets"),
+        ("b2_binary_deliverable", [{"name": "b2-linux-amd64", "state": "uploaded", "size": 4096}], "present"),
+        ("checksum_tool_archive", [{"name": "checksum-tool.tar.gz", "state": "uploaded", "size": 4096}], "present"),
+    ):
+        sf = tmp / f"r6-snap-{snap_lbl}.json"
+        sf.write_text(json.dumps({"tagName": "v1.0.0-rc.1", "isDraft": False, "isPrerelease": True, "assets": snap_assets}), encoding="utf-8")
+        r_sf = subprocess.run(
+            ["/bin/bash", str(r6_pp_rpf), "publish-plan", "v1.0.0-rc.1", "--remote-release-json", str(sf)],
+            cwd=str(r6_pp_repo),
+            text=True,
+            capture_output=True,
+            check=True,
+            env=make_clean_rel_env(),
+        )
+        check(
+            _parse_kv_output(r_sf.stdout).get("REMOTE_ASSET_STATE") == exp_ast,
+            f"[R6-U6/A-F3/A-F4] publish-plan({snap_lbl}) expected {exp_ast}, got {_parse_kv_output(r_sf.stdout)}",
+        )
+
+    # 7. [R6-U7] ([A-F15], [A-F16], [A-F17]) Inline TOML tables, disambiguated Cargo.lock + dependencies, & Tauri JSON path ref
+    r6_manifest_repo = tmp / "r6-manifest-repo"
+    r6_manifest_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    (r6_manifest_repo / "package.json").write_text(json.dumps({"name": "tauri-web", "version": "0.8.0"}, indent=2) + "\n", encoding="utf-8")
+    (r6_manifest_repo / "src-tauri").mkdir()
+    (r6_manifest_repo / "src-tauri" / "tauri.conf.json").write_text(
+        json.dumps({"productName": "Demo", "version": "../package.json"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "pyproject.toml").write_text(
+        'project = { name = "demo-py", version = "0.8.0", description = "inline" }\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/app", "crates/demo"]\nexclude = ["vendor/demo"]\npackage = { version = "0.8.0", edition = "2021" }\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "crates" / "app").mkdir(parents=True)
+    (r6_manifest_repo / "crates" / "app" / "Cargo.toml").write_text(
+        'package = { name = "app", version = { workspace = true } }\n[dependencies]\ndemo = { path = "../demo" }\ndemo_old = { package = "demo", path = "../../vendor/demo" }\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "crates" / "demo").mkdir(parents=True)
+    (r6_manifest_repo / "crates" / "demo" / "Cargo.toml").write_text(
+        '[package]\nname = "demo"\nversion.workspace = true\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "vendor" / "demo").mkdir(parents=True)
+    (r6_manifest_repo / "vendor" / "demo" / "Cargo.toml").write_text(
+        '[package]\nname = "demo"\nversion = "0.3.0"\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "Cargo.lock").write_text(
+        'version = 3\n\n'
+        '[[package]]\nname = "app"\nversion = "0.8.0"\ndependencies = [\n "demo 0.3.0",\n "demo 0.8.0",\n]\n\n'
+        '[[package]]\nname = "demo"\nversion = "0.3.0"\n\n'
+        '[[package]]\nname = "demo"\nversion = "0.8.0"\n',
+        encoding="utf-8",
+    )
+    (r6_manifest_repo / "src").mkdir()
+    (r6_manifest_repo / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+    (r6_manifest_repo / "docs").mkdir()
+    (r6_manifest_repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: CLI\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_manifest_repo), "--owner", "acme", "--verify-cmd", "true", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "init r6 manifests"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    r6_m_rpf = r6_manifest_repo / "scripts" / "release-preflight.sh"
+    subprocess.run(["/bin/bash", str(r6_m_rpf), "sync-version", "v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True, env=make_clean_rel_env())
+
+    check(
+        json.loads((r6_manifest_repo / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"] == "../package.json"
+        and json.loads((r6_manifest_repo / "package.json").read_text("utf-8"))["version"] == "1.0.0",
+        "[R6-U7/A-F17] sync-version overwrote Tauri '../package.json' reference or failed to sync target!",
+    )
+    check(
+        'version = "1.0.0"' in (r6_manifest_repo / "pyproject.toml").read_text("utf-8")
+        and 'version = "1.0.0"' in (r6_manifest_repo / "Cargo.toml").read_text("utf-8"),
+        "[R6-U7/A-F15] sync-version failed to bump inline TOML tables in pyproject.toml or Cargo.toml!",
+    )
+    r6_lock_after = (r6_manifest_repo / "Cargo.lock").read_text("utf-8")
+    check(
+        'name = "demo"\nversion = "0.3.0"' in r6_lock_after
+        and 'name = "demo"\nversion = "1.0.0"' in r6_lock_after
+        and '"demo 0.3.0"' in r6_lock_after
+        and '"demo 1.0.0"' in r6_lock_after
+        and '"demo 0.8.0"' not in r6_lock_after,
+        f"[R6-U7/A-F16] sync-version corrupted disambiguated Cargo.lock or left dangling dependencies:\n{r6_lock_after}",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "bump v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True)
+    r6_m_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(r6_manifest_repo), text=True).strip()
+    subprocess.run(["/bin/bash", str(r6_m_rpf), "init-matrix", "v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    subprocess.run(["/bin/bash", str(r6_m_rpf), "record-build", "v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True, env=make_clean_rel_env())
+    r6_m_qa = r6_manifest_repo / ".wt-meta" / "release-qa" / "v1.0.0"
+    (r6_m_qa / "evidence").mkdir(parents=True, exist_ok=True)
+    (r6_m_qa / "evidence" / "s01.txt").write_text("VALID_R6_EVIDENCE_RECEIPT_999\n", encoding="utf-8")
+    r6_m_sc = json.loads((r6_m_qa / "scope.json").read_text("utf-8"))
+
+    def _write_r6_matrix(status_val: str = "PASS", kind_val: str = "cli_script") -> None:
+        (r6_m_qa / "matrix.json").write_text(
+            json.dumps({
+                "tag": "v1.0.0",
+                "tested_sha": r6_m_sha,
+                "items": [{
+                    "id": "S01",
+                    "kind": kind_val,
+                    "status": status_val,
+                    "covered_files": r6_m_sc.get("changed_prod_files", []),
+                    "user_journey": "Verify CLI",
+                    "boundary_check": "Exit 1 on bad arg",
+                    "primary_evidence": "evidence/s01.txt",
+                    "telemetry": {"console_errors": 0, "uncaught_exceptions": 0, "unexpected_5xx": 0, "process_panics": 0},
+                }],
+            }),
+            encoding="utf-8",
+        )
+
+    _write_r6_matrix()
+    r_ve_m_ok = subprocess.run(["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"], cwd=str(r6_manifest_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_ve_m_ok.returncode == 0, f"[R6-U7] verify-evidence failed on clean inline TOML + dual-demo Cargo.lock + Tauri JSON ref: {r_ve_m_ok.stdout} {r_ve_m_ok.stderr}")
+
+    # Dangling Cargo.lock dependency reference ("demo 0.8.0") must fail verify-evidence ([A-F16])
+    orig_lock_txt = (r6_manifest_repo / "Cargo.lock").read_text("utf-8")
+    (r6_manifest_repo / "Cargo.lock").write_text(orig_lock_txt.replace('"demo 1.0.0"', '"demo 0.8.0"'), encoding="utf-8")
+    r_ve_dangle = subprocess.run(["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"], cwd=str(r6_manifest_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    (r6_manifest_repo / "Cargo.lock").write_text(orig_lock_txt, encoding="utf-8")
+    check(r_ve_dangle.returncode != 0 and "Cargo.lock" in (r_ve_dangle.stdout + r_ve_dangle.stderr), f"[R6-U7/A-F16] verify-evidence missed dangling Cargo.lock dependency: {r_ve_dangle.stdout}")
+
+    # 8. [R6-U8] ([A-F18], [B-F13], [B-F14], [B-F15]) Padded status, exact seal whitespace/CRLF, strict sub-second mtime, & FIFO ledgers
+    _write_r6_matrix(status_val=" PASS ")
+    r_ve_pad = subprocess.run(["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"], cwd=str(r6_manifest_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_ve_pad.returncode != 0, "[R6-U8/A-F18] verify-evidence accepted whitespace-padded status ' PASS '!")
+    _write_r6_matrix(status_val="PASS")
+
+    # [B-F14]: mtime = build_epoch - 0.5 MUST fail verify-evidence & verify-artifacts (zero 1.0s slush!)
+    b_ep = float(json.loads((r6_m_qa / "build.json").read_text("utf-8"))["build_epoch"])
+    ev_fp = r6_m_qa / "evidence" / "s01.txt"
+    os.utime(ev_fp, (b_ep - 0.5, b_ep - 0.5))
+    r_ve_old_mt = subprocess.run(["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"], cwd=str(r6_manifest_repo), text=True, capture_output=True, env=make_clean_rel_env())
+    check(r_ve_old_mt.returncode != 0 and "早于本次生产" in (r_ve_old_mt.stdout + r_ve_old_mt.stderr), f"[R6-U8/B-F14] verify-evidence accepted mtime=build_epoch-0.5: {r_ve_old_mt.stdout} {r_ve_old_mt.stderr}")
+    os.utime(ev_fp, (b_ep + 1.0, b_ep + 1.0))
+    subprocess.run(["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"], cwd=str(r6_manifest_repo), check=True, capture_output=True, env=make_clean_rel_env())
+
+    # [B-F13]: Trailing space or CRLF in QA_APPROVED_SEAL must be rejected identically by `status` AND `publish-plan`!
+    real_seal = _stamp_test_qa_seals(r6_m_qa, r6_m_sha)
+    r6_rem_none = tmp / "r6-rem-none.json"
+    r6_rem_none.write_text(json.dumps({"exists": False, "assets": []}), encoding="utf-8")
+    for bad_seal_lbl, bad_seal_bytes in (("trailing_space", (real_seal + " \n").encode("utf-8")), ("crlf", (real_seal + "\r\n").encode("utf-8"))):
+        (r6_m_qa / "QA_APPROVED_SEAL").write_bytes(bad_seal_bytes)
+        r_st_bs = subprocess.run(["/bin/bash", str(r6_m_rpf), "status", "v1.0.0"], cwd=str(r6_manifest_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+        r_pp_bs = subprocess.run(["/bin/bash", str(r6_m_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(r6_rem_none)], cwd=str(r6_manifest_repo), text=True, capture_output=True, check=True, env=make_clean_rel_env())
+        check(
+            "PENDING" in r_st_bs.stdout and _parse_kv_output(r_pp_bs.stdout).get("QA_APPROVED_FRESH") == "false",
+            f"[R6-U8/B-F13] status and publish-plan disagreed on {bad_seal_lbl} QA_APPROVED_SEAL! st={r_st_bs.stdout} pp={r_pp_bs.stdout}",
+        )
+    _stamp_test_qa_seals(r6_m_qa, r6_m_sha)
+
+    # [B-F15]: FIFO at dmg-verified.json or LOCAL_DIST_ARTIFACTS.json must NOT hang publish-plan, verify-evidence, status, or init-matrix!
+    if hasattr(os, "mkfifo"):
+        for fifo_ledger_name in ("dmg-verified.json", "LOCAL_DIST_ARTIFACTS.json"):
+            fl_p = r6_m_qa / fifo_ledger_name
+            fl_p.unlink(missing_ok=True)
+            os.mkfifo(fl_p)
+            try:
+                r_pp_fifo = subprocess.run(
+                    ["/bin/bash", str(r6_m_rpf), "publish-plan", "v1.0.0", "--remote-release-json", str(r6_rem_none)],
+                    cwd=str(r6_manifest_repo),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                    env={**make_clean_rel_env(), "RELEASE_ASSET_PUBLISHER": "local-explicit"},
+                )
+                r_ve_fifo = subprocess.run(
+                    ["/bin/bash", str(r6_m_rpf), "verify-evidence", "v1.0.0"],
+                    cwd=str(r6_manifest_repo),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                    env=make_clean_rel_env(),
+                )
+                check(
+                    r_pp_fifo.returncode == 0
+                    and _parse_kv_output(r_pp_fifo.stdout).get("ALLOW_ASSET_WRITE") == "false"
+                    and r_ve_fifo.returncode != 0,
+                    f"[R6-U8/B-F15] FIFO {fifo_ledger_name} was not rejected safely: pp={r_pp_fifo.stdout} ve={r_ve_fifo.returncode}",
+                )
+            finally:
+                fl_p.unlink(missing_ok=True)
+
+    # 9. [R6-U9] ([A-F19], [B-F7], [B-F8]) Governance prose & command contracts in SKILL.md and Playbooks
+    sr_r6 = (REPO_ROOT / "skills" / "ship-release" / "SKILL.md").read_text("utf-8")
+    for doc_lbl, doc_txt in (("CLI_PB", CLI_PB.read_text("utf-8")), ("ORCA_PB", ORCA_PB.read_text("utf-8"))):
+        check(
+            "gh stack merge #" not in doc_txt
+            and "gh stack merge --yes" not in doc_txt
+            and "${CANDIDATE_SHA}:refs/heads/release/vX.Y.Z" in doc_txt
+            and "REMOTE_ASSET_STATE != ci_failed" in doc_txt,
+            f"[R6-U9/B-F7/B-F8] {doc_lbl} still has broken 'gh stack merge' invocation or lacks CANDIDATE_SHA release branch retention!",
+        )
+    check(
+        ":refs/heads/release/vX.Y.Z" in sr_r6
+        and "ci_failed" in sr_r6,
+        "[R6-U9/A-F1/A-F19] skills/ship-release/SKILL.md missing ci_failed prerelease guard or refs/heads/release/vX.Y.Z branch retention!",
+    )
+
+    print("[OK] Decoupled release distribution policy 2x3 matrix, verify-dmg isolation & hot-upgrade preservation E2E passed")
+
+
 def main() -> None:
-    for gk in [k for k in os.environ if k.startswith("GIT_")]:
+    for gk in [
+        k
+        for k in os.environ
+        if k.startswith(("GIT_", "RELEASE_", "PEER_", "GENERATOR_", "CLAUDE", "CODEX", "AGY", "ANTIGRAVITY", "OPENCODE", "ORCA_", "BASH_FUNC_", "MOCK_"))
+        or k
+        in (
+            "ALLOW_HISTORICAL_RELEASE_SHA",
+            "ALLOW_LOCAL_ASSET_CLOBBER",
+            "ALLOW_UNSIGNED_LOCAL_RELEASE",
+            "ALLOW_WEBDRIVER_IN_DMG",
+            "ALLOW_NON_DARWIN_DMG_HASH_ONLY",
+            "REQUIRE_STRICT_CODESIGN",
+            "ALLOW_SELF_REVIEW",
+            "ALLOW_MAINTENANCE_PATCH",
+            "BASH_ENV",
+            "ENV",
+            "CDPATH",
+            "GLOBIGNORE",
+            "PROMPT_COMMAND",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "QA_ROUND",
+            "LAST_VERDICT",
+            "LAST_SHA",
+            "PRE_EV_ROUND",
+        )
+    ]:
         os.environ.pop(gk, None)
+    import atexit
+    isolated_git_dir = pathlib.Path(tempfile.mkdtemp(prefix="verify-pb-gitcfg-"))
+    atexit.register(lambda: shutil.rmtree(isolated_git_dir, ignore_errors=True))
+    isolated_gitconfig = isolated_git_dir / "gitconfig"
+    isolated_gitconfig.write_text(
+        "[user]\n\tname = Verify Playbooks\n\temail = verify@example.com\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgSign = false\n",
+        encoding="utf-8",
+    )
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    os.environ["GIT_CONFIG_GLOBAL"] = str(isolated_gitconfig)
     ap = argparse.ArgumentParser()
     ap.add_argument("--sync-bundle", action="store_true", help="Sync root playbooks and yh-wf.py into skills/yh-workflow-bootstrap/")
     args = ap.parse_args()
