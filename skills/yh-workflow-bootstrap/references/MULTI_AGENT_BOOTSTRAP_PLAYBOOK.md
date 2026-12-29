@@ -3914,10 +3914,17 @@ EOF
 
     if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" || -L "${STATE_DIR}/state.env" ]]; then
       ensure_safe_state_path "${STATE_DIR}/state.env"
-      IFS='|' read -r OLD_HALTED_42 OLD_ROUND_COUNT OLD_NEXT_CMD OLD_LAST_VERDICT OLD_PLAN_BOUND_REV OLD_PLAN_BOUND_SHA <<< "$(
-        safe_source_state_file "${STATE_DIR}/state.env"
+      OLD_STATE_SNAPSHOT=""
+      OLD_STATE_RC=0
+      OLD_STATE_SNAPSHOT="$(
+        safe_source_state_file "${STATE_DIR}/state.env" || exit 1
         printf '%s|%s|%s|%s|%s|%s' "${HALTED_42:-0}" "${ROUND_COUNT:-0}" "${NEXT_CMD:-r2}" "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"
-      )"
+      )" || OLD_STATE_RC=$?
+      if (( OLD_STATE_RC != 0 )) || [[ -z "$OLD_STATE_SNAPSHOT" ]]; then
+        echo "ERROR: 读取旧封账会话状态失败（${STATE_DIR}/state.env 损坏或包含非法内容），拒绝重启 R1 以防覆盖原封账账单或绕过熔断！" >&2
+        exit 1
+      fi
+      IFS='|' read -r OLD_HALTED_42 OLD_ROUND_COUNT OLD_NEXT_CMD OLD_LAST_VERDICT OLD_PLAN_BOUND_REV OLD_PLAN_BOUND_SHA <<< "$OLD_STATE_SNAPSHOT"
       if [[ "${OLD_HALTED_42:-0}" == "1" ]]; then
         echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${OLD_ROUND_COUNT:-2} 轮触发硬熔断（详见 ${OLD_LAST_VERDICT:-${STATE_DIR}/r2-verdict.md}）！" >&2
         echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2

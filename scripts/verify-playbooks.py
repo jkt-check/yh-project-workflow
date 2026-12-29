@@ -2968,7 +2968,8 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         "  i=0\n"
         "  while [ ! -f \"$NS_GO_FILE\" ] && [ \"$i\" -lt 80 ]; do sleep 0.05; i=$((i+1)); done\n"
         "fi\n"
-        "cat \"$NS_RESP_FILE\"\n",
+        "cat \"$NS_RESP_FILE\"\n"
+        "if [ -n \"${NS_DONE_FILE:-}\" ]; then printf 'done' > \"$NS_DONE_FILE\"; fi\n",
         encoding="utf-8",
     )
     ns_mock_cli.chmod(0o755)
@@ -3217,17 +3218,37 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         f"[NS-1/B1] lockfile-only commit bypassed PLAN_APPROVED! rc={r_lf_b1.returncode} out={r_lf_b1.stdout} err={r_lf_b1.stderr}",
     )
 
-    # [NS-1/B2] SIGKILL main Bash while mock CLI & tee stay blocked -> FD 9 MUST release immediately and orphaned tee MUST NOT pollute new ledger!
+    # [NS-1/R2-P1] Corrupted/unparseable state.env MUST fail-closed on r1 and preserve existing r1-ledger.md!
+    saved_lf_ledger = (ns_lf_d / "r1-ledger.md").read_text("utf-8")
+    saved_lf_state = (ns_lf_d / "state.env").read_text("utf-8")
+    (ns_lf_d / "state.env").write_text("PARENT_REF='unterminated\nHALTED_42=1\n", encoding="utf-8")
+    ns_resp.write_text("Should never run.\n=== NON_BLOCKING_MINORS (P2/P3) ===\nNONE\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_bad_st_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    check(
+        r_bad_st_r1.returncode == 1
+        and not (ns_lf_d / "APPROVED").exists()
+        and (ns_lf_d / "r1-ledger.md").read_text("utf-8") == saved_lf_ledger,
+        f"[NS-1/R2-P1] corrupted state.env bypassed r1 or overwrote r1-ledger.md: rc={r_bad_st_r1.returncode} err={r_bad_st_r1.stderr}",
+    )
+    (ns_lf_d / "state.env").write_text(saved_lf_state, encoding="utf-8")
+
+    # [NS-1/B2] SIGKILL main Bash while mock CLI & tee stay blocked -> FD 9 MUST release immediately
+    # and orphaned tee (reading a DISTINCT response file!) MUST NOT pollute new ledger after finishing!
     ns_ready.unlink(missing_ok=True)
     ns_go.unlink(missing_ok=True)
-    ns_resp.write_text("OLD_ORPHAN_POLLUTION_MARKER\nVERDICT: APPROVED\n", encoding="utf-8")
+    ns_done = tmp / "ns-mock.done"
+    ns_done.unlink(missing_ok=True)
+    ns_resp_old = tmp / "ns-mock-old.resp"
+    ns_resp_new = tmp / "ns-mock-new.resp"
+    ns_resp_old.write_text("OLD_ORPHAN_POLLUTION_MARKER\nVERDICT: APPROVED\n", encoding="utf-8")
+    ns_resp_new.write_text("FRESH_CLEAN_LEDGER_MARKER\nVERDICT: APPROVED\n", encoding="utf-8")
     p_kill_plan = subprocess.Popen(
         ["/bin/bash", str(lpr), "plan", str(ext_lf_plan)],
         cwd=str(rev_repo),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={**ns_env_base, "NS_READY_FILE": str(ns_ready), "NS_GO_FILE": str(ns_go)},
+        env={**ns_env_base, "NS_RESP_FILE": str(ns_resp_old), "NS_READY_FILE": str(ns_ready), "NS_GO_FILE": str(ns_go), "NS_DONE_FILE": str(ns_done)},
     )
     t_w2 = 0.0
     while not ns_ready.exists() and t_w2 < 5.0:
@@ -3237,12 +3258,22 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     p_kill_plan.kill()
     p_kill_plan.wait(timeout=5)
     # While orphaned mock CLI + tee are STILL blocked waiting for ns_go, a fresh plan command MUST acquire lock immediately!
-    ns_resp.write_text("FRESH_CLEAN_LEDGER_MARKER\nVERDICT: APPROVED\n", encoding="utf-8")
-    r_after_kill = subprocess.run(["/bin/bash", str(lpr), "plan", str(ext_lf_plan)], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    r_after_kill = subprocess.run(
+        ["/bin/bash", str(lpr), "plan", str(ext_lf_plan)],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env={**ns_env_base, "NS_RESP_FILE": str(ns_resp_new)},
+    )
     check(r_after_kill.returncode == 0, f"[NS-1/B2] orphaned tee held FD 9 lock after SIGKILL of main Bash! rc={r_after_kill.returncode} err={r_after_kill.stderr}")
-    # Now release orphaned mock CLI & wait briefly -> fresh plan-review.md MUST NOT be overwritten by orphan!
+    # Now release orphaned mock CLI & wait until it finishes writing to its isolated pipe + tee flushes -> fresh plan-review.md MUST NOT be overwritten!
     ns_go.write_text("go", encoding="utf-8")
-    time.sleep(0.3)
+    t_d2 = 0.0
+    while not ns_done.exists() and t_d2 < 5.0:
+        time.sleep(0.05)
+        t_d2 += 0.05
+    check(ns_done.exists(), "[NS-1/B2] orphaned mock CLI did not finish after unblocking")
+    time.sleep(0.25)
     fresh_rev_txt = (ns_lf_d / "plan-review.md").read_text("utf-8")
     check(
         "FRESH_CLEAN_LEDGER_MARKER" in fresh_rev_txt and "OLD_ORPHAN_POLLUTION_MARKER" not in fresh_rev_txt,
@@ -3286,9 +3317,11 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     unrel_sp_d = rev_repo / "docs" / "specs" / "unrelated"
     unrel_sp_d.mkdir(parents=True, exist_ok=True)
     unrel_sp_f = unrel_sp_d / "design.md"
-    unrel_sp_f.write_text("# Unrelated Spec\n", encoding="utf-8")
+    # Pre-commit 350-line spec on parent branch so tail line 350 is NOT in child branch diff ([B4])!
+    long_spec_base = "# Bound Spec v1\n" + "".join(f"- detail line {i}\n" for i in range(1, 349)) + "- CRITICAL_TAIL_ACCEPTANCE_LINE_350\n"
+    unrel_sp_f.write_text(long_spec_base, encoding="utf-8")
     subprocess.run(["git", "add", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "docs: add unrelated spec on parent"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "docs: add 350-line spec on parent"], cwd=str(rev_repo), check=True, capture_output=True)
     ns_resp.write_text("Approved.\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
     check(subprocess.run(["/bin/bash", str(lpr), "contract-spec", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1] unrelated spec setup failed")
     # [NS-1/B4] 10 unrelated SPEC_APPROVED specs overflowing 9-file optional cap + 350-line bound spec with tail criterion at line 350!
@@ -3312,20 +3345,23 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     # >=30 LOC contract-r1 WITHOUT a bound verified SPEC_APPROVED (unrelated spec not in branch diff) MUST fail; WITH bound 350-line verified SPEC_APPROVED succeeds & injects line 350!
     r_big_cr1_unb = subprocess.run(["/bin/bash", str(lpr), "contract-r1", ns_br3_base], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
     check(r_big_cr1_unb.returncode == 1 and "30" in r_big_cr1_unb.stderr, f"[NS-1] >=30 LOC contract-r1 bypassed plan via unbound spec: rc={r_big_cr1_unb.returncode} err={r_big_cr1_unb.stderr}")
-    # [NS-1/P3-blob & B4] Long 350-line bound spec with critical marker on line 350
-    long_spec_body = "# Bound Spec v2\n" + "".join(f"- detail line {i}\n" for i in range(1, 349)) + "- CRITICAL_TAIL_ACCEPTANCE_LINE_350\n"
+    # [NS-1/P3-blob & B4] Touch ONLY line 1 of the pre-existing 350-line spec so line 350 is absent from r1.diff,
+    # proving line 350 enters r1-prompt.txt strictly via full bound-spec injection (never via git diff)!
+    long_spec_body = long_spec_base.replace("# Bound Spec v1\n", "# Bound Spec v2\n", 1)
     unrel_sp_f.write_text(long_spec_body, encoding="utf-8")
     subprocess.run(["git", "add", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "docs: bind approved 350-line contract spec to branch"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "docs: touch line 1 of bound 350-line contract spec"], cwd=str(rev_repo), check=True, capture_output=True)
     check(subprocess.run(["/bin/bash", str(lpr), "contract-spec", "docs/specs/unrelated/design.md"], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base).returncode == 0, "[NS-1] bound spec approval failed")
     ns_resp.write_text("[B1] verify bound spec in r2\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
     r_big_cr1_bound = subprocess.run(["/bin/bash", str(lpr), "contract-r1", ns_br3_base], cwd=str(rev_repo), text=True, capture_output=True, env=ns_env_base)
+    cr1_diff_b4 = (ns_state_d3 / "r1.diff").read_text("utf-8")
     cr1_prompt_b4 = (ns_state_d3 / "r1-prompt.txt").read_text("utf-8")
     check(
         r_big_cr1_bound.returncode == 1
         and (ns_state_d3 / "state.env").is_file()
+        and "CRITICAL_TAIL_ACCEPTANCE_LINE_350" not in cr1_diff_b4
         and "CRITICAL_TAIL_ACCEPTANCE_LINE_350" in cr1_prompt_b4,
-        f"[NS-1/B4] >=30 LOC contract-r1 failed or truncated 350-line bound spec under 10 unrelated specs: rc={r_big_cr1_bound.returncode} err={r_big_cr1_bound.stderr}",
+        f"[NS-1/B4] >=30 LOC contract-r1 failed or truncated unchanged line 350 of bound spec under 10 unrelated specs: rc={r_big_cr1_bound.returncode} err={r_big_cr1_bound.stderr}",
     )
     # Separate committed HEAD blob from working tree (revert commit to v1 while keeping v2 on disk) -> continue-sealed MUST reject!
     unrel_sp_f.write_text("# Committed Drift v1\n", encoding="utf-8")
