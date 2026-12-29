@@ -267,14 +267,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -2418,7 +2419,7 @@ parse_r2_convergence() {
       } else if (match(u_clean, /^ESCALATION_REASON:[ \t]*[A-Z0-9_]+$/)) {
         val = u_clean
         sub(/^ESCALATION_REASON:[ \t]*/, "", val)
-        if (val == "ARCH_CONTRACT_CONFLICT") esc = "ARCH_CONTRACT_CONFLICT"
+        if (val == "ARCH_CONTRACT_CONFLICT" || val == "ISOMORPHIC_STOP_LOSS") esc = val
       }
 
       if (u_clean ~ /^(===|VERDICT:|UNRESOLVED_COUNT:|NEW_REGRESSIONS:|ESCALATION_REASON:)/) {
@@ -2477,8 +2478,253 @@ parse_r2_convergence() {
   ' "$file"
 }
 
+resolve_minor_ledger_base() {
+  local gcommon=""
+  gcommon="$(GIT_CONFIG_NOSYSTEM=1 git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$gcommon" && "$gcommon" != /* ]]; then
+    gcommon="${REPO_ROOT}/${gcommon}"
+  fi
+  if [[ -n "$gcommon" ]]; then
+    local trimmed="${gcommon%/}"
+    if [[ -L "$trimmed" ]]; then
+      echo "ERROR: 拒绝访问符号链接 Git 公共目录: ${gcommon}" >&2
+      return 1
+    fi
+    if [[ -d "$trimmed" ]]; then
+      local canon_common=""
+      canon_common="$(cd "$trimmed" 2>/dev/null && pwd -P || true)"
+      if [[ -n "$canon_common" ]]; then
+        printf '%s\n' "$canon_common"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "$REPO_ROOT"
+}
+
+minor_ledger_run() {
+  local mode="$1"
+  local verdict_file="${2:-}"
+  local branch_name="${3:-}"
+  local head_sha="${4:-}"
+  local round_tag="${5:-}"
+  local ledger_base=""
+  ledger_base="$(resolve_minor_ledger_base)" || return 1
+  local ledger_dir=""
+  if [[ "$ledger_base" -ef "$REPO_ROOT" ]]; then
+    ledger_dir="${ledger_base}/.wt-meta"
+  else
+    ledger_dir="${ledger_base}/yh-workflow"
+  fi
+  local ledger_file="${ledger_dir}/minor-ledger.md"
+  local lock_file="${ledger_dir}/minor-ledger.lock"
+  # Validate only the ledger/lock paths and their ancestors (never recursively scan .wt-meta/release-qa/staged-app symlinks)
+  ensure_safe_state_path "$ledger_file" "$ledger_base"
+  ensure_safe_state_path "$lock_file" "$ledger_base"
+  local primary_wt=""
+  primary_wt="$(resolve_primary_worktree_root || true)"
+  local short_sha="${head_sha:0:7}"
+  python3 - "$mode" "$ledger_base" "$ledger_dir" "$verdict_file" "$branch_name" "$short_sha" "$round_tag" "$REPO_ROOT" "$primary_wt" <<'PY'
+import errno
+import fcntl
+import os
+import re
+import stat
+import sys
+
+mode, ledger_base, ledger_dir, verdict_file, branch_name, short_sha, round_tag, repo_root, primary_root = sys.argv[1:10]
+ledger_file = os.path.join(ledger_dir, "minor-ledger.md")
+lock_file = os.path.join(ledger_dir, "minor-ledger.lock")
+HEADER = (
+    "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)\n"
+    "\n"
+    "<!-- Persistent Git-common-dir untracked backlog (survives linked worktree removal & isolated from .wt-meta fingerprints). Do NOT fix during PR landing. -->\n"
+    "\n"
+)
+MINOR_LINE_RE = re.compile(r"^- \[P[23]\] \([^)]*\) (.+)$")
+RAW_MINOR_RE = re.compile(r"^[ \t]*[-*][ \t]*\[([Pp][23])\][ \t]*(.+)$")
+TRAILER_RE = re.compile(r"^(?:BLOCKER_COUNT|UNRESOLVED_COUNT|NEW_REGRESSIONS|ESCALATION_REASON|VERDICT):")
+
+
+def fail_symlink(path: str, bad: str) -> None:
+    sys.stderr.write("ERROR: 拒绝访问包含符号链接的状态路径: %s (发现软链接组件: %s)\n" % (path, bad))
+    sys.exit(1)
+
+
+def check_no_symlink_chain(target: str, stop_dir: str) -> None:
+    cur = os.path.normpath(target)
+    stop_norm = os.path.normpath(stop_dir)
+    while cur and cur != "/" and cur != ".":
+        if os.path.islink(cur):
+            fail_symlink(target, cur)
+        if cur == stop_norm:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def norm_body(text: str) -> str:
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def open_nofollow(path: str, flags: int, perm: int = 0o644) -> int:
+    of = flags | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, of, perm)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            fail_symlink(path, path)
+        raise
+
+
+check_no_symlink_chain(ledger_file, ledger_base)
+check_no_symlink_chain(lock_file, ledger_base)
+
+legacy_files = []
+seen_legacy = set()
+for root in (repo_root, primary_root):
+    if not root:
+        continue
+    cand = os.path.normpath(os.path.join(root, ".wt-meta", "minor-ledger.md"))
+    if cand in seen_legacy or cand == os.path.normpath(ledger_file):
+        continue
+    seen_legacy.add(cand)
+    if os.path.lexists(cand):
+        check_no_symlink_chain(cand, root)
+        if os.path.isfile(cand):
+            legacy_files.append(cand)
+
+new_entries = []
+if mode == "record" and verdict_file and os.path.isfile(verdict_file):
+    in_minor = False
+    with open(verdict_file, "r", encoding="utf-8", errors="replace") as vf:
+        for raw_ln in vf:
+            raw = raw_ln.rstrip("\r\n")
+            u = raw.upper()
+            if re.match(r"^===[ \t]*NON_BLOCKING_MINORS", u):
+                in_minor = True
+                continue
+            if in_minor and (u.startswith("===") or TRAILER_RE.match(u)):
+                in_minor = False
+                continue
+            if not in_minor:
+                continue
+            m = RAW_MINOR_RE.match(raw)
+            if not m:
+                continue
+            sev = "[" + m.group(1).upper() + "]"
+            body = norm_body(m.group(2))
+            if body and not re.match(r"^(?:NONE|无)$", body, flags=re.I):
+                new_entries.append((sev, body))
+
+if mode == "print" and not legacy_files and not os.path.lexists(ledger_file):
+    print("[Minor Ledger] 当前仓库持久台账 (%s) 无未清理的 P2/P3 非阻断项。" % ledger_file)
+    sys.exit(0)
+
+if mode == "record" and not new_entries and not legacy_files:
+    sys.exit(0)
+
+try:
+    os.makedirs(ledger_dir, exist_ok=True)
+    check_no_symlink_chain(ledger_file, ledger_base)
+    check_no_symlink_chain(lock_file, ledger_base)
+
+    lock_fd = open_nofollow(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        check_no_symlink_chain(ledger_file, ledger_base)
+        lfd = open_nofollow(ledger_file, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            st = os.fstat(lfd)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write("ERROR: Minor 台账路径不是常规文件: %s\n" % ledger_file)
+                sys.exit(1)
+            with os.fdopen(lfd, "r+", encoding="utf-8", errors="replace") as lf:
+                lfd = -1
+                existing_txt = lf.read()
+                seen_bodies = set()
+                for eln in existing_txt.splitlines():
+                    em = MINOR_LINE_RE.match(eln)
+                    if em:
+                        seen_bodies.add(norm_body(em.group(1)))
+
+                chunks = []
+                if not existing_txt:
+                    chunks.append(HEADER)
+
+                for leg_path in legacy_files:
+                    rfd = open_nofollow(leg_path, os.O_RDONLY, 0o644)
+                    with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as rf:
+                        for lln in rf:
+                            lln_s = lln.rstrip("\r\n")
+                            lm = MINOR_LINE_RE.match(lln_s)
+                            if not lm:
+                                continue
+                            lb = norm_body(lm.group(1))
+                            if lb and lb not in seen_bodies:
+                                seen_bodies.add(lb)
+                                chunks.append(lln_s + "\n")
+
+                new_cnt = 0
+                for sev, body in new_entries:
+                    if body not in seen_bodies:
+                        seen_bodies.add(body)
+                        chunks.append("- %s (%s@%s %s) %s\n" % (sev, branch_name, short_sha, round_tag, body))
+                        new_cnt += 1
+
+                if chunks:
+                    lf.seek(0, os.SEEK_END)
+                    if existing_txt and not existing_txt.endswith("\n"):
+                        lf.write("\n")
+                    lf.write("".join(chunks))
+                    lf.flush()
+                    os.fsync(lf.fileno())
+                    final_txt = existing_txt + ("\n" if existing_txt and not existing_txt.endswith("\n") else "") + "".join(chunks)
+                else:
+                    final_txt = existing_txt
+
+                if mode == "record" and new_cnt > 0:
+                    print(
+                        "[Minor Ledger] 已自动登记 %d 条非阻断 P2/P3 项至持久台账 %s（存放在 Git 公共目录，跨 Worktree 回收不丢失且与 .wt-meta 只读指纹完全隔离；本 PR 严禁为此修改或重跑 CI，查看命令: scripts/local-peer-review.sh minors）。"
+                        % (new_cnt, ledger_file)
+                    )
+                elif mode == "print":
+                    if not any(MINOR_LINE_RE.match(ln) for ln in final_txt.splitlines()):
+                        print("[Minor Ledger] 当前仓库持久台账 (%s) 无未清理的 P2/P3 非阻断项。" % ledger_file)
+                    else:
+                        sys.stdout.write(final_txt)
+                        if final_txt and not final_txt.endswith("\n"):
+                            sys.stdout.write("\n")
+                        print("")
+                        print("[提示] 持久台账路径: %s（存放在 Git 公共目录，跨 Worktree 回收自动保留且与 .wt-meta 只读指纹隔离）；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。" % ledger_file)
+        finally:
+            if lfd >= 0:
+                os.close(lfd)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+except OSError as exc:
+    sys.stderr.write("ERROR: Minor 台账读写失败 (%s): %s\n" % (ledger_file, exc))
+    sys.exit(1)
+PY
+}
+
+record_minor_ledger() {
+  local verdict_file="$1"
+  local branch_name="$2"
+  local head_sha="$3"
+  local round_tag="$4"
+  [[ -f "$verdict_file" ]] || return 0
+  minor_ledger_run "record" "$verdict_file" "$branch_name" "$head_sha" "$round_tag"
+}
+
 MODE="${1:-help}"
-if [[ "$MODE" != "help" && "$MODE" != "-h" && "$MODE" != "--help" ]]; then
+if [[ "$MODE" != "help" && "$MODE" != "-h" && "$MODE" != "--help" && "$MODE" != "minors" ]]; then
   validate_reviewer_settings || exit 1
 fi
 
@@ -2706,7 +2952,7 @@ EOF
 【封账核销纪律 — 严禁移动球门】：
 1. 逐条核销下方《第 1 轮契约深审账单》中的 [C1]..[Ck] 是否已在修订版蓝图中彻底闭环明确（或被合理申诉证据证伪），必须按 "- [C1]: RESOLVED" 或 "- [C1]: UNRESOLVED (仍缺失的具体契约定义)" 逐项标明；
 2. 检查本次蓝图修订增量本身是否引入了新的自相矛盾或破坏性契约漏洞；严禁对 R1 未报错的未改动章节追加新挑刺！
-3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT，否则标为 NONE。
+3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若同一契约校验/启发式规则已连续 2 轮出现同构边角料，将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构止损熔断；否则标为 NONE。
 
 === 第 1 轮契约深审封账账单 (spec-r1-ledger.md) ===
 EOF
@@ -2735,7 +2981,7 @@ EOF
 请逐条输出 [C1]..[Ck] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出：
 UNRESOLVED_COUNT: <剩余未解决的R1契约阻断项整数>
 NEW_REGRESSIONS: <本次修订新引入的确凿P0/P1契约缺陷整数>
-ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT 或 ISOMORPHIC_STOP_LOSS>
 VERDICT: APPROVED
 （或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
 EOF
@@ -2745,8 +2991,9 @@ EOF
     run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT" "DEEP"
     VERDICT="$(require_valid_verdict "$SPEC_R2_OUT")"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+    IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_C" == "NONE" ]]; then
       {
         printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
         printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
@@ -2767,12 +3014,13 @@ EOF
       exit 0
     else
       rm -f "${SPEC_DIR}/SPEC_APPROVED"
-      IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
       TOT_REM_C=$(( UNRES_C + NEW_REG_C ))
       CAN_SPEC_R3=0
       SPEC_HALT_WHY=""
       if [[ "$ESC_C" == "ARCH_CONTRACT_CONFLICT" ]]; then
         SPEC_HALT_WHY="涉及跨系统/外部协议根本冲突 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$ESC_C" == "ISOMORPHIC_STOP_LOSS" ]]; then
+        SPEC_HALT_WHY="同一契约校验/启发式规则连续 2 轮出现同构边角料，触发架构止损熔断 (ISOMORPHIC_STOP_LOSS)"
       elif [[ "$PURE_SPEC_REBUTTAL" == "1" ]]; then
         SPEC_HALT_WHY="未修订蓝图仅提交申诉且被独立架构审计驳回"
       elif (( TOT_REM_C < ${SPEC_BLOCKER_COUNT:-1} )); then
@@ -3076,9 +3324,12 @@ EOF
 当前分支: ${CURRENT_BRANCH} | 父基线: ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7})
 
 【铁血评审纪律 — 违反即视为无效评审】
-1. 仅限 P0/P1 阻断（严禁吹毛求疵）：只有确凿的崩溃/空指针、业务逻辑或状态机错误、并发竞态/事务漏回滚、鉴权/注入安全漏洞、越界篡改保护文件、重构破坏外部行为等价、单层独立合入主干会破坏编译/现有功能、违反下方脊柱契约红线、或核心变更缺失有效单测，才允许打回（CHANGES_REQUESTED）。
-2. P2/P3 一律免拦：变量命名偏好、函数拆分品味、注释措辞、假想未来扩展性、代码风格一律不得作为阻断项（可将非阻断 Minor 观察附在末尾备忘，但必须输出 APPROVED）；随业务提交同车新增/更新的常规 docs/solutions/**/*.md 疑难经验沉淀属合法伴生文档（只要未泄露真实凭据且技术描述与代码一致，严禁判为越界混装）。
-3. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
+1. 仅限 P0/P1 阻断（严禁吹毛求疵）：
+   - P0（必拦）：可复现崩溃/空指针/数据丢失损坏、可利用鉴权绕过/注入/密钥泄露、越界篡改保护文件、破坏主干编译或既有功能；
+   - P1（必拦）：正常路径核心状态机/业务逻辑错误、并发竞态/死锁/事务漏回滚、重构破坏外部行为等价、违反下方脊柱契约红线、核心变更缺失有效单测。
+2. P2/P3 一律免拦并自动入台账：变量命名偏好、函数拆分品味、注释措辞、假想未来扩展性、代码风格、已被类型系统/调用方/错误出口兜底的防御性冗余，以及显式声明为 Defense-in-Depth 非授权边界的边角料，一律不得作为阻断项（严禁输出 CHANGES_REQUESTED）。请将此类非阻断观察统一写在末尾 === NON_BLOCKING_MINORS (P2/P3) === 小节（每条格式 "- [P2] 文件:行号 — 简述" 或 "- [P3] ..."，无则写 NONE），供脚本自动登记台账并在后续集中清理；随业务提交同车新增/更新的常规 docs/solutions/**/*.md 疑难经验沉淀属合法伴生文档（只要未泄露真实凭据且技术描述与代码一致，严禁判为越界混装）。
+3. 禁止用正则启发式充当可执行语言授权边界：若代码试图用 ad-hoc 正则/行扫描解析 Bash/SQL/HTML/JS 来充当安全授权边界，指出其应改用闭式机制（白名单/AST 解析器/模板哈希/OS 沙箱/显式确认），严禁陷入逐个枚举正则绕过边角料的打地鼠评审。
+4. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
 EOF
       if [[ "$REVIEW_MODE" == "contract" ]]; then
         cat <<EOF
@@ -3145,7 +3396,9 @@ EOF
       cat "$DIFF_FILE"
       cat <<EOF
 
-请输出结构化审查账单，并在末尾最后两行严格按以下格式输出阻断项总数与判定标记：
+请输出结构化审查账单；如有非阻断 P2/P3 建议请放在以下小节（无则写 NONE），并在末尾最后两行严格按以下格式输出阻断项总数与判定标记：
+=== NON_BLOCKING_MINORS (P2/P3) ===
+- [P2] <file>:<line> — <non-blocking suggestion> (或 NONE)
 BLOCKER_COUNT: <0到${MAX_R1_BLOCKERS}的整数>
 VERDICT: APPROVED
 （或当存在 P0/P1 阻断项时最后一行输出 VERDICT: CHANGES_REQUESTED）
@@ -3157,6 +3410,7 @@ EOF
     echo "=== [Round 1 · 本地封账初审 (${R1_PROFILE})] 基线 ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ==="
     run_peer_llm "$R1_PROMPT" "$R1_LEDGER" "$R1_PROFILE"
     VERDICT="$(require_valid_verdict "$R1_LEDGER")"
+    record_minor_ledger "$R1_LEDGER" "$CURRENT_BRANCH" "$PRE_FIX_SHA" "R1"
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
       R1_BLOCKER_COUNT=0
@@ -3272,6 +3526,7 @@ EOF
 2. 严禁对第 1 轮未报错的未改动代码追加任何新意见！严禁因命名、风格、重构品味等 P2/P3 事项阻断放行！（随修复补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码修复一致，严禁将其计入 NEW_REGRESSIONS 或判为越界混装。）
 3. 若当前为 contract 脊柱契约深审模式，必须严查要求补齐的序列化往返/缺省兼容黄金单测或强类型不变量是否包含真实有效断言（严禁以 #[ignore]、.skip 或空测试体糊弄过关）。
 4. 若未核销项属于「必须破坏已发布的公共接口契约/生产 DB 表结构或产品需求本身存在根本矛盾，AI 无权擅自决定」，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若仅属常规契约边界补齐或补充/强化单测断言，必须标为 NONE。
+5. 【同类缺陷 2 轮架构止损红线（Anti-Whack-a-Mole）】：若同一函数/模块（尤其是试图用正则或启发式规则解析 Bash/SQL/HTML/JS 等可执行语言的安全校验）已连续 2 轮出现同构绕过或边角料缺陷，严禁要求第 3 轮继续叠正则补丁！必须将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构重置熔断（切换白名单/真实解析器/模板哈希校验/OS 权限隔离，或显式声明 Defense-in-Depth 非安全边界并降级为 P2 台账）。非阻断 P2/P3 观察仍只写入 === NON_BLOCKING_MINORS (P2/P3) ===，严禁计入 UNRESOLVED_COUNT 或 NEW_REGRESSIONS。
 
 === 第 1 轮封账账单 (r1-ledger.md) ===
 EOF
@@ -3288,10 +3543,10 @@ EOF
       cat "$DELTA_DIFF"
       cat <<'EOF'
 
-请逐条输出 [B1]..[Bk] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出以下结构化收敛统计与判定标记：
+请逐条输出 [B1]..[Bk] 的 RESOLVED / UNRESOLVED 核销结论（如有非阻断 P2/P3 建议请写入 === NON_BLOCKING_MINORS (P2/P3) ===），并在末尾最后四行严格输出以下结构化收敛统计与判定标记：
 UNRESOLVED_COUNT: <剩余未解决的R1阻断项整数>
 NEW_REGRESSIONS: <本次补丁新引入的确凿P0/P1缺陷整数>
-ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT 或 ISOMORPHIC_STOP_LOSS>
 VERDICT: APPROVED
 （或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
 EOF
@@ -3302,8 +3557,10 @@ EOF
     echo "=== [Round 2 · 封账账单增量核销 (${R2_PROFILE})] 仅审补丁 ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7} ==="
     run_peer_llm "$R2_PROMPT" "$R2_OUT" "$R2_PROFILE"
     VERDICT="$(require_valid_verdict "$R2_OUT")"
+    record_minor_ledger "$R2_OUT" "$CURRENT_BRANCH" "$CURRENT_SHA" "R2"
+    IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_REASON" == "NONE" ]]; then
       {
         printf 'PARENT_REF=%q\n' "$PARENT_REF"
         printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
@@ -3332,13 +3589,14 @@ EOF
       exit 0
     else
       rm -f "${STATE_DIR}/APPROVED"
-      IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
       TOTAL_REMAINING=$(( UNRESOLVED_CNT + NEW_REG_CNT ))
       CAN_AUTO_R3=0
       HALT_REASON=""
 
       if [[ "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]]; then
         HALT_REASON="涉及公共契约或架构语义分歧 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$ESC_REASON" == "ISOMORPHIC_STOP_LOSS" ]]; then
+        HALT_REASON="同一模块/正则启发式规则连续 2 轮出现同构边角料，触发架构止损熔断 (ISOMORPHIC_STOP_LOSS) — 严禁第 3 轮叠正则补丁，请改用闭式机制或声明 Defense-in-Depth 非安全边界并降级为 P2 台账"
       elif [[ "$PURE_REBUTTAL_MODE" == "1" ]]; then
         HALT_REASON="未修改代码仅提交 rebuttal.md 申诉且被独立封账评审驳回，需人类裁决分歧"
       elif (( TOTAL_REMAINING < ${R1_BLOCKER_COUNT:-1} )); then
@@ -3513,6 +3771,7 @@ EOF
     echo "=== [Round ${NEXT_ROUND} · 封账残余尾项终审收口] 审阅收口补丁 ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} ==="
     run_peer_llm "$R3_PROMPT" "$R3_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$R3_OUT")"
+    record_minor_ledger "$R3_OUT" "$CURRENT_BRANCH" "$CURRENT_SHA" "R${NEXT_ROUND}"
 
     if [[ "$VERDICT" == "APPROVED" ]]; then
       {
@@ -3707,6 +3966,10 @@ EOF
     done
     ;;
 
+  minors)
+    minor_ledger_run "print" "" "" "" ""
+    ;;
+
   reset)
     ensure_safe_state_dir "$STATE_DIR"
     ensure_safe_state_dir "$SPEC_STATE_ROOT"
@@ -3738,7 +4001,7 @@ EOF
     ;;
 
   *)
-    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [spec.md] | status | reset}"
+    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [spec.md] | status | minors | reset}"
     exit 1
     ;;
 esac
@@ -3828,14 +4091,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -6046,6 +6310,8 @@ def is_non_prod(p, base_ref=None):
     if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
         return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True
@@ -14288,6 +14554,8 @@ def is_non_prod(p, base_ref=None):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
         return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
+        return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True
     if re.search(r"(\.md$|\.lockb?$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Cargo\.lock|Package\.resolved)$|\.snap$)", p):
@@ -15623,9 +15891,9 @@ esac
 1. **指令优先级**：人类当前指令与 Orca Annotate AI Diff 批注 > 战术手册（`docs/agent-playbooks/*`） > 子目录 `AGENTS.md` > `docs/PROJECT_CONTEXT.md` > 本根文件；**禁改路径与门禁红线不可逾越**。
 2. **日常功能/修复分支态自动闭环（等同于内置 `/ship-stack` 技能）**：当 `HEAD` 位于常规开发分支时，自动按 4 步推进到底：
    - **① 分层前置审查（单域微审 vs 脊柱契约深审）**：常规单域需求写业务代码前运行 `scripts/local-peer-review.sh plan <计划路径>`（30 秒微审，`< 30 行` 小修可豁免）；**跨 Workspace 共享契约或 `docs/specs/<module>/design.md` 架构蓝图严禁跑微审，必须运行 `scripts/local-peer-review.sh contract-spec <蓝图路径>`（及 `contract-spec-r2`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章后方可编码**。
-   - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；单层跑 `r1`，`>= 2` 层栈先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1`（`r1 -> r2` 或收敛态 `r2 -> r3`）必须**静默直接补齐修复与回归单测推进，严禁输出 A/B 选项暂停请示人类，严禁擅自运行 `reset` 或 `continue-sealed`**；仅在触发退出码 `42`、须破坏已发布公共契约或申诉被驳回时停机等人类在 Orca 用 Annotate AI Diff 裁决。
-   - **③ 非交互建单与绑定看板**：单层直接 `git push -u origin HEAD && gh pr create`；多层栈运行 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`；随后调用 Orca CLI（Linux 为 `orca-ide`，macOS 为 `orca`）执行 `<orca_bin> worktree set --worktree active --pr <底PR纯数字号> --workspace-status in-review --json`。
-   - **④ 双挡位云端绿灯自动合入**：高危变更（`contract-spine` 公共契约及一切命中 CI `Gate 4b` 的共享 Schema/Migration/IPC 改动 / 核心鉴权计费）必须挂 `contract-spine` 标签并用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停在绿灯交人类拍板（单层契约 PR 严禁自动 `gh pr merge`）；常规多层栈先 `gh stack bottom` 再调 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 滚入主干，单层独立 PR 盯绿后执行 `gh pr merge <PR号> --squash` 并标记卡片 `completed`。
+   - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；**严禁跳过 `scripts/local-peer-review.sh` 手拉自由子 Agent 评审**；单层跑 `r1`，`>= 2` 层小栈（**硬上限 ≤ 5 层，推荐 1–3 层，严禁本地攒满 10+ 层再统一提交**）先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1` 必须静默补修推进；仅在 `exit 42`（含同类正则/安全启发式连续 2 轮触发 `ISOMORPHIC_STOP_LOSS` 架构止损）、破坏已发布公共契约或申诉被驳回时停机等人类在 Orca 用 Annotate AI Diff 裁决。
+   - **③ 小步实时建单与绑定看板**：每完成 1 层（或 2–5 层紧耦合小栈）即刻提交并落袋——单层 `git push -u origin HEAD && gh pr create`；小栈 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`（非栈底 PR 由 CI 自动跳过重型 Gate 5，无需手动切 Draft 阻塞 Babysitter）；随后调用 Orca CLI（Linux 为 `orca-ide`，macOS 为 `orca`）执行 `<orca_bin> worktree set --worktree active --pr <底PR纯数字号> --workspace-status in-review --json`。
+   - **④ 双挡位云端绿灯自动合入与 P0/P1 唯一阻断线**：高危变更（`contract-spine` / `Gate 4b` / 鉴权计费）挂 `contract-spine` 标签用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停绿灯交人类拍板；常规小栈用 `gh stack bottom` + `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 逐层滚入主干后再开下一波，单层 PR 盯绿后 `gh pr merge <PR号> --squash` 并标记卡片 `completed`。**【云端 Review 覆盖铁律（对 `ce-babysit-pr` / `ce-resolve-pr-feedback` 生效）】**：PR 落地门禁期间**仅 P0/P1 缺陷允许改代码并推送**；一切 P2/P3 / nitpick / 非阻断防御性建议严禁触发代码 commit/push 与重跑 CI，统一记入 Minor 台账（`.git/yh-workflow/minor-ledger.md` 或仓库 `[Ledger] Minor Review Backlog` Issue）、线程回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve；同类正则/启发式安全问题严禁第 3 轮叠补丁（切换闭式机制或声明 Defense-in-Depth 边界降级 P2 台账）。
 3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与按分发策略协同发布（区分 Release 创建方与资产发布方）。
 
 ## 2. 项目业务上下文与已验证命令（由 Initializer 实测填入）
@@ -15642,8 +15910,9 @@ esac
 - **禁改保护路径**：无人类 `allow-governance-edit` 标签时，严禁修改 `.github/**`、`orca.yaml`、`.worktreeinclude`、`.contract-paths`、`REVIEW.md`、`AGENTS.md`、`CLAUDE.md`、`CONCEPTS.md`、`scripts/local-peer-review.sh`、`scripts/release-preflight.sh`、`.agents/skills/ship-stack/**`、`.agents/skills/ship-release/**`、`.claude/commands/ship-stack.md` 与 `.claude/commands/ship-release.md`。
 - **存量雷区地图（Landmines）**：`<填入阶段 1 探测到的高危历史模块、全局单例或脆弱老测试>`。
 
-## 4. PR 粒度、经验沉淀库与战术手册按需路由
-- **粒度红线**：单层核心手写业务逻辑 **150–250 行**（硬上限 400 行；每层含单测且可独立绿灯合入；纯重构或 `git mv` 与业务修改物理拆单）。
+## 4. PR 粒度、Minor 台账、经验沉淀库与战术手册按需路由
+- **小步实时入干与栈深红线**：改动既有核心逻辑保持 **150–250 行/PR**（上限 400 行）；单条 `gh stack` **严禁超过 5 层（推荐 1–3 层，写完即刻 `stack-land` 落袋再开下一波，严禁攒成十几层巨栈再统一排水）**；特性开关隔离的新独立模块/新 Crate 可在本地逐模块评审后按架构子域合并提交（配合 `allow-large-pr`）避免数十次串行重型 CI；纯重构或 `git mv` 与业务修改物理拆单。
+- **Minor 台账与定期清理**：本地 `local-peer-review.sh` 与云端 `ce-resolve-pr-feedback` 产出的 P2/P3 自动加锁去重归档至 **Git 公共目录持久台账** `<git-common-dir>/yh-workflow/minor-ledger.md`（跨 Worktree 回收不丢失且与 `.wt-meta` 只读指纹完全隔离，亦支持同步至 `[Ledger] Minor Review Backlog` Issue），攒批后单开 `chore/minor-cleanup` PR 统一清账。
 - **问题沉淀库（编码或排障涉及相关领域前必先检索）**：`docs/solutions/`（按 `problem_type` 类别分目录存放已验证排障根因与解法，含 `module` / `tags` / `problem_type` 等 YAML frontmatter 供快速检索；新沉淀仅在本地封账前通过 `/ce-compound mode:headless` 随当前业务 PR 写入 `docs/solutions/` 并以 `git -C "$(git rev-parse --show-toplevel)"` 强制还原根治理文件与清理 `CONCEPTS.md`，严禁修改 `AGENTS.md` / `CLAUDE.md` 或新建根 `CONCEPTS.md`）。
 - **场景手册**：常规并行/修 Bug → `docs/agent-playbooks/01-daily-feature-and-bugfix.md` | 上万行新模块四波次 → `docs/agent-playbooks/02-large-module-waves.md` | 上万行老代码重构 → `docs/agent-playbooks/03-large-refactoring.md` | 滚动排水与批注裁决 → `docs/agent-playbooks/04-pr-governance-and-rework.md` | 全自动发版与一图一测 → `docs/agent-playbooks/05-release-and-versioning.md`
 ~~~~
@@ -15664,18 +15933,19 @@ description: 在 Orca Workspace 中将业务需求按 Plan 前置微审、单层
 
 1. **上下文加载与分层前置审查（单域 30s 微审 vs 脊柱契约 `contract-spec` 六维深审）**：
    - 先读取根 `AGENTS.md`（及其中引用的 `docs/PROJECT_CONTEXT.md`）与 `docs/solutions/`；若当前仍在 `main`/`master` 主工作树，立即停止并提示用户在 Orca 中点击 `New Workspace`。
-   - 使用 Superpowers 评估体量：核心手写逻辑 `<= 250` 行规划为**单层 PR**（勿强拆伪栈）；`> 250` 行拆解为 **`>= 2` 层堆叠栈**（每层 150–250 行、上限 400 行且可独立绿灯合入主干；注意 `tests/`、`*.test.*`、`*_test.*` 免计入 Gate 4 行数预算，Rust 单测若使 `src/*.rs` 逼近 400 行可拆至 `tests/*.rs` 或 `#[cfg(test)] #[path = "<mod>_test.rs"] mod tests;`）。**分层前置门禁**：若仅属单域常规功能/修复（不改跨模块共享接口、DB 表结构或 Tauri IPC 权限），生成 `<plan.md>` 后运行 `scripts/local-peer-review.sh plan <plan.md>` 完成 30 秒微审（`< 30` 行明确小修可豁免）；**若涉及跨 Worktree 公共契约、`Wave 0` 模块架构蓝图（`docs/specs/<module>/design.md`）或共享 Schema 设计，严禁使用 `plan` 微审，必须运行 `scripts/local-peer-review.sh contract-spec <design.md>`（需修订时跑 `contract-spec-r2` / `contract-spec-r3`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章**！
+   - 使用 Superpowers 评估体量与**小步实时合入波次**：核心手写逻辑 `<= 250` 行规划为**单层 PR**（勿强拆伪栈），写完封账即合入主干；`> 250` 行拆解为 **`2–5` 层紧耦合小栈（单栈硬上限 ≤ 5 层，推荐 2–3 层）**，每层 150–250 行（上限 400 行且可独立绿灯合入；`tests/`、`*.test.*`、`*_test.*` 免计入 Gate 4）。**严禁把上万行大项目一次性本地攒出 10–45 层巨栈再统一提交**：必须拆成多个小波次，每完成 1 层或 2–3 层小栈立刻走完 `stack-land` 合入主干后再基于最新主干开下一波；若属特性开关隔离的全新独立 Crate/子域且已完成本地逐模块封账评审，按架构子域合并为里程碑 PR（挂 `allow-large-pr`）而非切出数十个串行重型 CI 碎片。**分层前置门禁**：若仅属单域常规功能/修复（不改跨模块共享接口、DB 表结构或 Tauri IPC 权限），生成 `<plan.md>` 后运行 `scripts/local-peer-review.sh plan <plan.md>` 完成 30 秒微审（`< 30` 行明确小修可豁免）；**若涉及跨 Worktree 公共契约、`Wave 0` 模块架构蓝图（`docs/specs/<module>/design.md`）或共享 Schema 设计，严禁使用 `plan` 微审，必须运行 `scripts/local-peer-review.sh contract-spec <design.md>`（需修订时跑 `contract-spec-r2` / `contract-spec-r3`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章**！
 2. **红绿 TDD、提审前 4 项左移测试自检与本地封账单调收敛（自动更新 Orca 卡片）**：
    - 加载 `source .wt-meta/env.sh`（若存在），记录当前分支 `BASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"`。
    - **提审前 4 项左移单测硬自检**（从源头消灭漏补测试与空壳契约漏审）：① **双态覆盖**：新增/修改布尔开关、枚举或 `Option`/`null` 参数时，单测必须同时覆盖开启与关闭（非空与 `null`）正反双路径；② **并发确定性计数断言**：锁、原子忙碌槽与去重轮询必须在释放阻塞点**之前**断言精确调用计数，严禁靠 `sleep` 猜时序；③ **契约线级黄金单测（严禁纯接口/Stub 零测试裸提）**：凡定义或修改跨模块/跨进程 DTO、IPC 命令、Proto/OpenAPI Schema、契约强类型（Newtype）或 DB Migration，**必须同单编写序列化往返黄金快照单测、旧版缺省字段反序列化兼容单测及强类型不变量单测**，并显式运行 `scripts/local-peer-review.sh contract-r1`（触碰共享契约路径时普通 `r1` 亦会自动升档六维契约深审）；④ **评审修复连坐补测**：修复 `r1`/`r2` 指出的任何逻辑或契约边界项时，**必须同 commit 绑定对应的回归/契约测试**。
    - **疑难经验封账前同车沉淀（严禁 PR 合入后再跑 `/ce-compound` 另开新 PR，严禁触碰 `AGENTS.md`）**：仅当本单真正攻克了非平凡疑难根因（如并发竞态死锁、跨端协议/编码陷阱、第三方库底层缺陷或评审暴露的隐蔽架构坑）时，在当前分支（多层栈须在 `gh stack add` 派生子层前或统一挂在栈顶层，严禁回改已有子层的父分支）**提交最终本地评审前**（无论在首轮 TDD 还是 `r2`/`r3` 修复评审暴露的深层缺陷时，均须在拿到最终 `APPROVED` 之前完成）调用 `/ce-compound mode:headless` 生成 `docs/solutions/<category>/<slug>.md`，并立即执行锚定仓库根目录与 `HEAD` 的逐文件机械防污守卫：`_root="$(git rev-parse --show-toplevel)" && [[ -n "$_root" ]] && for _gf in AGENTS.md CLAUDE.md REVIEW.md CONCEPTS.md; do if git -C "$_root" cat-file -e "HEAD:${_gf}" 2>/dev/null; then git -C "$_root" checkout -f HEAD -- "${_gf}" >/dev/null 2>&1 || true; else git -C "$_root" rm -f --ignore-unmatch -- "${_gf}" >/dev/null 2>&1 || true; rm -f "${_root}/${_gf}"; fi; done`（即便当前 Shell 位于子目录、旧版插件已 `git add` 暂存或某文件尚未入库，均逐个精确还原至 `HEAD` 并彻底清理越界新建的根 `CONCEPTS.md`），确保新增沉淀严格只落在 `docs/solutions/**/*.md` 并随当前业务提交一起接受 `local-peer-review.sh` 密钥/质量封账与同单合入；常规 CRUD、样式文案与机械配置改动直接跳过。
-   - **单层模式**：在当前分支完成 TDD（及可选同车 `docs/solutions/` 沉淀）与 `git commit`，运行 `scripts/local-peer-review.sh r1`；若返回码 `1`（有待修项），静默提交独立增量 commit（严禁 `--amend`）后运行 `scripts/local-peer-review.sh r2`；若 `r2` 判定账单单调收敛自动解锁 `r3`（返回码仍为 `1`），**严禁停机请示人类、严禁运行 `reset`**，直接针对残余尾项补齐修复与单测、独立 commit 后运行 `scripts/local-peer-review.sh r3` 拿 `APPROVED`（退出码 `3` 直接重试 CLI；仅退出码 `42` 立即停机汇报人类）。
-   - **多层堆叠模式（`>= 2` 层）**：第 1 层运行 `gh stack init "$BASE_BRANCH"` 直接纳管当前分支，TDD 提交后按上述 `r1 -> r2 (-> r3)` 收敛闭环拿 `APPROVED`；第 2 层起运行 `gh stack add "${BASE_BRANCH}-l2"`（`l3`...），每层提交后显式指定上一层父分支运行 `scripts/local-peer-review.sh r1 <上一层分支名>`（后续增量核销跑无参 `r2` / `r3`）拿到绑定当前 `HEAD` 的 `APPROVED`。
-3. **非交互提交正式 Open PR 与绑定 Orca 看板**：
-   - **单层模式**：`git push -u origin HEAD` 并 `gh pr create` 创建正式 Open PR（严禁 `--draft`，填妥 `Declared File Bounds`——若有同车经验沉淀一并列入 `docs/solutions/`；若属脊柱契约或命中 `Gate 4b` 路径则直接附带 `--label "contract-spine"`）。
-   - **多层堆叠模式**：运行 `gh stack submit --auto --open` 一次性创建正式 Open PR 栈，通过 `gh stack view --json` 获取各层 PR 纯数字编号并用 `gh pr edit` 填妥每层 `Declared File Bounds`（涉及契约层同步加 `--add-label "contract-spine"`）。
+   - **单层模式（统一强制走 `scripts/local-peer-review.sh`，严禁手拉自由子 Agent 绕过封账熔断）**：在当前分支完成 TDD（及可选同车 `docs/solutions/` 沉淀）与 `git commit`，运行 `scripts/local-peer-review.sh r1`（非阻断 P2/P3 将自动登记至 `.git/yh-workflow/minor-ledger.md`，严禁在本单顺手修复）；若返回码 `1`（有 P0/P1 待修项），静默提交独立增量 commit（严禁 `--amend`）后运行 `scripts/local-peer-review.sh r2`；若 `r2` 判定账单单调收敛自动解锁 `r3`（返回码仍为 `1`），**严禁停机请示人类、严禁运行 `reset`**，直接针对残余尾项补齐修复与单测、独立 commit 后运行 `scripts/local-peer-review.sh r3` 拿 `APPROVED`（退出码 `3` 直接重试 CLI；仅退出码 `42`——含同类正则/安全启发式连续 2 轮触发 `ISOMORPHIC_STOP_LOSS` 止损——立即停机汇报人类切换闭式架构或划定 Defense-in-Depth 边界）。
+   - **小栈堆叠模式（`2–5` 层，硬上限 ≤ 5 层）**：第 1 层运行 `gh stack init "$BASE_BRANCH"` 直接纳管当前分支，TDD 提交后按上述 `r1 -> r2 (-> r3)` 收敛闭环拿 `APPROVED`；第 2 层起运行 `gh stack add "${BASE_BRANCH}-l2"`（最多至 `l5`），每层提交后显式指定上一层父分支运行 `scripts/local-peer-review.sh r1 <上一层分支名>`（后续增量核销跑无参 `r2` / `r3`）拿到绑定当前 `HEAD` 的 `APPROVED`。满 2–5 层即立刻进入步骤 3–4 落袋，绝不在本地继续堆叠超过 5 层。
+3. **非交互提交正式 Open PR 与绑定 Orca 看板（CI 分层零雪崩）**：
+   - **单层模式**：`git push -u origin HEAD` 并 `gh pr create` 创建正式 Open PR（严禁 `--draft`，在创建时一次性填妥 `Declared File Bounds`——若有同车经验沉淀一并列入 `docs/solutions/`——避免创建后再 `gh pr edit` 额外触发 CI；若属脊柱契约或命中 `Gate 4b` 路径则直接附带 `--label "contract-spine"`）。
+   - **小栈堆叠模式（`2–5` 层）**：运行 `gh stack submit --auto --open` 一次性创建正式 Open PR 栈，通过 `gh stack view --json` 获取各层 PR 纯数字编号并用 `gh pr edit` 填妥每层 `Declared File Bounds`（涉及契约层同步加 `--add-label "contract-spine"`）。注意：`agent-pr-gate.yml` 已内置非栈底分层放行（`base_ref != default_branch` 自动跳过 Gate 5 构建测试，仅跑秒级 Gate 0–4b），因此上层保持 **Open** 即可同时实现零重型 CI 雪崩与 `ce-babysit-pr posture:stack-land` 连续推进（无需手动转 Draft 触发 Babysitter 停机）。
    - 调用平台对应的 Orca CLI（Linux 优先 `orca-ide`，macOS 用 `orca`）执行：`<orca_bin> worktree set --worktree active --pr <底PR纯数字编号> --workspace-status in-review --json`。
-4. **双挡位绿灯自动合入主干**：
+4. **双挡位绿灯自动合入主干（P0/P1 唯一阻断，P2/P3 禁推只记账）**：
+   - **云端评审边界覆盖**：调用 `/ce-babysit-pr` 处理远端评论时严格遵循根 `AGENTS.md` / `REVIEW.md` 的落地门禁——**仅 P0/P1 允许在本地收敛修复后单次 push**；P2/P3 / nitpick 一律登记 Minor 台账（`.git/yh-workflow/minor-ledger.md` 或仓库 `[Ledger] Minor Review Backlog` Issue）并在 PR 线程回复 `Deferred to minor backlog (non-blocking P2/P3)` 后 resolve，严禁为此触发代码 push 与重跑 CI；同类正则/启发式规则严禁超过 2 轮修补。
    - 若属 `contract-spine` 公共契约（含一切命中 CI `Gate 4b` 的 `migrations/`、`schema.prisma`、`proto/`、`openapi*`、`contracts/`、Tauri `capabilities/` 及 `.contract-paths` 变更）、破坏性 DB 迁移或核心鉴权计费修改：**必须先通过 `gh pr edit --add-label "contract-spine"` 挂载契约标签**，再调用 `/ce-babysit-pr #<底PR号> posture:stack-ready mode:pipeline` 盯修至 CI 绿灯稳态后**立即停驻交人类终审拍板（单层契约 PR 亦严禁自动执行 `gh pr merge`）**。
    - 若属常规功能/修复：
      - **多层堆叠模式**：先运行 `gh stack bottom` 切回栈底分支并通过 `gh stack view --json` 读取栈编号与栈底 PR 纯数字号 `<栈底PR纯数字号>`，再调用 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`，自动盯栈底 CI 绿灯 → 执行显式指定栈底目标且不带 `#` 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（注意：Bash 中裸 `#123` 会被截断为注释导致无参合入整栈；若 `<栈底PR纯数字号>` 恰好与某 `stack` 编号相同，改用 `gh pr merge <栈底PR纯数字号> --squash` 规避 `gh-stack` 优先按栈编号解析的歧义）→ `gh stack sync --prune` 级联 Rebase 上层并重推 → 逐层循环直至整栈 `MERGED` 入主干。
@@ -15757,16 +16027,21 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 
 所有代码评审与发版多模态验图必须由**独立无状态只读评审子进程**（默认 `PEER_REVIEW_MODE=self` 同端全新无状态子进程零偏见盲审，或 `PEER_REVIEW_MODE=cross` 跨模型家族异构交叉评审 `Generator != Reviewer / Judge`；严禁 `off` 关闭评审）在只读权限下执行。忽略锁文件与自动生成物，严格执行以下封账单调收敛铁律：
 
-## 一、 阻断阈值与封账单调收敛协议（严禁多轮拉锯与移动球门）
-1. **仅限 P0 / P1 确凿缺陷阻断（禁绝吹毛求疵）**：
-   - **唯一允许打回（`CHANGES_REQUESTED`）的条件**：可复现的崩溃/空指针/越界、核心状态机或业务逻辑错误、并发竞态/死锁/事务漏回滚、鉴权绕过/注入/密钥泄露、越界修改禁改路径、**堆叠栈单层先独立合入主干会导致编译失败或现有功能损坏**、重构破坏外部可观测行为等价、或核心逻辑变更缺失自动化测试（含删改弱化既有断言、布尔/可空开关缺失反向分支测试）。
-   - **严禁打回的 P2 / P3 事项**：变量/函数命名偏好、函数拆分审美、注释措辞、假想未来扩展性、以及 Linter 已覆盖的格式细节一律**禁止**阻断。
-2. **第 1 轮一次性封账（`R1` Sealed Ledger：常规代码上限 5 条，脊柱契约深审上限 8 条）**：
+## 一、 P0–P3 严重度分级、Minor 台账与封账单调收敛协议（严禁多轮拉锯与移动球门）
+1. **P0 / P1 唯一阻断线（严禁为 P2 / P3 / nitpick 改代码或重跑 CI）**：
+   - **P0（Critical · 必拦）**：可复现崩溃/空指针/越界/数据丢失损坏、可利用鉴权绕过/注入/密钥泄露、越界修改禁改路径、**堆叠栈单层先独立合入主干会导致编译失败或现有功能损坏**。
+   - **P1（Important · 必拦）**：正常路径核心状态机或业务逻辑错误、并发竞态/死锁/事务漏回滚、重构破坏外部可观测行为等价、违反脊柱契约红线、或核心逻辑变更缺失自动化测试（含删改弱化既有断言、布尔/可空开关缺失反向分支测试）。
+   - **P2 / P3（Minor / Nit · 严禁阻断，统一记台账攒批清理）**：变量/函数命名偏好、函数拆分审美、注释措辞、假想未来扩展性、已被类型系统/错误出口/调用方兜底的防御性冗余、非热路径微优化、Linter 已覆盖的格式细节，以及显式标注为 `defense-in-depth` 非授权边界的边角料一律**禁止**阻断。本地评审统一输出至 `=== NON_BLOCKING_MINORS (P2/P3) ===` 由 `local-peer-review.sh` 自动加锁去重归档到 **Git 公共目录未跟踪持久台账 `<git-common-dir>/yh-workflow/minor-ledger.md`**（跨 Worktree 回收不丢失且与 `.wt-meta` 只读指纹完全隔离）；云端 PR Review（`ce-babysit-pr` / `ce-resolve-pr-feedback`）遵循本宪章覆盖规则：**对 P2/P3 与 nitpick 一律记入台账（`<git-common-dir>/yh-workflow/minor-ledger.md` 或仓库滚动 GitHub Issue `[Ledger] Minor Review Backlog`）、回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve，严禁为此提交 commit/push 触发重跑 CI**，攒满 15–20 条后单开 1 个 `chore/minor-cleanup` PR 集中清理。
+2. **安全 / 正则 / 启发式规则 2 轮同构架构止损（Anti-Whack-a-Mole）**：
+   - **禁止用 ad-hoc 正则或行扫描解析可执行语言（Bash/SQL/HTML/JS/Shell 路径）来充当授权边界**；
+   - 同一函数/模块连续 **2 轮**出现同构绕过或正则边角料时，`R2` 必须输出 `ESCALATION_REASON: ISOMORPHIC_STOP_LOSS` 触发 `exit 42` 并点亮 Orca 未读提醒立即终止打地鼠修补，只允许二选一：① 改用闭式机制（白名单枚举 / AST 或真实解析器 / 模板 SHA-256 校验 / OS 沙箱权限隔离 / 显式人工确认）；② 若真实安全边界已由上游权限/预览确认/可逆操作兜底，在代码注释与文档显式声明 `defense-in-depth`（非授权边界），后续同构边角料强制降级为 P2/P3 记台账。
+   - 所有 P0/P1 安全修复必须在本地定向单测 + 增量复审收敛后再单次 push，严禁在远端 PR 上修一行推一次反复重跑完整 CI。
+3. **第 1 轮一次性封账（`R1` Sealed Ledger：常规代码上限 5 条，脊柱契约深审上限 8 条）**：
    - 初审针对本层相对于父分支的净增量（`parent..HEAD`）一次性列出不超过 5 条 `[B1]..[B5]` P0/P1 阻断项（**脊柱契约深审模式上限为 8 条**：蓝图态 `[C1]..[C8]`、代码态 `[B1]..[B8]`），写明精确文件位置、触发缺陷机制与最小修复及单测标准，并在 `VERDICT` 前一行输出 `BLOCKER_COUNT: <N>`。
-3. **第 2 轮增量核销与单调收敛判别（`R2` Delta Verification & Monotonic Gate）**：
-   - 次轮复审**仅允许检视 `PRE_FIX_SHA..HEAD` 的修复增量补丁与第 1 轮封账账单**：逐项标明 `- [Bi]: RESOLVED` 或 `- [Bi]: UNRESOLVED`，并在 `VERDICT` 前输出 `UNRESOLVED_COUNT`、`NEW_REGRESSIONS` 与 `ESCALATION_REASON`（`NONE` 或 `ARCH_CONTRACT_CONFLICT`）。
-   - **严禁在第 2 轮对第 1 轮未报错的未改动代码追加新挑刺！** 若账单呈单调收敛（残余数下降，或单一条目已提交实质代码仅剩局部边界/测试收口且零新增回归）且非契约冲突，自动静默解锁 `R3` 收口（不点亮 Orca 未读提醒）；若发散、纯申诉驳回或触及公共契约冲突，立即触发退出码 `42` 熔断交人类通过 Orca **Annotate AI Diff** 30 秒拍板。
-4. **第 3 轮封账尾项终审收口（`R3` Final Sealed Tail Verification）**：
+4. **第 2 轮增量核销与单调收敛判别（`R2` Delta Verification & Monotonic Gate）**：
+   - 次轮复审**仅允许检视 `PRE_FIX_SHA..HEAD` 的修复增量补丁与第 1 轮封账账单**：逐项标明 `- [Bi]: RESOLVED` 或 `- [Bi]: UNRESOLVED`，并在 `VERDICT` 前输出 `UNRESOLVED_COUNT`、`NEW_REGRESSIONS` 与 `ESCALATION_REASON`（`NONE`、`ARCH_CONTRACT_CONFLICT` 或 `ISOMORPHIC_STOP_LOSS`）。
+   - **严禁在第 2 轮对第 1 轮未报错的未改动代码追加新挑刺！** 若账单呈单调收敛（残余数下降，或单一条目已提交实质代码仅剩局部边界/测试收口且零新增回归）且 `ESCALATION_REASON == NONE`，自动静默解锁 `R3` 收口（不点亮 Orca 未读提醒）；若发散、纯申诉驳回、触及公共契约冲突或触发 `ISOMORPHIC_STOP_LOSS`，立即触发退出码 `42` 熔断交人类通过 Orca **Annotate AI Diff** 30 秒拍板。
+5. **第 3 轮封账尾项终审收口（`R3` Final Sealed Tail Verification）**：
    - **所有在 `R2` 中已判定 `RESOLVED` 的条目永久销号免追诉，严禁翻案重审！** `R3` 仅核查 `R2` 残留尾项及收口补丁本身是否闭环；若 `R3` 仍未通过，立即触发退出码 `42` 硬熔断并点亮 Orca `--unread` 交人类拍板（人类指示继续修补时使用 `continue-sealed --human-approved` 保封账续审，避免 `reset` 重开盲审）。
 
 ## 二、 专项必查红线
@@ -15796,7 +16071,7 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 ## 一、 常规多 Workspace 并行 Feature（契约先行 + 一句话自动合入）
 1. **Step 0 脊柱契约先行（强制六维深审 + 契约黄金单测）**：多 Orca Workspace 并行开发同一特性的不同切面时，先独立提交 50–150 行 `contract-spine` PR（冻结共享接口/强类型不变量/DB 表结构 + 默认关闭的 Feature Flag + **序列化往返与缺省兼容黄金单测**），本地跑通 `scripts/local-peer-review.sh contract-r1` 六维契约深审，挂载 `--label "contract-spine"` 并走 `posture:stack-ready` 由人类终审确认后先合入主干（严禁混入普通 `feat` 栈静默合入）。
 2. **Step 1 Orca 新建 Workspace 与一句话启动**：点击 `New Workspace` 创建本地或远程 SSH 工作树，直接输入业务需求（或 `/ship-stack <需求>`），自动跑完 `local-peer-review.sh plan` 微审、双态单测自检 TDD 与 `r1/r2(/r3)` 零请示本地封账收敛。
-3. **Step 2 推云端绿灯自动合入**：单层需求直接 `gh pr create` + `/ce-babysit-pr #<PR号> mode:pipeline` 盯绿后 `gh pr merge --squash`；多层需求通过 `gh stack submit --auto --open` + `gh stack bottom` + `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline` 级联滚动入主干，在 Orca 归档 Workspace。
+3. **Step 2 小步实时推云端绿灯自动合入（单栈 ≤ 5 层，严禁攒巨栈）**：单层需求直接 `gh pr create` + `/ce-babysit-pr #<PR号> mode:pipeline` 盯绿后 `gh pr merge --squash` 立即入主干；紧耦合多层需求（`2–5` 层，推荐 `2–3` 层）每写完一小批即刻 `gh stack submit --auto --open` + `gh stack bottom` + `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline` 落袋后再基于新主干开下一批，在 Orca 归档 Workspace。落地门禁期间 P2/P3 一律记台账不推新 commit。
 
 ## 二、 Bug Fix 三级分流（Red-Test First）
 1. **四步铁律**（Superpowers `systematic-debugging`）：定位根因 → 先写红灯复现单测 → 最小修复变绿 → 零顺手重构。
@@ -15811,7 +16086,7 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 ## 一、 四波次（Wave 0–3）舰队推进流
 1. **Wave 0 · 架构蓝图与脊柱契约封账深审（严禁用 30s 微审替代）**：编写 `docs/specs/<module>/design.md` 划分 2–3 个目录互斥的子域、强类型不变量、错误/幂等模型与契约测试清单，运行 **`scripts/local-peer-review.sh contract-spec docs/specs/<module>/design.md`**（自动挂载 `docs/PROJECT_CONTEXT.md` 与存量接口上下文；有待修项则修订后跑 `contract-spec-r2` 销号拿 `SPEC_APPROVED` 印章），再交人类审定。
 2. **Wave 1 · 行走骨架、契约黄金单测与可编译 Stub 先行（200–400 行入主干）**：一次性提交目录骨架、跨子域强类型接口、DB Migration、关闭态 Feature Flag、带 `TODO(stub)` 标记的可编译 Stub 类及**序列化往返/缺省兼容黄金单测与 Migration 校验测试**；运行 **`scripts/local-peer-review.sh contract-r1`** 完成六维契约深审，挂 `--label "contract-spine"` 走 `posture:stack-ready` 由人类确认合入（`TODO(stub)` 未拔除前发版 `release-preflight.sh` 自动拦截防半截特性外泄）。
-3. **Wave 2 · 子域并行 × `/ship-stack` 后台滚动排水（推荐挂载 Orca SSH Remote Worktrees）**：每个子域新建一个 Orca Workspace，直接输入 `/ship-stack 实现 <子域名>（遵循 docs/specs/<module>/design.md）`，自动纳管当前分支、完成多层 `gh stack` 本地封账、`gh stack submit --auto --open` 与 `--pr <栈底PR号>` 看板挂载、`gh stack bottom` 切回栈底及 `posture:stack-land mode:pipeline` 绿灯级联变基合入 `main`。
+3. **Wave 2 · 子域并行 × 小波次实时入干（严禁本地攒出 15–45 层巨栈！推荐挂载 Orca SSH Remote Worktrees）**：每个子域新建一个 Orca Workspace，直接输入 `/ship-stack 实现 <子域名>（遵循 docs/specs/<module>/design.md）`，采用**流式小波次落袋**（每完成 1–3 层、硬上限 5 层即刻 `gh stack submit --auto --open` + `--pr <栈底PR号>` 看板挂载 + `posture:stack-land mode:pipeline` 滚入 `main` 后再开下一波；或对特性开关隔离的全新独立 Crate/子域在本地逐模块评审后按架构子域合并为 3–6 个里程碑 PR 挂 `allow-large-pr`，避免切成数十个串行重型 CI 碎片）。
 4. **Wave 3 · 拔桩联调与开闸**：单开联调 Workspace 替换 `TODO(stub)`、跑通 E2E 测试，最后提独立配置微单开启 Feature Flag。
 
 ## 二、 防崩盘护栏
@@ -15848,6 +16123,14 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 2. **Gate 1 · 本地无状态封账单调收敛（常规 5 条 vs 脊柱契约六维深审 8 条，自动同步 Orca 卡片）**：常规层跑 `local-peer-review.sh r1 <父分支>`，脊柱契约层跑 `contract-r1`（或触碰契约路径自动升档并强验序列化黄金单测），需修复则独立 commit（同提交绑定回归单测）后跑 `r2`；若账单单调收敛剩局部边界或单测尾项，自动静默进入封账态 `r3` 免重置收口（不误亮未读圆点，补单测与确定性修复全程零请示；CLI 限流退出码 `3` 免扣轮次）；仅在发散死锁、纯申诉驳回、契约冲突或 `r3` 满轮未过返回码 `42` 时，Orca 侧边栏点亮未读圆点，人类直接在 Orca Diff 界面用 **Annotate AI Diff** 一句话拍板（授权续修用 `continue-sealed --human-approved`，严禁 Agent 擅自调用或 `reset`）。
 3. **Gate 2 · 云端 `Gate 4b` 契约防夹带与双挡位自动排水**：严禁在 Orca `Automations` 重复开启每次 Push 的云端全量审单；契约变更由 CI `Gate 4b` 强验 `contract-spine` 标签并以 `posture:stack-ready` 停绿灯交人类拍板；常规业务变更自动排水：`>= 2` 层受管栈通过 `gh stack submit --auto --open` + `gh stack bottom` + `gh stack view --json` 核实编号后启动 `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline`，每层栈底绿灯后执行显式指定目标且**不带 `#`** 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（严禁无参调用或带 `#` 导致误合整栈；若与栈编号重号则用 `gh pr merge <栈底PR纯数字号> --squash`）+ `gh stack sync --prune` 逐层滚入 `main`；单层独立 PR 由 `/ce-babysit-pr #<PR> mode:pipeline` 盯绿后执行 `gh pr merge <PR纯数字号> --squash`。
 4. **Gate 3 · 防雪崩急停**：遇 CI 门禁红灯无法自愈或并行冲突时服务端物理拒止合入，挂起 `escalate:human` 标签通知人类。
+
+## 二、 堆叠 PR 的三级 CI 分层与防雪崩规范（并非每层都要跑全量重型 CI）
+1. **非栈底 PR 零重型 CI（无需手动切 Draft 即可兼容 `ce-babysit-pr`）**：`agent-pr-gate.yml` 已内置 `steps.shas.outputs.run_gate5` 判断——当 PR 为非栈底（`base_ref != default_branch`）或 Draft 时，仅运行秒级 `Gate 0–4b` 元数据/边界/行数门禁，自动跳过 `Gate 5` 构建测试；待底层合入后该 PR 自动成为栈底（`base_ref == default_branch`）再跑完整构建测试。因此上层保持 **Open** 状态既不会引发整栈重型 CI 雪崩，也不会触发 `ce-babysit-pr` 遇 Draft 自动停机。
+2. **项目自有重型 CI（如 `.github/workflows/ci.yml` 的全量 Rust / Playwright / Vitest）标准改造三原则**：
+   - **仅响应代码与就绪事件**：`on: pull_request: types: [opened, synchronize, reopened, ready_for_review]` + `merge_group:`（**严禁**监听 `edited` / `labeled` / `unlabeled`，防止修改 PR 描述或加标签反复重跑重型 CI 或用 `skipped` 覆盖红灯）；
+   - **栈底门控 + 路径分流**：重型测试 job 统一加 `if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft)`，并按改动目录拆分 `rust` / `frontend` / `contracts` 分流（纯后端改动跳过前端 E2E/Vitest/tsc，纯前端改动跳过后端全量编译单测，跨界契约全跑），末置单一 `ci-gate` 汇总 job；
+   - **中间层合并取消冗余 `push: main`**：`push` 触发的重型工作流配置 `concurrency: { group: ci-push-${{ github.ref }}, cancel-in-progress: true }`，连续滚栈时自动取消中间层冗余跑测，只保留最终状态跑绿；支持 GitHub Merge Queue 的仓库优先启用批量 `merge_group` 合并。
+3. **Minor 台账集中清理与 2 轮止损**：PR 落地门禁期间严禁为 P2/P3 / nitpick 提交修复或重跑 CI，统一自动加锁归档至 Git 公共目录持久台账 `<git-common-dir>/yh-workflow/minor-ledger.md`（跨 Worktree 回收保留且与 `.wt-meta` 指纹隔离，查看 `scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，攒批后单开 `chore/minor-cleanup` PR 清账；同类安全/正则启发式规则连续 2 轮同构打回即触发 `ISOMORPHIC_STOP_LOSS` 硬熔断，强制改闭式架构或声明 Defense-in-Depth 边界降级 P2 台账。
 ~~~~
 
 5. **`docs/agent-playbooks/05-release-and-versioning.md`**：
@@ -16042,6 +16325,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
@@ -16063,6 +16348,12 @@ jobs:
             MBASE="$(git merge-base "$BASE_CANDIDATE" "$PR_HEAD" 2>/dev/null || git rev-parse "$BASE_CANDIDATE")"
             echo "base=${MBASE}" >> "$GITHUB_OUTPUT"
             echo "head=${PR_HEAD}" >> "$GITHUB_OUTPUT"
+            if [[ "$BASE_REF" == "$DEFAULT_BRANCH" && "$PR_DRAFT" != "true" ]]; then
+              echo "run_gate5=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_gate5=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Stack/Draft CI 分层放行：非栈底 PR (base=${BASE_REF} != ${DEFAULT_BRANCH}) 或 Draft PR (draft=${PR_DRAFT}) 仅执行秒级 Gate 0-4b 元数据门禁，跳过 Gate 5 构建测试直至成为栈底 Ready PR。"
+            fi
           else
             if ! git cat-file -e "${MG_BASE}^{commit}" 2>/dev/null; then
               git fetch origin "$MG_BASE" --quiet 2>/dev/null || true
@@ -16072,6 +16363,7 @@ jobs:
             fi
             echo "base=${MG_BASE}" >> "$GITHUB_OUTPUT"
             echo "head=${MG_HEAD}" >> "$GITHUB_OUTPUT"
+            echo "run_gate5=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Gate 0 — Optional Release Freeze Soft Lock (Active Only When RELEASE_FREEZE_TAG Is Set)
@@ -16346,6 +16638,7 @@ jobs:
           fi
 
       - name: Gate 5 — Project Build, Lint and Automated Tests
+        if: steps.shas.outputs.run_gate5 == 'true'
         env:
           BASE_SHA: ${{ steps.shas.outputs.base }}
           HEAD_SHA: ${{ steps.shas.outputs.head }}
