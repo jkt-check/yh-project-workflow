@@ -318,10 +318,15 @@ safe_source_state_file() {
 
 ensure_safe_state_dir() {
   local sd="$1"
+  local allow_leaf="${2:-}"
   ensure_safe_state_path "$sd"
   if [[ -d "$sd" ]]; then
     local sym_hit
-    sym_hit="$(find "$sd" -type l -print -quit 2>/dev/null || true)"
+    if [[ -n "$allow_leaf" ]]; then
+      sym_hit="$(find "$sd" -type l ! -name "$allow_leaf" -print -quit 2>/dev/null || true)"
+    else
+      sym_hit="$(find "$sd" -type l -print -quit 2>/dev/null || true)"
+    fi
     if [[ -n "$sym_hit" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态目录: ${sd} (发现软链接条目: ${sym_hit})" >&2
       exit 1
@@ -334,7 +339,11 @@ FMT_STR='%s'
 BRANCH_SLUG="$(printf "$FMT_STR" "$CURRENT_BRANCH" | tr '/:@ ' '----')"
 STATE_DIR="${REPO_ROOT}/.wt-meta/peer-review/${BRANCH_SLUG}"
 SPEC_STATE_ROOT="${REPO_ROOT}/.wt-meta/peer-review/_specs"
-ensure_safe_state_dir "$STATE_DIR"
+if [[ "${1:-help}" == "status" ]]; then
+  ensure_safe_state_dir "$STATE_DIR" "plan-state.json"
+else
+  ensure_safe_state_dir "$STATE_DIR"
+fi
 ensure_safe_state_dir "$SPEC_STATE_ROOT"
 mkdir -p "$STATE_DIR"
 
@@ -1853,10 +1862,12 @@ run_peer_llm() {
   local mode host_gen raw_effort res_model res_effort eff_banner chosen_cli pre_fp post_fp
   local active_cmd="${PEER_REVIEW_CMD:-$DEFAULT_PEER_CMD}"
   local cli_rc=0 sel_rc=0
+  local run_out=""
   mode="$(resolve_peer_review_mode)"
   host_gen="$(detect_host_generator)"
   raw_effort="$(resolve_profile_raw_effort "$profile")"
   rm -f "$output_file"
+  run_out="$(mktemp "${TMPDIR:-/tmp}/lpr-run-out.XXXXXX")"
 
   if [[ -n "$active_cmd" ]] && ! is_unreplaced_initializer_placeholder "$active_cmd"; then
     if ! cmd_has_executable_tokens "$active_cmd"; then
@@ -1902,21 +1913,31 @@ run_peer_llm() {
         res_effort="$(map_effort_for_cli "$active_cmd" "$raw_effort")"
         eff_banner="$(format_effective_effort_for_banner "$active_cmd" "$res_model" "$res_effort")"
         echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${active_cmd} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
-        invoke_cli_family "$active_cmd" "$prompt_file" "$res_model" "$res_effort" 9>&- | tee "$output_file" || cli_rc=$?
+        (
+          exec 9>&-
+          invoke_cli_family "$active_cmd" "$prompt_file" "$res_model" "$res_effort"
+        ) | (
+          exec 9>&-
+          tee "$run_out"
+        ) || cli_rc=$?
       else
         echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=custom-cmd | profile=${profile} | model=${PEER_MODEL:-custom} | effort=${raw_effort}" >&2
         (
           exec 9>&-
           eval "$active_cmd"
-        ) < "$prompt_file" | tee "$output_file" || cli_rc=$?
+        ) < "$prompt_file" | (
+          exec 9>&-
+          tee "$run_out"
+        ) || cli_rc=$?
       fi
-      post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+      post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$run_out" "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
       if [[ "$pre_fp" != "$post_fp" ]]; then
-        rm -f "$output_file"
+        rm -f "$run_out" "$output_file"
         echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
         GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
         exit 42
       fi
+      mv -f "$run_out" "$output_file"
       if (( cli_rc != 0 )); then
         echo "ERROR: 评审 CLI 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
         exit 3
@@ -1934,14 +1955,21 @@ run_peer_llm() {
   eff_banner="$(format_effective_effort_for_banner "$chosen_cli" "$res_model" "$res_effort")"
   echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${chosen_cli} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
   pre_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
-  invoke_cli_family "$chosen_cli" "$prompt_file" "$res_model" "$res_effort" 9>&- | tee "$output_file" || cli_rc=$?
-  post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+  (
+    exec 9>&-
+    invoke_cli_family "$chosen_cli" "$prompt_file" "$res_model" "$res_effort"
+  ) | (
+    exec 9>&-
+    tee "$run_out"
+  ) || cli_rc=$?
+  post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$run_out" "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
   if [[ "$pre_fp" != "$post_fp" ]]; then
-    rm -f "$output_file"
+    rm -f "$run_out" "$output_file"
     echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程 (${chosen_cli}) 擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
     GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
     exit 42
   fi
+  mv -f "$run_out" "$output_file"
   if (( cli_rc != 0 )); then
     echo "ERROR: 评审 CLI (${chosen_cli}) 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
     exit 3
@@ -2933,6 +2961,11 @@ def load_plan_state(plan_path):
         calc = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if calc != sha:
             return True, None, "sha256_mismatch"
+    else:
+        if content != "" or sha != "" or app_at != "":
+            return True, None, "unexpected_nonempty_fields_for_" + st_val
+        if st_val == "PLAN_NONE" and src != "":
+            return True, None, "unexpected_source_for_PLAN_NONE"
     return True, data, None
 
 
@@ -3018,16 +3051,35 @@ elif action == "publish":
         safe_unlink(approved_path)
     safe_unlink(cand_file)
 
+elif action == "has-approved-plan":
+    exists, data, err = load_plan_state(plan_path)
+    if exists and err:
+        sys.exit(2)
+    if exists and data["status"] == "PLAN_REJECTED":
+        sys.exit(2)
+    if exists and data["status"] == "PLAN_APPROVED":
+        sys.exit(0)
+    sys.exit(1)
+
 elif action == "verify-and-render":
     prompt_out, review_mode, diff_loc_s, spec_pairs_raw, repo_root, head_sha = (
         sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
     )
     diff_loc = int(diff_loc_s)
     spec_pairs = []
+    injected_spec_chunks = []
     for ln in spec_pairs_raw.splitlines():
         if "\t" in ln:
             sp_rel, sp_sha = ln.split("\t", 1)
             if sp_rel and sp_sha:
+                full_sp = os.path.join(repo_root, sp_rel)
+                try:
+                    disk_bytes = read_regular_nofollow(full_sp, max_bytes=MAX_PLAN_BYTES)
+                    disk_text = disk_bytes.decode("utf-8")
+                except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+                    continue
+                if hashlib.sha256(disk_bytes).hexdigest() != sp_sha:
+                    continue
                 rb = subprocess.run(
                     ["git", "-C", repo_root, "cat-file", "blob", "%s:%s" % (head_sha, sp_rel)],
                     capture_output=True,
@@ -3035,6 +3087,10 @@ elif action == "verify-and-render":
                 )
                 if rb.returncode == 0 and hashlib.sha256(rb.stdout).hexdigest() == sp_sha:
                     spec_pairs.append([sp_rel, sp_sha])
+                    injected_spec_chunks.append(
+                        "\n--- 已绑定核验契约蓝图原文: %s (SHA256: %s) ---\n%s\n"
+                        % (sp_rel, sp_sha, disk_text)
+                    )
     exists, data, err = load_plan_state(plan_path)
     if exists and err:
         sys.stderr.write("ERROR: %s 已损坏、被篡改或为符号链接 (%s)，拒绝进入评审！\n" % (plan_path, err))
@@ -3042,6 +3098,12 @@ elif action == "verify-and-render":
     if exists and data["status"] == "PLAN_REJECTED":
         sys.stderr.write("ERROR: 当前分支的计划评审处于 PLAN_REJECTED 状态（来源: %s），严禁跳过计划修正直接进入代码评审！请修订计划并重新运行 scripts/local-peer-review.sh plan <plan.md> 获批后再执行 r1。\n" % data["source"])
         sys.exit(1)
+    spec_section = ""
+    if review_mode == "contract" and injected_spec_chunks:
+        spec_section = (
+            "\n=== 已绑定并核验的契约蓝图完整原文（Contract-Spec 完整验收依据，未经截断） ==="
+            + "".join(injected_spec_chunks)
+        )
     if exists and data["status"] == "PLAN_APPROVED":
         header = (
             "\n=== 已批复计划与需求指北针快照（North Star Plan-to-Diff 强制对账） ===\n"
@@ -3051,20 +3113,22 @@ elif action == "verify-and-render":
             "（且无已登记人类裁决显式缩窄范围），必须作为 P1 阻断项（CHANGES_REQUESTED）打回！\n\n"
             % (data["source"], data["revision"], data["sha256"])
         )
-        atomic_write_bytes(prompt_out, (header + data["content"] + "\n").encode("utf-8"))
+        atomic_write_bytes(prompt_out, (spec_section + header + data["content"] + "\n").encode("utf-8"))
         print("APPROVED|%d|%s|0|" % (data["revision"], data["sha256"]))
     else:
         rev = data["revision"] if exists else 0
-        atomic_write_bytes(prompt_out, b"")
         if review_mode == "contract" and len(spec_pairs) >= 1:
+            atomic_write_bytes(prompt_out, spec_section.encode("utf-8"))
             spec_b64 = base64.b64encode(json.dumps(spec_pairs, ensure_ascii=False).encode("utf-8")).decode("ascii")
             print("SPEC_EXEMPT|%d||1|%s" % (rev, spec_b64))
         elif diff_loc < 30:
+            atomic_write_bytes(prompt_out, spec_section.encode("utf-8"))
             print("LOC_EXEMPT|%d||0|" % rev)
         else:
+            atomic_write_bytes(prompt_out, b"")
             sys.stderr.write(
                 "ERROR: 当前分支非锁文件变更达 %d 行 (>= 30 行小修豁免阈值)，且缺少已批准的前置计划 (PLAN_APPROVED) "
-                "或已绑定注入的契约蓝图 (SPEC_APPROVED)！严禁跳过前置评审或用 reset 绕过需求指北针对账，"
+                "或可完整注入的已绑定契约蓝图 (SPEC_APPROVED)！严禁跳过前置评审或用 reset 绕过需求指北针对账，"
                 "请先运行 scripts/local-peer-review.sh plan <plan.md>（跨模块契约请用 contract-spec <design.md>）。\n"
                 % diff_loc
             )
@@ -3849,18 +3913,22 @@ EOF
     fi
 
     if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" || -L "${STATE_DIR}/state.env" ]]; then
-      safe_source_state_file "${STATE_DIR}/state.env"
-      if [[ "${HALTED_42:-0}" == "1" ]]; then
-        echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
+      ensure_safe_state_path "${STATE_DIR}/state.env"
+      IFS='|' read -r OLD_HALTED_42 OLD_ROUND_COUNT OLD_NEXT_CMD OLD_LAST_VERDICT OLD_PLAN_BOUND_REV OLD_PLAN_BOUND_SHA <<< "$(
+        safe_source_state_file "${STATE_DIR}/state.env"
+        printf '%s|%s|%s|%s|%s|%s' "${HALTED_42:-0}" "${ROUND_COUNT:-0}" "${NEXT_CMD:-r2}" "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"
+      )"
+      if [[ "${OLD_HALTED_42:-0}" == "1" ]]; then
+        echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${OLD_ROUND_COUNT:-2} 轮触发硬熔断（详见 ${OLD_LAST_VERDICT:-${STATE_DIR}/r2-verdict.md}）！" >&2
         echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2
         exit 42
-      elif [[ "${ROUND_COUNT:-0}" -ge 1 ]]; then
-        if plan_state_run "is-plan-rebased" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"; then
-          echo "[Info] 检测到新获批的计划版本（需求指北针已更新），正在清理旧封账会话并重新执行对齐最新计划的 R1 初审..."
+      elif [[ "${OLD_ROUND_COUNT:-0}" -ge 1 ]]; then
+        if plan_state_run "is-plan-rebased" "$STATE_DIR" "${OLD_PLAN_BOUND_REV:-0}" "${OLD_PLAN_BOUND_SHA:-}"; then
+          echo "[Info] 检测到新获批的计划版本（需求指北针已更新），正在清理旧封账会话并基于父基线 ${PARENT_REF} 重新执行对齐最新计划的 R1 初审..."
           rm -f "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
         else
           echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
-          echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${NEXT_CMD:-r2}" >&2
+          echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${OLD_NEXT_CMD:-r2}" >&2
           echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
           exit 1
         fi
@@ -3923,9 +3991,16 @@ EOF
         echo "ERROR: 当前分支计划状态异常或处于 PLAN_REJECTED，禁止签发锁文件豁免通行证！" >&2
         exit 1
       }
-      echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
-      echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
-      exit 0
+      if plan_state_run "has-approved-plan" "$STATE_DIR"; then
+        {
+          echo "（本提交相对于 ${PARENT_REF} 仅包含锁文件或过滤产物变更；因当前分支存在已批复计划与需求指北针，严禁跳过计划对账，请逐条核对计划中承诺的代码/脚本/CI 交付是否漏交！）"
+          git -c core.quotepath=false diff --stat "${MERGE_BASE}..HEAD"
+        } > "$DIFF_FILE"
+      else
+        echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
+        echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更且无待对账计划，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
+        exit 0
+      fi
     fi
 
     if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
@@ -3987,9 +4062,10 @@ EOF
           if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]]; then
             spec_live_sha="$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")"
             if [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$spec_live_sha" ]]; then
-              local_ctx_args+=("$approved_spec_rel")
               if printf '%s\n' "$BRANCH_CHANGED_FILES" | grep -Fxq "$approved_spec_rel"; then
                 BOUND_SPEC_PAIRS="${BOUND_SPEC_PAIRS}${approved_spec_rel}"$'\t'"${spec_live_sha}"$'\n'
+              else
+                local_ctx_args+=("$approved_spec_rel")
               fi
             fi
           fi
@@ -4754,7 +4830,7 @@ EOF
     ST_REV="$(select_peer_cli_candidate "$ST_MODE" "$ST_HOST" "1" "STANDARD")"
     echo "分支: ${CURRENT_BRANCH} | HEAD: ${HEAD_NOW:0:7} | 状态目录: ${STATE_DIR}"
     echo "评审配置: mode=${ST_MODE} | host=${ST_HOST} | reviewer=${ST_REV} | effort(FAST/STANDARD/DEEP)=$(resolve_profile_raw_effort FAST)/$(resolve_profile_raw_effort STANDARD)/$(resolve_profile_raw_effort DEEP)"
-    ensure_safe_state_dir "$STATE_DIR"
+    ensure_safe_state_dir "$STATE_DIR" "plan-state.json"
     ensure_safe_state_path "${STATE_DIR}/state.env"
     ensure_safe_state_path "${STATE_DIR}/APPROVED"
     ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
