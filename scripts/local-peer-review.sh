@@ -9,8 +9,9 @@ set -euo pipefail
 #   3  评审 CLI 调用异常/限流/未输出有效 VERDICT 标记（不扣减封账轮次，可直接重试）
 #   42 触发硬熔断（R2 发散/纯申诉驳回/架构契约冲突/R3 收口未过，或评审子进程违反只读红线擅自修改工作区/.wt-meta），立即停机交人类拍板
 
-CALLER_PWD="$PWD"
+CALLER_PWD="${LPR_ORIG_CALLER_PWD:-$PWD}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_SELF="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   REPO_ROOT="$(git rev-parse --show-toplevel)"
 else
@@ -73,10 +74,15 @@ safe_source_state_file() {
 
 ensure_safe_state_dir() {
   local sd="$1"
+  local allow_leaf="${2:-}"
   ensure_safe_state_path "$sd"
   if [[ -d "$sd" ]]; then
     local sym_hit
-    sym_hit="$(find "$sd" -type l -print -quit 2>/dev/null || true)"
+    if [[ -n "$allow_leaf" ]]; then
+      sym_hit="$(find "$sd" -type l ! -name "$allow_leaf" -print -quit 2>/dev/null || true)"
+    else
+      sym_hit="$(find "$sd" -type l -print -quit 2>/dev/null || true)"
+    fi
     if [[ -n "$sym_hit" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态目录: ${sd} (发现软链接条目: ${sym_hit})" >&2
       exit 1
@@ -89,7 +95,11 @@ FMT_STR='%s'
 BRANCH_SLUG="$(printf "$FMT_STR" "$CURRENT_BRANCH" | tr '/:@ ' '----')"
 STATE_DIR="${REPO_ROOT}/.wt-meta/peer-review/${BRANCH_SLUG}"
 SPEC_STATE_ROOT="${REPO_ROOT}/.wt-meta/peer-review/_specs"
-ensure_safe_state_dir "$STATE_DIR"
+if [[ "${1:-help}" == "status" ]]; then
+  ensure_safe_state_dir "$STATE_DIR" "plan-state.json"
+else
+  ensure_safe_state_dir "$STATE_DIR"
+fi
 ensure_safe_state_dir "$SPEC_STATE_ROOT"
 mkdir -p "$STATE_DIR"
 
@@ -1608,10 +1618,12 @@ run_peer_llm() {
   local mode host_gen raw_effort res_model res_effort eff_banner chosen_cli pre_fp post_fp
   local active_cmd="${PEER_REVIEW_CMD:-$DEFAULT_PEER_CMD}"
   local cli_rc=0 sel_rc=0
+  local run_out=""
   mode="$(resolve_peer_review_mode)"
   host_gen="$(detect_host_generator)"
   raw_effort="$(resolve_profile_raw_effort "$profile")"
   rm -f "$output_file"
+  run_out="$(mktemp "${TMPDIR:-/tmp}/lpr-run-out.XXXXXX")"
 
   if [[ -n "$active_cmd" ]] && ! is_unreplaced_initializer_placeholder "$active_cmd"; then
     if ! cmd_has_executable_tokens "$active_cmd"; then
@@ -1657,18 +1669,31 @@ run_peer_llm() {
         res_effort="$(map_effort_for_cli "$active_cmd" "$raw_effort")"
         eff_banner="$(format_effective_effort_for_banner "$active_cmd" "$res_model" "$res_effort")"
         echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${active_cmd} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
-        invoke_cli_family "$active_cmd" "$prompt_file" "$res_model" "$res_effort" | tee "$output_file" || cli_rc=$?
+        (
+          exec 9>&-
+          invoke_cli_family "$active_cmd" "$prompt_file" "$res_model" "$res_effort"
+        ) | (
+          exec 9>&-
+          tee "$run_out"
+        ) || cli_rc=$?
       else
         echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=custom-cmd | profile=${profile} | model=${PEER_MODEL:-custom} | effort=${raw_effort}" >&2
-        ( eval "$active_cmd" ) < "$prompt_file" | tee "$output_file" || cli_rc=$?
+        (
+          exec 9>&-
+          eval "$active_cmd"
+        ) < "$prompt_file" | (
+          exec 9>&-
+          tee "$run_out"
+        ) || cli_rc=$?
       fi
-      post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+      post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$run_out" "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
       if [[ "$pre_fp" != "$post_fp" ]]; then
-        rm -f "$output_file"
+        rm -f "$run_out" "$output_file"
         echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
         GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
         exit 42
       fi
+      mv -f "$run_out" "$output_file"
       if (( cli_rc != 0 )); then
         echo "ERROR: 评审 CLI 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
         exit 3
@@ -1686,14 +1711,21 @@ run_peer_llm() {
   eff_banner="$(format_effective_effort_for_banner "$chosen_cli" "$res_model" "$res_effort")"
   echo "[Peer Review] mode=${mode} | host=${host_gen} | reviewer=${chosen_cli} | profile=${profile} | model=${res_model:-cli-default} | effort=${eff_banner}" >&2
   pre_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
-  invoke_cli_family "$chosen_cli" "$prompt_file" "$res_model" "$res_effort" | tee "$output_file" || cli_rc=$?
-  post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
+  (
+    exec 9>&-
+    invoke_cli_family "$chosen_cli" "$prompt_file" "$res_model" "$res_effort"
+  ) | (
+    exec 9>&-
+    tee "$run_out"
+  ) || cli_rc=$?
+  post_fp="$(snapshot_worktree_fingerprint "$output_file")" || { rm -f "$run_out" "$output_file"; echo "ERROR [硬熔断 exit=42]: 工作区只读指纹采样失败！" >&2; exit 42; }
   if [[ "$pre_fp" != "$post_fp" ]]; then
-    rm -f "$output_file"
+    rm -f "$run_out" "$output_file"
     echo "ERROR [硬熔断 exit=42]: 只读评审红线违规！评审子进程 (${chosen_cli}) 擅自修改了工作区文件、未跟踪文件或评审印章，严禁自动重跑覆盖现场，请人工核查以下变更：" >&2
     GIT_CONFIG_NOSYSTEM=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false status --short >&2 || true
     exit 42
   fi
+  mv -f "$run_out" "$output_file"
   if (( cli_rc != 0 )); then
     echo "ERROR: 评审 CLI (${chosen_cli}) 进程异常退出 (exit=${cli_rc}，可能遭遇 API 限流、网络中断或登录态过期，输出见 ${output_file})。本轮不计入封账轮次，修复后可直接重跑！" >&2
     exit 3
@@ -1995,6 +2027,7 @@ is_head_approved() {
   local head_sha
   head_sha="$(git rev-parse HEAD)"
   ensure_safe_state_path "${STATE_DIR}/APPROVED"
+  plan_state_run "check-approval-allowed" "$STATE_DIR" || return 1
   [[ -f "${STATE_DIR}/APPROVED" ]] && [[ "$(cat "${STATE_DIR}/APPROVED")" == "$head_sha" ]]
 }
 
@@ -2019,7 +2052,10 @@ run_deterministic_preflight() {
   fi
   echo "[Preflight] 先跑本地确定性门禁（零 Token 消耗拦截编译/类型/单测错误）: $VERIFY_CMD"
   local pre_rc=0
-  if CI="${CI:-true}" bash -e -o pipefail -c "$VERIFY_CMD" < /dev/null; then
+  if (
+    exec 9>&-
+    CI="${CI:-true}" bash -e -o pipefail -c "$VERIFY_CMD"
+  ) < /dev/null; then
     pre_rc=0
   else
     pre_rc=$?
@@ -2504,10 +2540,557 @@ record_minor_ledger() {
   minor_ledger_run "record" "$verdict_file" "$branch_name" "$head_sha" "$round_tag"
 }
 
+acquire_branch_lock_exec() {
+  local lock_file="$1"
+  local script_self="$2"
+  local orig_pwd="$3"
+  shift 3
+  exec python3 - "$lock_file" "$script_self" "$orig_pwd" "$@" <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+lock_file, script_self, orig_pwd = sys.argv[1], sys.argv[2], sys.argv[3]
+argv = sys.argv[4:]
+lock_dir = os.path.dirname(lock_file)
+if os.path.islink(lock_file):
+    sys.stderr.write("ERROR: 拒绝使用符号链接分支锁文件: %s\n" % lock_file)
+    sys.exit(1)
+flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(lock_file, flags, 0o600)
+except OSError as exc:
+    sys.stderr.write("ERROR: 无法打开分支互斥锁 (%s): %s\n" % (lock_file, exc))
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.stderr.write("ERROR: 分支互斥锁必须为常规文件: %s\n" % lock_file)
+        sys.exit(1)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    os.close(fd)
+    sys.stderr.write("ERROR: 另一个评审或重置进程正在操作当前分支状态，请等待其完成后重试。\n")
+    sys.exit(1)
+except OSError as exc:
+    os.close(fd)
+    sys.stderr.write("ERROR: 分支互斥锁加锁失败 (%s): %s\n" % (lock_file, exc))
+    sys.exit(1)
+if fd != 9:
+    os.dup2(fd, 9)
+    os.close(fd)
+os.set_inheritable(9, True)
+env = dict(os.environ)
+env["LPR_BRANCH_LOCK_PID"] = str(os.getpid())
+env["LPR_BRANCH_LOCK_DIR"] = lock_dir
+env["LPR_ORIG_CALLER_PWD"] = orig_pwd
+os.execvpe("/bin/bash", ["/bin/bash", script_self, *argv], env)
+PY
+}
+
+plan_state_run() {
+  python3 - "$@" <<'PY'
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+
+MAX_PLAN_BYTES = 262144
+VALID_STATUSES = ("PLAN_NONE", "PLAN_APPROVED", "PLAN_REJECTED")
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def fsync_dir(dpath):
+    try:
+        dfd = os.open(dpath, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def safe_unlink(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        os.unlink(path)
+        fsync_dir(os.path.dirname(path))
+    except FileNotFoundError:
+        pass
+
+
+def atomic_write_bytes(target_path, raw_bytes):
+    try:
+        st = os.lstat(target_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError("refusing to overwrite non-regular/symlink target: %s" % target_path)
+    except FileNotFoundError:
+        pass
+    parent = os.path.dirname(target_path)
+    tmp_path = os.path.join(parent, ".plan-tmp-%d-%s" % (os.getpid(), secrets.token_hex(6)))
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+    try:
+        mv = memoryview(raw_bytes)
+        written = 0
+        while written < len(mv):
+            written += os.write(fd, mv[written:])
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        safe_unlink(tmp_path)
+        raise
+    else:
+        os.close(fd)
+    os.replace(tmp_path, target_path)
+    fsync_dir(parent)
+
+
+def atomic_write_json(target_path, payload):
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(target_path, raw)
+
+
+def read_regular_nofollow(path, max_bytes=None):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("symlink_or_non_regular")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise ValueError("too_large")
+    fd = os.open(path, os.O_RDONLY | NOFOLLOW)
+    chunks = []
+    total = 0
+    try:
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if max_bytes is not None and total > max_bytes:
+                raise ValueError("too_large")
+            chunks.append(buf)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def load_plan_state(plan_path):
+    try:
+        raw = read_regular_nofollow(plan_path, max_bytes=MAX_PLAN_BYTES * 2 + 8192)
+    except FileNotFoundError:
+        return False, None, None
+    except (OSError, ValueError) as exc:
+        return True, None, str(exc)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True, None, "invalid_json"
+    if not isinstance(data, dict):
+        return True, None, "invalid_schema"
+    rev = data.get("revision")
+    st_val = data.get("status")
+    src = data.get("source")
+    sha = data.get("sha256")
+    app_at = data.get("approved_at")
+    content = data.get("content")
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+        return True, None, "invalid_revision"
+    if st_val not in VALID_STATUSES:
+        return True, None, "invalid_status"
+    if not all(isinstance(v, str) for v in (src, sha, app_at, content)):
+        return True, None, "invalid_fields"
+    if st_val == "PLAN_APPROVED":
+        if not content:
+            return True, None, "empty_approved_content"
+        calc = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if calc != sha:
+            return True, None, "sha256_mismatch"
+    else:
+        if content != "" or sha != "" or app_at != "":
+            return True, None, "unexpected_nonempty_fields_for_" + st_val
+        if st_val == "PLAN_NONE" and src != "":
+            return True, None, "unexpected_source_for_PLAN_NONE"
+    return True, data, None
+
+
+action = sys.argv[1]
+state_dir = sys.argv[2]
+plan_path = os.path.join(state_dir, "plan-state.json")
+approved_path = os.path.join(state_dir, "APPROVED")
+
+if action == "stage":
+    in_file, cand_file = sys.argv[3], sys.argv[4]
+    try:
+        raw = read_regular_nofollow(in_file, max_bytes=MAX_PLAN_BYTES)
+    except FileNotFoundError:
+        sys.stderr.write("ERROR: 找不到计划文档: %s\n" % in_file)
+        sys.exit(1)
+    except ValueError as exc:
+        if str(exc) == "too_large":
+            sys.stderr.write("ERROR: 计划文档体积超过 %d 字节上限，请精简后再审: %s\n" % (MAX_PLAN_BYTES, in_file))
+        else:
+            sys.stderr.write("ERROR: 计划文档必须为常规非符号链接文件: %s\n" % in_file)
+        sys.exit(1)
+    except OSError as exc:
+        sys.stderr.write("ERROR: 无法读取计划文档 (%s): %s\n" % (in_file, exc))
+        sys.exit(1)
+    if not raw.strip():
+        sys.stderr.write("ERROR: 计划文档内容为空: %s\n" % in_file)
+        sys.exit(1)
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        sys.stderr.write("ERROR: 计划文档必须为有效 UTF-8 文本: %s\n" % in_file)
+        sys.exit(1)
+    atomic_write_bytes(cand_file, raw)
+    print(hashlib.sha256(raw).hexdigest())
+
+elif action == "publish":
+    verdict, source_label, cand_file = sys.argv[3], sys.argv[4], sys.argv[5]
+    exists, data, err = load_plan_state(plan_path)
+    if exists and err:
+        safe_unlink(cand_file)
+        sys.stderr.write("ERROR: %s 已损坏或为符号链接 (%s)，拒绝覆盖！请先排查或执行 reset。\n" % (plan_path, err))
+        sys.exit(1)
+    old_rev = data["revision"] if exists else 0
+    old_status = data["status"] if exists else "PLAN_NONE"
+    old_sha = data["sha256"] if exists else ""
+    try:
+        raw = read_regular_nofollow(cand_file, max_bytes=MAX_PLAN_BYTES)
+        cand_text = raw.decode("utf-8")
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        safe_unlink(cand_file)
+        sys.stderr.write("ERROR: 计划候选快照读取失败 (%s): %s\n" % (cand_file, exc))
+        sys.exit(1)
+    cand_sha = hashlib.sha256(cand_text.encode("utf-8")).hexdigest()
+    utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if verdict == "APPROVED":
+        if old_status == "PLAN_APPROVED" and old_sha == cand_sha:
+            safe_unlink(cand_file)
+            sys.exit(0)
+        safe_unlink(approved_path)
+        atomic_write_json(
+            plan_path,
+            {
+                "revision": old_rev + 1,
+                "status": "PLAN_APPROVED",
+                "source": source_label,
+                "sha256": cand_sha,
+                "approved_at": utc_now,
+                "content": cand_text,
+            },
+        )
+    else:
+        atomic_write_json(
+            plan_path,
+            {
+                "revision": old_rev + 1,
+                "status": "PLAN_REJECTED",
+                "source": source_label,
+                "sha256": "",
+                "approved_at": "",
+                "content": "",
+            },
+        )
+        safe_unlink(approved_path)
+    safe_unlink(cand_file)
+
+elif action == "has-approved-plan":
+    exists, data, err = load_plan_state(plan_path)
+    if exists and err:
+        sys.exit(2)
+    if exists and data["status"] == "PLAN_REJECTED":
+        sys.exit(2)
+    if exists and data["status"] == "PLAN_APPROVED":
+        sys.exit(0)
+    sys.exit(1)
+
+elif action == "verify-and-render":
+    prompt_out, review_mode, diff_loc_s, spec_pairs_raw, repo_root, head_sha = (
+        sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+    )
+    diff_loc = int(diff_loc_s)
+    spec_pairs = []
+    injected_spec_chunks = []
+    for ln in spec_pairs_raw.splitlines():
+        if "\t" in ln:
+            sp_rel, sp_sha = ln.split("\t", 1)
+            if sp_rel and sp_sha:
+                full_sp = os.path.join(repo_root, sp_rel)
+                try:
+                    disk_bytes = read_regular_nofollow(full_sp, max_bytes=MAX_PLAN_BYTES)
+                    disk_text = disk_bytes.decode("utf-8")
+                except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+                    continue
+                if hashlib.sha256(disk_bytes).hexdigest() != sp_sha:
+                    continue
+                rb = subprocess.run(
+                    ["git", "-C", repo_root, "cat-file", "blob", "%s:%s" % (head_sha, sp_rel)],
+                    capture_output=True,
+                    check=False,
+                )
+                if rb.returncode == 0 and hashlib.sha256(rb.stdout).hexdigest() == sp_sha:
+                    spec_pairs.append([sp_rel, sp_sha])
+                    injected_spec_chunks.append(
+                        "\n--- 已绑定核验契约蓝图原文: %s (SHA256: %s) ---\n%s\n"
+                        % (sp_rel, sp_sha, disk_text)
+                    )
+    exists, data, err = load_plan_state(plan_path)
+    if exists and err:
+        sys.stderr.write("ERROR: %s 已损坏、被篡改或为符号链接 (%s)，拒绝进入评审！\n" % (plan_path, err))
+        sys.exit(1)
+    if exists and data["status"] == "PLAN_REJECTED":
+        sys.stderr.write("ERROR: 当前分支的计划评审处于 PLAN_REJECTED 状态（来源: %s），严禁跳过计划修正直接进入代码评审！请修订计划并重新运行 scripts/local-peer-review.sh plan <plan.md> 获批后再执行 r1。\n" % data["source"])
+        sys.exit(1)
+    spec_section = ""
+    if review_mode == "contract" and injected_spec_chunks:
+        spec_section = (
+            "\n=== 已绑定并核验的契约蓝图完整原文（Contract-Spec 完整验收依据，未经截断） ==="
+            + "".join(injected_spec_chunks)
+        )
+    if exists and data["status"] == "PLAN_APPROVED":
+        header = (
+            "\n=== 已批复计划与需求指北针快照（North Star Plan-to-Diff 强制对账） ===\n"
+            "[来源: %s | Revision: %d | SHA256: %s]\n"
+            "【P1 需求指北针强制对账红线】：你必须逐条核对下方已批复计划中的每一条核心需求（指北针）与验收交付项。"
+            "凡计划承诺落为可执行代码、脚本、测试或 CI 工作流的条款，若在实际 Diff 中被静默删减、缩水、跳过或降级为纯文档建议"
+            "（且无已登记人类裁决显式缩窄范围），必须作为 P1 阻断项（CHANGES_REQUESTED）打回！\n\n"
+            % (data["source"], data["revision"], data["sha256"])
+        )
+        atomic_write_bytes(prompt_out, (spec_section + header + data["content"] + "\n").encode("utf-8"))
+        print("APPROVED|%d|%s|0|" % (data["revision"], data["sha256"]))
+    else:
+        rev = data["revision"] if exists else 0
+        if review_mode == "contract" and len(spec_pairs) >= 1:
+            atomic_write_bytes(prompt_out, spec_section.encode("utf-8"))
+            spec_b64 = base64.b64encode(json.dumps(spec_pairs, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            print("SPEC_EXEMPT|%d||1|%s" % (rev, spec_b64))
+        elif diff_loc < 30:
+            atomic_write_bytes(prompt_out, spec_section.encode("utf-8"))
+            print("LOC_EXEMPT|%d||0|" % rev)
+        else:
+            atomic_write_bytes(prompt_out, b"")
+            sys.stderr.write(
+                "ERROR: 当前分支非锁文件变更达 %d 行 (>= 30 行小修豁免阈值)，且缺少已批准的前置计划 (PLAN_APPROVED) "
+                "或可完整注入的已绑定契约蓝图 (SPEC_APPROVED)！严禁跳过前置评审或用 reset 绕过需求指北针对账，"
+                "请先运行 scripts/local-peer-review.sh plan <plan.md>（跨模块契约请用 contract-spec <design.md>）。\n"
+                % diff_loc
+            )
+            sys.exit(1)
+
+elif action == "is-plan-rebased":
+    bound_rev_s, bound_sha = sys.argv[3], sys.argv[4]
+    exists, data, err = load_plan_state(plan_path)
+    if exists and not err and data["status"] == "PLAN_APPROVED":
+        if str(data["revision"]) != str(bound_rev_s) or data["sha256"] != bound_sha:
+            sys.exit(0)
+    sys.exit(1)
+
+elif action == "verify-bound":
+    bound_rev_s, bound_sha, spec_exempt, diff_loc_s, spec_b64, repo_root, spec_root, changed_files_raw, head_sha = (
+        sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9], sys.argv[10], sys.argv[11]
+    )
+    exists, data, err = load_plan_state(plan_path)
+    if exists and err:
+        sys.stderr.write("ERROR: %s 已损坏、被篡改或为符号链接 (%s)，拒绝继续评审！\n" % (plan_path, err))
+        sys.exit(1)
+    if exists and data["status"] == "PLAN_REJECTED":
+        sys.stderr.write("ERROR: 当前分支的计划评审处于 PLAN_REJECTED 状态，禁止沿用旧会话继续收口，请先修正计划并重新获批后重跑 r1！\n")
+        sys.exit(1)
+    live_rev = data["revision"] if exists else 0
+    live_sha = data["sha256"] if (exists and data["status"] == "PLAN_APPROVED") else ""
+    if str(live_rev) != str(bound_rev_s) or live_sha != bound_sha:
+        sys.stderr.write(
+            "ERROR: 当前分支的计划状态或内容摘要自 R1 封账以来已发生变更 (bound=rev:%s/%s vs live=rev:%d/%s)，"
+            "禁止沿用旧评审会话继续收口，请重新运行 scripts/local-peer-review.sh r1 对齐最新计划！\n"
+            % (bound_rev_s, bound_sha[:12], live_rev, live_sha[:12])
+        )
+        sys.exit(1)
+    if spec_exempt == "1":
+        try:
+            pairs = json.loads(base64.b64decode(spec_b64.encode("ascii")).decode("utf-8"))
+        except Exception:
+            pairs = []
+        if not isinstance(pairs, list) or not pairs:
+            sys.stderr.write("ERROR: 契约蓝图豁免绑定元数据缺失或损坏，请重新运行 contract-r1！\n")
+            sys.exit(1)
+        changed_set = set(ln for ln in changed_files_raw.splitlines() if ln) if changed_files_raw != "SKIP" else None
+        for entry in pairs:
+            if not isinstance(entry, list) or len(entry) != 2 or not all(isinstance(x, str) and x for x in entry):
+                sys.stderr.write("ERROR: 契约蓝图豁免绑定条目非法，请重新运行 contract-r1！\n")
+                sys.exit(1)
+            sp_rel, sp_sha = entry
+            if changed_set is not None and sp_rel not in changed_set:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 已从当前分支变更中移除/删除，豁免失效！请恢复并重审契约蓝图或补审 plan 后重跑 r1。\n" % sp_rel)
+                sys.exit(1)
+            full_sp = os.path.join(repo_root, sp_rel)
+            try:
+                live_sp_bytes = read_regular_nofollow(full_sp)
+            except (FileNotFoundError, OSError, ValueError):
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 已缺失或非法，豁免失效！请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+            if hashlib.sha256(live_sp_bytes).hexdigest() != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 内容已变更，豁免失效！请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+            rb = subprocess.run(
+                ["git", "-C", repo_root, "cat-file", "blob", "%s:%s" % (head_sha, sp_rel)],
+                capture_output=True,
+                check=False,
+            )
+            if rb.returncode != 0 or hashlib.sha256(rb.stdout).hexdigest() != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 在当前提交 (%s) 中的 Git blob 与已获批内容不一致，豁免失效！请先提交已获批蓝图并重跑 contract-r1。\n" % (sp_rel, head_sha[:7]))
+                sys.exit(1)
+            slug = re.sub(r"[/:@ ]", "-", sp_rel)
+            stamp_p = os.path.join(spec_root, "spec-" + slug, "SPEC_APPROVED")
+            try:
+                stamp_val = read_regular_nofollow(stamp_p, max_bytes=256).decode("utf-8").strip()
+            except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+                stamp_val = ""
+            if stamp_val != sp_sha:
+                sys.stderr.write("ERROR: 绑定的契约蓝图 '%s' 的 SPEC_APPROVED 印章已失效，请重新执行 contract-spec 与 contract-r1。\n" % sp_rel)
+                sys.exit(1)
+    elif diff_loc_s != "SKIP" and bound_sha == "":
+        diff_loc = int(diff_loc_s)
+        if diff_loc >= 30:
+            sys.stderr.write(
+                "ERROR: 当前分支累计非锁文件变更已增长至 %d 行 (>= 30 行)，超出无计划小修豁免阈值！"
+                "请先运行 scripts/local-peer-review.sh plan <plan.md> 获批后再重跑 r1。\n" % diff_loc
+            )
+            sys.exit(1)
+
+elif action == "check-approval-allowed":
+    exists, data, err = load_plan_state(plan_path)
+    if exists and (err or data["status"] == "PLAN_REJECTED"):
+        sys.exit(1)
+    sys.exit(0)
+
+elif action == "plan-mode":
+    ledger_p = os.path.join(state_dir, "plan-r1-ledger.md")
+    exists, data, err = load_plan_state(plan_path)
+    if exists and not err and data["status"] == "PLAN_REJECTED" and os.path.isfile(ledger_p) and not os.path.islink(ledger_p):
+        print("SEALED_R2")
+    else:
+        print("FRESH_R1")
+
+elif action == "status":
+    exists, data, err = load_plan_state(plan_path)
+    if not exists:
+        sys.exit(0)
+    if err:
+        print("PLAN_STATUS=CORRUPTED_OR_TAMPERED")
+        sys.exit(0)
+    if data["status"] == "PLAN_APPROVED":
+        print("PLAN_STATUS=PLAN_APPROVED (%s | rev=%d)" % (data["source"], data["revision"]))
+    elif data["status"] == "PLAN_REJECTED":
+        print("PLAN_STATUS=PLAN_REJECTED (%s | rev=%d)" % (data["source"], data["revision"]))
+
+elif action == "reset-plan":
+    safe_unlink(approved_path)
+    exists_pre, data_pre, err_pre = load_plan_state(plan_path)
+    keep = {".branch.lock", "plan-state.json"}
+    if exists_pre and not err_pre and data_pre["status"] == "PLAN_REJECTED":
+        keep.add("plan-r1-ledger.md")
+    try:
+        entries = os.listdir(state_dir)
+    except FileNotFoundError:
+        entries = []
+    for name in entries:
+        if name in keep:
+            continue
+        p = os.path.join(state_dir, name)
+        safe_unlink(p)
+    exists, data, err = load_plan_state(plan_path)
+    if exists:
+        if err:
+            try:
+                if stat.S_ISLNK(os.lstat(plan_path).st_mode):
+                    sys.stderr.write("ERROR: 拒绝重置符号链接 %s\n" % plan_path)
+                    sys.exit(1)
+            except FileNotFoundError:
+                pass
+            safe_unlink(plan_path)
+        elif data["status"] == "PLAN_REJECTED":
+            atomic_write_json(
+                plan_path,
+                {
+                    "revision": data["revision"] + 1,
+                    "status": "PLAN_REJECTED",
+                    "source": data["source"],
+                    "sha256": "",
+                    "approved_at": "",
+                    "content": "",
+                },
+            )
+        else:
+            atomic_write_json(
+                plan_path,
+                {
+                    "revision": data["revision"] + 1,
+                    "status": "PLAN_NONE",
+                    "source": "",
+                    "sha256": "",
+                    "approved_at": "",
+                    "content": "",
+                },
+            )
+else:
+    sys.stderr.write("ERROR: unknown plan_state_run action: %s\n" % action)
+    sys.exit(1)
+PY
+}
+
+count_diff_changed_loc() {
+  local base_sha="$1"
+  local head_sha="$2"
+  git -c core.quotepath=false diff -M --numstat "$base_sha" "$head_sha" | awk -F '\t' '
+    $1 == "-" || $2 == "-" { next }
+    {
+      p = $3
+      if (p ~ / => /) {
+        if (match(p, /\{[^}]* => [^}]*\}/)) {
+          pre = substr(p, 1, RSTART - 1)
+          mid = substr(p, RSTART + 1, RLENGTH - 2)
+          suf = substr(p, RSTART + RLENGTH)
+          sub(/^.* => /, "", mid)
+          p = pre mid suf
+        } else {
+          sub(/^.* => /, "", p)
+        }
+      }
+    }
+    p ~ /(\.lockb?$|(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Package\.resolved)$|\.snap$|\.generated\.|_pb2(_grpc)?\.pyi?$|\.pb\.go$)/ { next }
+    { sum += $1 + $2 }
+    END { print sum + 0 }
+  '
+}
+
 MODE="${1:-help}"
 if [[ "$MODE" != "help" && "$MODE" != "-h" && "$MODE" != "--help" && "$MODE" != "minors" ]]; then
   validate_reviewer_settings || exit 1
 fi
+
+case "$MODE" in
+  plan|contract-spec|contract-spec-r2|contract-spec-r3|r1|contract-r1|r2|r3|continue-sealed|reset)
+    if [[ "${LPR_BRANCH_LOCK_PID:-}" != "$$" ]] || [[ "${LPR_BRANCH_LOCK_DIR:-}" != "$STATE_DIR" ]] || ! ( : >&9 ) 2>/dev/null; then
+      ensure_safe_state_dir "$STATE_DIR"
+      mkdir -p "$STATE_DIR"
+      ensure_safe_state_path "${STATE_DIR}/.branch.lock"
+      acquire_branch_lock_exec "${STATE_DIR}/.branch.lock" "$SCRIPT_SELF" "$CALLER_PWD" "$@"
+    fi
+    ;;
+esac
 
 case "$MODE" in
   plan)
@@ -2524,34 +3107,74 @@ case "$MODE" in
         exit 1
         ;;
     esac
+    PLAN_CANDIDATE="${STATE_DIR}/.plan-candidate.md"
+    rm -f "$PLAN_CANDIDATE"
+    trap 'rm -f "${STATE_DIR}/.plan-candidate.md"' EXIT
+    PLAN_CAND_SHA="$(plan_state_run "stage" "$STATE_DIR" "$PLAN_FILE" "$PLAN_CANDIDATE")"
+    PLAN_PASS_MODE="$(plan_state_run "plan-mode" "$STATE_DIR")"
     PLAN_PROMPT="${STATE_DIR}/plan-prompt.txt"
     PLAN_OUT="${STATE_DIR}/plan-review.md"
-    {
-      cat <<EOF
-你是独立无状态只读架构评审员（Fresh Stateless Read-Only Reviewer，零编码上下文偏见）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 微审），严禁讨论代码风格、命名品味或过度设计。
-仅围绕以下 3 个维度排查致命架构硬伤（最多列出 3 条，若无硬伤直接放行）：
-1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏共享契约（若触及跨模块契约/DB 表结构，必须打回要求先拆 contract-spine 走深度契约审查）？
-2. 核心异常分支、并发幂等、事务回滚或鉴权边界是否有致命遗漏？
-3. PR 切片是否满足每层核心手写逻辑 <= 250 行（新子域上限 400 行）且每层可独立编译单测、支持由底向上逐层独立合入主干？
+    PLAN_LEDGER="${STATE_DIR}/plan-r1-ledger.md"
+    if [[ "$PLAN_PASS_MODE" == "SEALED_R2" ]]; then
+      {
+        cat <<EOF
+你是独立无状态只读架构评审员（Gate 0 · Plan 第 2 轮封账核销 / Sealed Plan Delta Verification）。
+【封账免追诉与防泛化铁律 — 严禁移动球门！】
+1. 你只能核查下方《第 1 轮计划封账账单》中已列出的 [P1]..[P3] 致命硬伤是否已在修订版计划中得到明确解决，以及修订版计划是否仍完整覆盖用户需求指北针（未静默删减或降级为纯文档建议）。
+2. 严禁发明第 1 轮未提及的新假设、新边角料、非安全边界形式化证明或吹毛求疵的拆分品味！只要第 1 轮账单中的致命问题已合理解答或收口，必须直接输出 VERDICT: APPROVED。
 
 输出格式要求：
-- 若存在致命硬伤，按 [P1]..[P3] 编号给出具体修正建议，并在最后一行单独输出:
+- 仅当第 1 轮账单仍有未解决的致命硬伤时，按 [P1]..[P3] 列出残余项并在最后一行单独输出:
+VERDICT: CHANGES_REQUESTED
+- 若第 1 轮账单均已妥善解决，简述确认结论并在最后一行单独输出:
+VERDICT: APPROVED
+
+=== 第 1 轮计划封账账单 (plan-r1-ledger.md) ===
+EOF
+        cat "$PLAN_LEDGER"
+        cat <<EOF
+
+=== 修订后待核销计划文档 (${RAW_PLAN} | SHA256: ${PLAN_CAND_SHA}) ===
+EOF
+        cat "$PLAN_CANDIDATE"
+      } > "$PLAN_PROMPT"
+      echo "=== [Gate 0 · 单域 Plan 第 2 轮封账核销] 正在对照第 1 轮账单复核 ${RAW_PLAN} ==="
+    else
+      {
+        cat <<EOF
+你是独立无状态只读架构评审员（Fresh Stateless Read-Only Reviewer，零编码上下文偏见）。请用不超过 30 秒审阅下方单域常规实施计划（Plan 第 1 轮一次性封账微审），严禁讨论代码风格、命名品味、过度设计或对本地开发工具编造极端假设性并发故障。
+仅围绕以下 4 个维度排查确凿的 P0/P1 致命架构硬伤（最多列出 3 条，若无致命硬伤直接放行）：
+1. 接口契约、数据结构与调用边界是否存在明显自相矛盾或越界破坏跨模块共享契约（若触及跨模块契约/DB 表结构，才要求拆 contract-spine；单模块内部状态封装无需拆 contract-spine）？
+2. 真实高频主路径的异常分支、并发幂等、事务回滚或鉴权边界是否有确凿致命遗漏（非安全边界工具遵循防泛化门槛，勿编造极端人工边角料）？
+3. PR 切片是否合理可控（常规单层目标 <= 250 行、新子域/治理模块硬上限 <= 400 行且每层可独立编译测试逐层合入；单测与同步副本不计入核心逻辑上限）？
+4. 需求指北针对齐：若计划包含用户核心需求/验收条款，每条核心目标是否都对应明确的可执行代码、脚本、测试或 CI 落地项（严禁将承诺的代码/CI 改造静默缩水或偷换为纯文档建议）？
+
+输出格式要求：
+- 若存在确凿 P0/P1 致命硬伤，按 [P1]..[P3] 编号给出具体修正建议（后续第 2 轮将严格以此封账核销，严禁移动球门），并在最后一行单独输出:
 VERDICT: CHANGES_REQUESTED
 - 若无致命硬伤，简述确认结论，并在最后一行单独输出:
 VERDICT: APPROVED
 
-=== 待审单域计划文档 (${RAW_PLAN}) ===
+=== 待审单域计划文档 (${RAW_PLAN} | SHA256: ${PLAN_CAND_SHA}) ===
 EOF
-      cat "$PLAN_FILE"
-    } > "$PLAN_PROMPT"
-    echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
+        cat "$PLAN_CANDIDATE"
+      } > "$PLAN_PROMPT"
+      echo "=== [Gate 0 · 单域 Plan 30s 前置微审] 正在审阅 ${RAW_PLAN} ==="
+    fi
     run_peer_llm "$PLAN_PROMPT" "$PLAN_OUT" "FAST"
     VERDICT="$(require_valid_verdict "$PLAN_OUT")"
+    plan_state_run "publish" "$STATE_DIR" "$VERDICT" "${PLAN_REL:-$RAW_PLAN}" "$PLAN_CANDIDATE"
+    trap - EXIT
     if [[ "$VERDICT" == "APPROVED" ]]; then
-      echo "[Plan 微审通过] 架构与切片边界清晰，可开始第一层 TDD 编码。"
+      rm -f "$PLAN_LEDGER"
+    else
+      cp -f "$PLAN_OUT" "$PLAN_LEDGER"
+    fi
+    if [[ "$VERDICT" == "APPROVED" ]]; then
+      echo "[Plan 微审通过] 架构、切片与需求指北针已封存至 ${STATE_DIR}/plan-state.json (${PLAN_CAND_SHA:0:12})，后续 r1 将自动挂载强制对账。"
       exit 0
     else
-      echo "[Plan 微审需修正] 请在写业务代码前按 ${PLAN_OUT} 修正计划（最多再微调 1 次，严禁反复拉锯）。" >&2
+      echo "[Plan 微审需修正] 已记录 PLAN_REJECTED 并撤销旧审批通行证，请在写业务代码前按 ${PLAN_OUT} 修正计划并重新获批。" >&2
       exit 1
     fi
     ;;
@@ -3046,16 +3669,32 @@ EOF
     fi
 
     if [[ ! -f "${STATE_DIR}/APPROVED" ]] && [[ -f "${STATE_DIR}/state.env" || -L "${STATE_DIR}/state.env" ]]; then
-      safe_source_state_file "${STATE_DIR}/state.env"
-      if [[ "${HALTED_42:-0}" == "1" ]]; then
-        echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${ROUND_COUNT:-2} 轮触发硬熔断（详见 ${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}）！" >&2
+      ensure_safe_state_path "${STATE_DIR}/state.env"
+      OLD_STATE_SNAPSHOT=""
+      OLD_STATE_RC=0
+      OLD_STATE_SNAPSHOT="$(
+        safe_source_state_file "${STATE_DIR}/state.env" || exit 1
+        printf '%s|%s|%s|%s|%s|%s' "${HALTED_42:-0}" "${ROUND_COUNT:-0}" "${NEXT_CMD:-r2}" "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"
+      )" || OLD_STATE_RC=$?
+      if (( OLD_STATE_RC != 0 )) || [[ -z "$OLD_STATE_SNAPSHOT" ]]; then
+        echo "ERROR: 读取旧封账会话状态失败（${STATE_DIR}/state.env 损坏或包含非法内容），拒绝重启 R1 以防覆盖原封账账单或绕过熔断！" >&2
+        exit 1
+      fi
+      IFS='|' read -r OLD_HALTED_42 OLD_ROUND_COUNT OLD_NEXT_CMD OLD_LAST_VERDICT OLD_PLAN_BOUND_REV OLD_PLAN_BOUND_SHA <<< "$OLD_STATE_SNAPSHOT"
+      if [[ "${OLD_HALTED_42:-0}" == "1" ]]; then
+        echo "ERROR [封账评审硬熔断已激活]: 当前分支已在第 ${OLD_ROUND_COUNT:-2} 轮触发硬熔断（详见 ${OLD_LAST_VERDICT:-${STATE_DIR}/r2-verdict.md}）！" >&2
         echo "严禁重跑 r1 绕过封账熔断！请立即停机交人类开发者拍板（人类授权继续修补执行 continue-sealed --human-approved，推翻重做才执行 reset）。" >&2
         exit 42
-      elif [[ "${ROUND_COUNT:-0}" -ge 1 ]]; then
-        echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
-        echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${NEXT_CMD:-r2}" >&2
-        echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
-        exit 1
+      elif [[ "${OLD_ROUND_COUNT:-0}" -ge 1 ]]; then
+        if plan_state_run "is-plan-rebased" "$STATE_DIR" "${OLD_PLAN_BOUND_REV:-0}" "${OLD_PLAN_BOUND_SHA:-}"; then
+          echo "[Info] 检测到新获批的计划版本（需求指北针已更新），正在清理旧封账会话并基于父基线 ${PARENT_REF} 重新执行对齐最新计划的 R1 初审..."
+          rm -f "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
+        else
+          echo "ERROR: 当前分支已完成第 1 轮封账初审（账单已冻结于 ${STATE_DIR}/r1-ledger.md）！" >&2
+          echo "为防止评审员移动球门，修复后请直接运行增量核销: scripts/local-peer-review.sh ${OLD_NEXT_CMD:-r2}" >&2
+          echo "（严禁擅自执行 reset 摧毁封账保护；仅在架构推翻重做且获人类确认时才执行 reset）" >&2
+          exit 1
+        fi
       fi
     fi
 
@@ -3111,9 +3750,20 @@ EOF
     fi
 
     if [[ ! -s "$DIFF_FILE" ]]; then
-      echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
-      echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
-      exit 0
+      plan_state_run "check-approval-allowed" "$STATE_DIR" || {
+        echo "ERROR: 当前分支计划状态异常或处于 PLAN_REJECTED，禁止签发锁文件豁免通行证！" >&2
+        exit 1
+      }
+      if plan_state_run "has-approved-plan" "$STATE_DIR"; then
+        {
+          echo "（本提交相对于 ${PARENT_REF} 仅包含锁文件或过滤产物变更；因当前分支存在已批复计划与需求指北针，严禁跳过计划对账，请逐条核对计划中承诺的代码/脚本/CI 交付是否漏交！）"
+          git -c core.quotepath=false diff --stat "${MERGE_BASE}..HEAD"
+        } > "$DIFF_FILE"
+      else
+        echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
+        echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更且无待对账计划，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
+        exit 0
+      fi
     fi
 
     if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
@@ -3156,6 +3806,8 @@ EOF
 EOF
       [[ -f "${REPO_ROOT}/REVIEW.md" ]] && cat "${REPO_ROOT}/REVIEW.md"
     } > "$R1_PROMPT"
+    BOUND_SPEC_PAIRS=""
+    BRANCH_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "HEAD")"
     if [[ "$REVIEW_MODE" == "contract" ]]; then
       printf '\n=== 契约深审关联仓库上下文、已批复蓝图与完整契约文件快照 ===\n' >> "$R1_PROMPT"
       local_ctx_args=()
@@ -3170,8 +3822,15 @@ EOF
             safe_source_state_file "$senv" 2>/dev/null || true
             printf '%s' "${SPEC_REL_PATH:-}"
           )"
-          if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]] && [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")" ]]; then
-            local_ctx_args+=("$approved_spec_rel")
+          if [[ -n "$approved_spec_rel" ]] && [[ -f "${REPO_ROOT}/${approved_spec_rel}" ]]; then
+            spec_live_sha="$(file_sha256 "${REPO_ROOT}/${approved_spec_rel}")"
+            if [[ "$(cat "${sdir}/SPEC_APPROVED")" == "$spec_live_sha" ]]; then
+              if printf '%s\n' "$BRANCH_CHANGED_FILES" | grep -Fxq "$approved_spec_rel"; then
+                BOUND_SPEC_PAIRS="${BOUND_SPEC_PAIRS}${approved_spec_rel}"$'\t'"${spec_live_sha}"$'\n'
+              else
+                local_ctx_args+=("$approved_spec_rel")
+              fi
+            fi
           fi
         fi
       done
@@ -3191,9 +3850,18 @@ EOF
         }'; then
           local_ctx_args+=("$cfile")
         fi
-      done < <(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "HEAD")
+      done <<< "$BRANCH_CHANGED_FILES"
       append_safe_repo_context_files "$R1_PROMPT" "" "${local_ctx_args[@]+"${local_ctx_args[@]}"}"
     fi
+    DIFF_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$PRE_FIX_SHA")"
+    PLAN_INJECT_FILE="${STATE_DIR}/.plan-inject.tmp"
+    rm -f "$PLAN_INJECT_FILE"
+    PLAN_GATE_INFO="$(plan_state_run "verify-and-render" "$STATE_DIR" "$PLAN_INJECT_FILE" "$REVIEW_MODE" "$DIFF_CHANGED_LOC" "$BOUND_SPEC_PAIRS" "$REPO_ROOT" "$PRE_FIX_SHA")"
+    IFS='|' read -r PLAN_GATE_MODE PLAN_BOUND_REV PLAN_BOUND_SHA PLAN_SPEC_EXEMPT PLAN_BOUND_SPEC_B64 <<< "$PLAN_GATE_INFO"
+    if [[ -s "$PLAN_INJECT_FILE" ]]; then
+      cat "$PLAN_INJECT_FILE" >> "$R1_PROMPT"
+    fi
+    rm -f "$PLAN_INJECT_FILE"
     {
       cat <<EOF
 
@@ -3243,6 +3911,10 @@ EOF
       printf 'HALTED_42=0\n'
       printf 'NEXT_CMD=%q\n' "$NEXT_CMD_VAL"
       printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-0}"
+      printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+      printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+      printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
       printf 'R1_VERDICT=%q\n' "$VERDICT"
     } > "${STATE_DIR}/state.env"
 
@@ -3307,6 +3979,9 @@ EOF
       exit 1
     fi
 
+    CUM_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$CURRENT_SHA")"
+    CUR_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "$CURRENT_SHA")"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "$CUR_CHANGED_FILES" "$CURRENT_SHA"
     run_deterministic_preflight
     check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
 
@@ -3384,6 +4059,10 @@ EOF
         printf 'NEXT_CMD=%q\n' "DONE"
         printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
         printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+        printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+        printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R2_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
@@ -3432,6 +4111,10 @@ EOF
           printf 'NEXT_CMD=%q\n' "r3"
           printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
           printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+          printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+          printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+          printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
           printf 'R2_VERDICT=%q\n' "$VERDICT"
         } > "${STATE_DIR}/state.env"
         echo "[R2 单调收敛 · 自动解锁 R3 封账收口] 阻断项已收敛至剩余 ${UNRESOLVED_CNT} 项（新增回归 ${NEW_REG_CNT} 项，详见 ${R2_OUT}）。" >&2
@@ -3457,6 +4140,10 @@ EOF
           printf 'NEXT_CMD=%q\n' "HALTED"
           printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
           printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+          printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+          printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+          printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
           printf 'R2_VERDICT=%q\n' "$VERDICT"
         } > "${STATE_DIR}/state.env"
         echo "ERROR [R2 非收敛硬熔断触发]: ${HALT_REASON}（详见 ${R2_OUT}）！" >&2
@@ -3522,6 +4209,9 @@ EOF
       exit 1
     fi
 
+    CUM_CHANGED_LOC="$(count_diff_changed_loc "$MERGE_BASE" "$CURRENT_SHA")"
+    CUR_CHANGED_FILES="$(git -c core.quotepath=false diff --diff-filter=ACMRT --no-renames --name-only "$MERGE_BASE" "$CURRENT_SHA")"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "$CUM_CHANGED_LOC" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "$CUR_CHANGED_FILES" "$CURRENT_SHA"
     run_deterministic_preflight
     check_diff_hygiene_and_secrets "$MERGE_BASE" "$CURRENT_SHA"
     NEXT_ROUND=$(( ROUND_COUNT + 1 ))
@@ -3621,6 +4311,10 @@ EOF
         printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
         printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
         printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+        printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+        printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R3_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       echo "$CURRENT_SHA" > "${STATE_DIR}/APPROVED"
@@ -3651,6 +4345,10 @@ EOF
         printf 'R1_VERDICT=%q\n' "$R1_VERDICT"
         printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
         printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-${SAVED_ALLOW_GOV:-0}}"
+        printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+        printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+        printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
         printf 'R3_VERDICT=%q\n' "$VERDICT"
       } > "${STATE_DIR}/state.env"
       echo "ERROR [封账收口硬熔断触发]: 第 ${NEXT_ROUND} 轮封账收口仍未通过（详见 ${R3_OUT}）！" >&2
@@ -3816,6 +4514,17 @@ EOF
       exit 1
     fi
     safe_source_state_file "${STATE_DIR}/state.env"
+    if [[ "${HALTED_42:-0}" == "1" ]] && plan_state_run "is-plan-rebased" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}"; then
+      if (( CS_HAS_DECISION == 1 )); then
+        echo "ERROR: 当前分支计划已换版，解除熔断将按新批准计划重启 R1（无需 --decision，请直接执行 continue-sealed --human-approved 后跑 r1）。" >&2
+        exit 1
+      fi
+      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
+      echo "[人类授权按新计划重启 R1] 已解除硬熔断并保留新批准的计划状态，请直接运行: scripts/local-peer-review.sh r1"
+      exit 0
+    fi
+    CS_HEAD_SHA="$(git rev-parse HEAD)"
+    plan_state_run "verify-bound" "$STATE_DIR" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${PLAN_SPEC_EXEMPT:-0}" "SKIP" "${PLAN_BOUND_SPEC_B64:-}" "$REPO_ROOT" "$SPEC_STATE_ROOT" "SKIP" "$CS_HEAD_SHA"
     if is_head_approved; then
       if (( CS_HAS_DECISION == 1 )); then
         echo "ERROR: 当前 HEAD 已持有有效 APPROVED 通行证，拒绝静默丢弃 --decision。" >&2
@@ -3865,6 +4574,10 @@ EOF
       printf 'MAX_ROUNDS=%d\n' "$NEW_MAX"
       printf 'HALTED_42=0\n'
       printf 'SAVED_ALLOW_GOV=%q\n' "${SAVED_ALLOW_GOV:-0}"
+      printf 'PLAN_BOUND_REV=%q\n' "${PLAN_BOUND_REV:-0}"
+      printf 'PLAN_BOUND_SHA=%q\n' "${PLAN_BOUND_SHA:-}"
+      printf 'PLAN_SPEC_EXEMPT=%q\n' "${PLAN_SPEC_EXEMPT:-0}"
+      printf 'PLAN_BOUND_SPEC_B64=%q\n' "${PLAN_BOUND_SPEC_B64:-}"
       printf 'NEXT_CMD=%q\n' "r3"
       printf 'R1_VERDICT=%q\n' "${R1_VERDICT:-CHANGES_REQUESTED}"
       printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
@@ -3880,7 +4593,7 @@ EOF
     ST_REV="$(select_peer_cli_candidate "$ST_MODE" "$ST_HOST" "1" "STANDARD")"
     echo "分支: ${CURRENT_BRANCH} | HEAD: ${HEAD_NOW:0:7} | 状态目录: ${STATE_DIR}"
     echo "评审配置: mode=${ST_MODE} | host=${ST_HOST} | reviewer=${ST_REV} | effort(FAST/STANDARD/DEEP)=$(resolve_profile_raw_effort FAST)/$(resolve_profile_raw_effort STANDARD)/$(resolve_profile_raw_effort DEEP)"
-    ensure_safe_state_dir "$STATE_DIR"
+    ensure_safe_state_dir "$STATE_DIR" "plan-state.json"
     ensure_safe_state_path "${STATE_DIR}/state.env"
     ensure_safe_state_path "${STATE_DIR}/APPROVED"
     ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
@@ -3897,9 +4610,12 @@ EOF
         echo "HUMAN_DECISIONS=UNREGISTERED_OR_TAMPERED"
       fi
     fi
+    plan_state_run "status" "$STATE_DIR"
     if [[ -f "${STATE_DIR}/APPROVED" ]]; then
       APP_SHA="$(cat "${STATE_DIR}/APPROVED")"
-      if [[ "$APP_SHA" == "$HEAD_NOW" ]]; then
+      if ! plan_state_run "check-approval-allowed" "$STATE_DIR"; then
+        echo "APPROVAL_STATUS=INVALIDATED_BY_PLAN_STATE (计划状态已驳回或异常，旧通行证无效)"
+      elif [[ "$APP_SHA" == "$HEAD_NOW" ]]; then
         echo "APPROVAL_STATUS=VALID (${APP_SHA:0:7})"
       else
         echo "APPROVAL_STATUS=STALE (获批快照 ${APP_SHA:0:7} != 当前 HEAD ${HEAD_NOW:0:7}，需重跑 r1)"
@@ -3947,8 +4663,9 @@ EOF
     ensure_safe_state_dir "$STATE_DIR"
     ensure_safe_state_dir "$SPEC_STATE_ROOT"
     if [[ "${2:-}" == "--all" ]]; then
-      rm -rf "$STATE_DIR" "$SPEC_STATE_ROOT"
-      echo "已重置分支 ${CURRENT_BRANCH} 及当前 Worktree 全部契约蓝图的本地封账评审状态。"
+      plan_state_run "reset-plan" "$STATE_DIR"
+      rm -rf "$SPEC_STATE_ROOT"
+      echo "已重置分支 ${CURRENT_BRANCH} 及当前 Worktree 全部契约蓝图的本地封账评审状态（已拒绝的 PLAN_REJECTED 仍保留至新计划获批）。"
     elif [[ -n "${2:-}" ]]; then
       NORM_RESET_ARG="${2#./}"
       NORM_RESET_ARG="${NORM_RESET_ARG#/}"
@@ -3964,8 +4681,8 @@ EOF
         exit 1
       fi
     else
-      rm -rf "$STATE_DIR"
-      echo "已重置分支 ${CURRENT_BRANCH} 的本地代码封账评审状态（如需重置契约蓝图请传 reset <spec.md> 或 reset --all）。"
+      plan_state_run "reset-plan" "$STATE_DIR"
+      echo "已重置分支 ${CURRENT_BRANCH} 的本地代码封账评审状态（已拒绝的 PLAN_REJECTED 仍保留至新计划获批；如需重置契约蓝图请传 reset <spec.md> 或 reset --all）。"
     fi
     ;;
 
