@@ -104,7 +104,8 @@ python3 scripts/yh-wf.py configure-reviewer \
 - **P0/P1 唯一阻断 + 零 CI Minor 台账 + 2 轮同构止损**：
   - 本地 `local-peer-review.sh` 与云端 `ce-babysit-pr` / `ce-resolve-pr-feedback` 统一只允许 **P0 / P1** 阻断并触发代码 push；
   - 所有 **P2 / P3 / nitpick** 自动加锁去重归档至 Git 公共目录未跟踪持久台账 `<git-common-dir>/yh-workflow/minor-ledger.md`（跨 Worktree 回收保留且与 `.wt-meta` 只读指纹隔离，查看：`scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，严禁在 PR 落地期触发重跑 CI，攒批后单开 `chore/minor-cleanup` PR 统一清账；
-  - 同一模块或正则/启发式安全规则连续 2 轮同构打回时，`r2` 直接触发 `ESCALATION_REASON: ISOMORPHIC_STOP_LOSS`（`exit 42`）终止打地鼠，强制改用闭式机制或声明 Defense-in-Depth 非安全边界降级 P2 台账。
+  - 同一模块或正则/启发式安全规则连续 2 轮同构打回时，`r2` 直接触发 `ESCALATION_REASON: ISOMORPHIC_STOP_LOSS`（`exit 42`）终止打地鼠，强制改用闭式机制或声明 Defense-in-Depth 非安全边界降级 P2 台账；同时明确**非安全边界防泛化 P1 门槛**（非安全便利工具/脚手架/热升级器具备主流完备性与异常无损兜底时，极罕见人工合成语法边角料严禁判 P1 阻断）；
+  - 熔断后人类拍板收窄范围或降级 P2 时支持 `scripts/local-peer-review.sh continue-sealed --human-approved --decision "<人类裁决>"`（或 `--decision-file <path>`），自动持久化至 `human-decisions.md` 并高优先级注入后续无状态 `r3` / `contract-spec-r3` 评审 Prompt（支持同 `HEAD` 直接复审，无需空提交）。
 - **堆叠 PR 三级 CI 分层（免切 Draft 防雪崩）**：`agent-pr-gate.yml` 通过 `steps.shas.outputs.run_gate5` 对非栈底 PR（`base_ref != default_branch`）与 Draft PR 仅跑秒级 `Gate 0–4b` 元数据门禁、自动跳过重型 `Gate 5`，保持上层 Open 状态即可与 `ce-babysit-pr posture:stack-land` 原生联动；`docs/agent-playbooks/04-pr-governance-and-rework.md` 同时内置重型 `ci.yml` 的路径分流与 `push: main` 去重取消规范。
 - **源码仓自身可显式 Dogfooding**：`yh-wf.py inspect` 自动上报 `is_source_repository`，默认 `apply` 防误操作拒止；传入 `--allow-self-dogfood` 后可在 `yh-project-workflow` 自身部署全套治理脚本、CI 门禁与评审宪章（自动跳过与根目录 `skills/` 冲突的 `.agents/skills/` 和 `.claude/commands/`）。
 
