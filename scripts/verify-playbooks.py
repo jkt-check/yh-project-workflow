@@ -3239,6 +3239,18 @@ def verify_compiler_e2e() -> None:
                 False,
             ),
             (
+                "flow-step-apostrophe-with-setup-upload",
+                "      - name: Setup Node\n"
+                "        run: npm ci\n"
+                "      - {name: Gate 5 — Verify today's build, run: ./ci/integration.sh}\n"
+                "      - name: Upload reports\n"
+                "        uses: actions/upload-artifact@v4\n"
+                "        with: {name: Gate 4b report, path: reports/}\n",
+                "steps.shas.outputs.run_gate5 == 'true'",
+                ["npm ci", "./ci/integration.sh", "with: {name: Gate 4b report, path: reports/}"],
+                False,
+            ),
+            (
                 "post-upload-flow-with-gate4b",
                 "      - name: Setup Node\n"
                 "        run: npm ci\n"
@@ -3329,38 +3341,60 @@ def verify_compiler_e2e() -> None:
                     r_al2 = subprocess.run([actionlint_bin, "-shellcheck=", "-pyflakes=", str(b1_wf_p)], text=True, capture_output=True)
                     check(r_al2.returncode == 0, f"[B1] actionlint failed after --gate5-cmd: {r_al2.stdout} {r_al2.stderr}")
 
-        # Verify no-PyYAML minimal-host fallback rejects `? if`, multiline `name:`, and flow-style Gate 5 without overwriting or duplicating `if:`,
-        # and does NOT misclassify nested `with: {name: Gate 4b ...}` or `run: |` JSON `"name":"Gate 4b"` as top-level governance gates
+        # Verify no-PyYAML minimal-host fallback:
+        # (a) with Ruby Psych AST: handles flow-style Gate 5 (incl. unquoted apostrophe), nested `with: {name: Gate 4b ...}`, and `run: |` JSON;
+        # (b) with NEITHER PyYAML nor Ruby: fail-closed preserves existing workflow verbatim with warning instead of silently overwriting custom steps!
         r_nop = subprocess.run(
             [
                 sys.executable,
                 "-c",
                 (
-                    "import importlib.util, sys; sys.modules['yaml'] = None; "
-                    f"sp = importlib.util.spec_from_file_location('yhwf_np', {str(YH_WF)!r}); "
-                    "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
-                    "q = '      - name: Gate 5 — Q\\n        ? if\\n        : always()\\n        run: echo ok\\n'; "
-                    "ml = '      - name: Gate 5 — Multi\\n          Line 2\\n        run: echo ok\\n'; "
-                    "fl = '      - {name: Gate 5 — FlowIf, if: always(), run: echo flow}\\n'; "
-                    "can = '      - name: Gate 5 — Can\\n        run: echo ok\\n'; "
-                    "up = '      - name: Upload reports\\n        uses: actions/upload-artifact@v4\\n        with: {name: Gate 4b report, path: reports/}\\n'; "
-                    "pub = '      - name: Publish results\\n        run: |\\n          echo \\'{\"name\":\"Gate 4b\",\"status\":\"done\"}\\'\\n'; "
-                    "fl_up = '      - {name: Upload reports, uses: actions/upload-artifact@v4, with: {name: Gate 4b report, path: reports/}}\\n'; "
-                    "assert m._step_has_gate_name(fl, r'^Gate 5\\b'); "
-                    "assert not m._step_has_gate_name(up, r'^Gate (?:0|1|2|3|4|4b)\\b'); "
-                    "assert not m._step_has_gate_name(pub, r'^Gate (?:0|1|2|3|4|4b)\\b'); "
-                    "assert not m._step_has_gate_name(fl_up, r'^Gate (?:0|1|2|3|4|4b)\\b'); "
-                    "assert m._ensure_gate5_stack_guard(q) == (q, True); "
-                    "assert m._ensure_gate5_stack_guard(ml) == (ml, True); "
-                    "assert m._ensure_gate5_stack_guard(fl) == (fl, True); "
-                    "wf = 'jobs:\\n  governance-and-verify:\\n    steps:\\n      - name: Gate 4b — C\\n        run: echo g4b\\n' + fl; "
-                    "parts = m._split_gate5_tail_parts(wf); "
-                    "assert parts is not None and 'echo flow' in parts[1]; "
-                    "wf2 = 'jobs:\\n  governance-and-verify:\\n    steps:\\n      - name: Gate 4b — C\\n        run: echo g4b\\n      - name: Setup Node\\n        run: npm ci\\n      - name: Gate 5 — Int\\n        run: ./ci/integration.sh\\n' + up + pub + fl_up; "
-                    "parts2 = m._split_gate5_tail_parts(wf2); "
-                    "assert parts2 is not None and 'npm ci' in parts2[0] and './ci/integration.sh' in parts2[1] and 'Gate 4b report' in parts2[2] and 'Publish results' in parts2[2]; "
-                    "o, sk = m._ensure_gate5_stack_guard(can); "
-                    "assert not sk and \"        if: steps.shas.outputs.run_gate5 == 'true'\\n\" in o"
+                    "import importlib.util, json, pathlib, re, shutil, subprocess, sys, tempfile\n"
+                    "sys.modules['yaml'] = None\n"
+                    f"sp = importlib.util.spec_from_file_location('yhwf_np', {str(YH_WF)!r})\n"
+                    "m = importlib.util.module_from_spec(sp)\n"
+                    "sp.loader.exec_module(m)\n"
+                    "q = '      - name: Gate 5 — Q\\n        ? if\\n        : always()\\n        run: echo ok\\n'\n"
+                    "ml = '      - name: Gate 5 — Multi\\n          Line 2\\n        run: echo ok\\n'\n"
+                    "fl = '      - {name: Gate 5 — FlowIf, if: always(), run: echo flow}\\n'\n"
+                    "fl_ap = \"      - {name: Gate 5 — Verify today's build, run: ./ci/integration.sh}\\n\"\n"
+                    "can = '      - name: Gate 5 — Can\\n        run: echo ok\\n'\n"
+                    "up = '      - name: Upload reports\\n        uses: actions/upload-artifact@v4\\n        with: {name: Gate 4b report, path: reports/}\\n'\n"
+                    "pub = '      - name: Publish results\\n        run: |\\n          echo \\'{\"name\":\"Gate 4b\",\"status\":\"done\"}\\'\\n'\n"
+                    "fl_up = '      - {name: Upload reports, uses: actions/upload-artifact@v4, with: {name: Gate 4b report, path: reports/}}\\n'\n"
+                    "if shutil.which('ruby'):\n"
+                    "    assert m._step_has_gate_name(fl, r'^Gate 5\\b')\n"
+                    "    assert m._step_has_gate_name(fl_ap, r'^Gate 5\\b')\n"
+                    "    assert not m._step_has_gate_name(up, r'^Gate (?:0|1|2|3|4|4b)\\b')\n"
+                    "    assert not m._step_has_gate_name(pub, r'^Gate (?:0|1|2|3|4|4b)\\b')\n"
+                    "    assert not m._step_has_gate_name(fl_up, r'^Gate (?:0|1|2|3|4|4b)\\b')\n"
+                    "    wf = 'jobs:\\n  governance-and-verify:\\n    steps:\\n      - name: Gate 4b — C\\n        run: echo g4b\\n      - name: Setup Node\\n        run: npm ci\\n' + fl_ap + up\n"
+                    "    parts, amb = m._split_gate5_tail_parts_checked(wf)\n"
+                    "    assert not amb and parts is not None and 'npm ci' in parts[0] and './ci/integration.sh' in parts[1] and 'Gate 4b report' in parts[2]\n"
+                    "assert m._ensure_gate5_stack_guard(q) == (q, True)\n"
+                    "assert m._ensure_gate5_stack_guard(ml) == (ml, True)\n"
+                    "assert m._ensure_gate5_stack_guard(fl) == (fl, True)\n"
+                    "o, sk = m._ensure_gate5_stack_guard(can)\n"
+                    "assert not sk and \"        if: steps.shas.outputs.run_gate5 == 'true'\\n\" in o\n"
+                    "# Simulate neither PyYAML nor Ruby -> must fail-closed preserve entire workflow verbatim with warning!\n"
+                    "orig_which = m.shutil.which\n"
+                    "m.shutil.which = lambda cmd, *a, **kw: None if cmd == 'ruby' else orig_which(cmd, *a, **kw)\n"
+                    "try:\n"
+                    "    assert m._step_gate_name_status(fl_ap, r'^Gate 5\\b') is None\n"
+                    "    with tempfile.TemporaryDirectory() as td:\n"
+                    "        rp = pathlib.Path(td) / 'no-parser'\n"
+                    "        rp.mkdir()\n"
+                    "        subprocess.run(['git', 'init', '-b', 'main'], cwd=str(rp), check=True, capture_output=True)\n"
+                    "        m.apply_playbook(m.build_parser().parse_args(['apply', '--target', str(rp), '--owner', 'acme', '--verify-cmd', 'echo ok', '--release-build-cmd', 'echo ok']))\n"
+                    "        wfp = rp / '.github' / 'workflows' / 'agent-pr-gate.yml'\n"
+                    "        custom_tail = '      - name: Setup Node\\n        run: npm ci\\n' + fl_ap + up\n"
+                    "        orig_wf = re.sub(r'      - name: Gate 5 —.*\\Z', lambda _: custom_tail, wfp.read_text('utf-8'), flags=re.S)\n"
+                    "        wfp.write_text(orig_wf, encoding='utf-8')\n"
+                    "        res = m.apply_playbook(m.build_parser().parse_args(['apply', '--target', str(rp), '--owner', 'acme']))\n"
+                    "        assert wfp.read_text('utf-8') == orig_wf, 'Fail-closed preservation violated without PyYAML or Ruby!'\n"
+                    "        assert any('preserved verbatim' in w for w in res.get('warnings', [])), f'Missing warning: {res}'\n"
+                    "finally:\n"
+                    "    m.shutil.which = orig_which\n"
                 ),
             ],
             text=True,
