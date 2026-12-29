@@ -53,7 +53,16 @@ def sync_skill_bundle() -> None:
     (scr_dir / YH_WF.name).chmod(0o755)
     if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
         r_sd = subprocess.run(
-            [sys.executable, str(YH_WF), "apply", "--target", str(REPO_ROOT), "--allow-self-dogfood"],
+            [
+                sys.executable,
+                str(YH_WF),
+                "apply",
+                "--target",
+                str(REPO_ROOT),
+                "--allow-self-dogfood",
+                "--release-asset-publisher",
+                "source-only",
+            ],
             text=True,
             capture_output=True,
         )
@@ -554,7 +563,17 @@ def verify_plugin_and_skills() -> None:
     )
     if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
         r_sd_chk = subprocess.run(
-            [sys.executable, str(YH_WF), "apply", "--target", str(REPO_ROOT), "--allow-self-dogfood", "--dry-run"],
+            [
+                sys.executable,
+                str(YH_WF),
+                "apply",
+                "--target",
+                str(REPO_ROOT),
+                "--allow-self-dogfood",
+                "--release-asset-publisher",
+                "source-only",
+                "--dry-run",
+            ],
             text=True,
             capture_output=True,
             check=True,
@@ -2411,6 +2430,124 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         r_sl_r2.returncode == 42 and "ISOMORPHIC_STOP_LOSS" in r_sl_r2.stderr,
         f"R2 ISOMORPHIC_STOP_LOSS failed to halt with exit 42: rc={r_sl_r2.returncode} err={r_sl_r2.stderr}",
     )
+    # [B4] Code R2 with ISOMORPHIC_STOP_LOSS + VERDICT: APPROVED must STILL halt with exit 42 and NOT stamp APPROVED
+    subprocess.run(["git", "checkout", "-b", "feat/stoploss-approved-e2e", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def guard2(s):\n    return 'rm' not in s\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "sla1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("[B1] app.py:2 regex guard\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    check(subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env).returncode == 1, "B4 code r1 setup failed")
+    (rev_repo / "app.py").write_text("def guard2(s):\n    return 'rm' not in s and 'sudo' not in s\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "sla2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text(
+        "- [B1]: UNRESOLVED\nUNRESOLVED_COUNT: 0\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: APPROVED\n",
+        encoding="utf-8",
+    )
+    r_sla2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    sla_dir = rev_repo / ".wt-meta" / "peer-review" / "feat-stoploss-approved-e2e"
+    check(
+        r_sla2.returncode == 42
+        and "ISOMORPHIC_STOP_LOSS" in r_sla2.stderr
+        and not (sla_dir / "APPROVED").exists()
+        and "HALTED_42=1" in (sla_dir / "state.env").read_text("utf-8"),
+        f"[B4] Code R2 ISOMORPHIC_STOP_LOSS + APPROVED failed to halt 42 without stamping: rc={r_sla2.returncode} err={r_sla2.stderr}",
+    )
+
+    # [B4] contract-spec-r2 with ISOMORPHIC_STOP_LOSS (both CHANGES_REQUESTED with 2->1 and APPROVED) must exit 42 without SPEC_APPROVED; normal NONE 2->1 still unlocks contract-spec-r3
+    spec_dir_repo = rev_repo / "docs" / "specs" / "demo"
+    spec_dir_repo.mkdir(parents=True, exist_ok=True)
+    for spec_name, r2_body, exp_rc, exp_halted in (
+        (
+            "sl-chg.md",
+            "- [C1]: RESOLVED\n- [C2]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: CHANGES_REQUESTED\n",
+            42,
+            "SPEC_HALTED_42=1",
+        ),
+        (
+            "sl-app.md",
+            "- [C1]: RESOLVED\n- [C2]: RESOLVED\nUNRESOLVED_COUNT: 0\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: APPROVED\n",
+            42,
+            "SPEC_HALTED_42=1",
+        ),
+        (
+            "norm-r3.md",
+            "- [C1]: RESOLVED\n- [C2]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: NONE\nVERDICT: CHANGES_REQUESTED\n",
+            1,
+            "SPEC_NEXT_CMD=contract-spec-r3",
+        ),
+    ):
+        sp_f = spec_dir_repo / spec_name
+        sp_f.write_text(f"# Spec {spec_name}\nV1\n", encoding="utf-8")
+        msl_out.write_text("[C1] missing enum\n[C2] regex guard\nBLOCKER_COUNT: 2\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+        r_sp1 = subprocess.run(["/bin/bash", str(lpr), "contract-spec", str(sp_f.relative_to(rev_repo))], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+        check(r_sp1.returncode == 1, f"[B4] contract-spec r1 setup failed for {spec_name}: rc={r_sp1.returncode} err={r_sp1.stderr}")
+        sp_f.write_text(f"# Spec {spec_name}\nV2\n", encoding="utf-8")
+        msl_out.write_text(r2_body, encoding="utf-8")
+        r_sp2 = subprocess.run(["/bin/bash", str(lpr), "contract-spec-r2", str(sp_f.relative_to(rev_repo))], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+        s_rel = str(sp_f.relative_to(rev_repo))
+        s_slug = re.sub(r"[/:@ ]", "-", s_rel)
+        s_state_d = rev_repo / ".wt-meta" / "peer-review" / "_specs" / f"spec-{s_slug}"
+        check(
+            r_sp2.returncode == exp_rc
+            and not (s_state_d / "SPEC_APPROVED").exists()
+            and exp_halted in (s_state_d / "spec-state.env").read_text("utf-8"),
+            f"[B4] contract-spec-r2 failed for {spec_name}: rc={r_sp2.returncode} expected={exp_rc} err={r_sp2.stderr}",
+        )
+    shutil.rmtree(rev_repo / "docs" / "specs", ignore_errors=True)
+
+    # [B3] Symlink inside .wt-meta/release-qa/.../staged-app must NOT break R1/R2 or minors; symlinked minor-ledger.md itself MUST still be rejected
+    fw_dir = rev_repo / ".wt-meta" / "release-qa" / "v1.0.0" / "staged-app" / "App.app" / "Contents" / "Frameworks"
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    (fw_dir / "Real").write_text("ok\n", encoding="utf-8")
+    (fw_dir / "Current").symlink_to("Real")
+    subprocess.run(["git", "checkout", "-b", "feat/b3-staged-symlink", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def b3():\n    return 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "b3"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_b3_ok = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_b3_ok.returncode == 0, f"[B3] R1 failed when unrelated staged-app symlink existed under .wt-meta: rc={r_b3_ok.returncode} err={r_b3_ok.stderr}")
+    shutil.rmtree(rev_repo / ".wt-meta" / "release-qa", ignore_errors=True)
+
+    # Symlinked minor-ledger.md itself must be rejected
+    sym_target = tmp / "pwn-minor.md"
+    sym_target.write_text("do-not-touch\n", encoding="utf-8")
+    ledger_p.unlink(missing_ok=True)
+    ledger_p.symlink_to(sym_target)
+    r_b3_sym = subprocess.run(["/bin/bash", str(lpr), "minors"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    ledger_p.unlink(missing_ok=True)
+    check(r_b3_sym.returncode != 0 and "符号链接" in r_b3_sym.stderr, f"[B3] Symlinked minor-ledger.md was not rejected: rc={r_b3_sym.returncode} err={r_b3_sym.stderr}")
+
+    # [B5] Two linked worktrees (plus legacy local minor-ledger.md) register minors and are removed; primary worktree retains all entries deduplicated
+    wt_b5_1 = tmp / "wt-b5-1"
+    wt_b5_2 = tmp / "wt-b5-2"
+    subprocess.run(["git", "worktree", "add", "-b", "feat/b5-wt1", str(wt_b5_1), "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "worktree", "add", "-b", "feat/b5-wt2", str(wt_b5_2), "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (wt_b5_1 / ".wt-meta").mkdir(parents=True, exist_ok=True)
+    (wt_b5_1 / ".wt-meta" / "minor-ledger.md").write_text("- [P2] (feat/b5-wt1@0000000 R1) legacy wt1 item\n", encoding="utf-8")
+    for wt_d, fn_body, m_text in (
+        (wt_b5_1, "def w1():\n    return 1\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P2] app.py:1 — wt1 unique minor\n- [P3] app.py:2 — shared minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
+        (wt_b5_2, "def w2():\n    return 2\n", "=== NON_BLOCKING_MINORS (P2/P3) ===\n- [P3] app.py:2 — shared minor\n- [P2] app.py:3 — wt2 unique minor\nBLOCKER_COUNT: 0\nVERDICT: APPROVED\n"),
+    ):
+        (wt_d / "app.py").write_text(fn_body, encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=str(wt_d), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "wt"], cwd=str(wt_d), check=True, capture_output=True)
+        msl_out.write_text(m_text, encoding="utf-8")
+        r_wtm = subprocess.run(["/bin/bash", str(wt_d / "scripts" / "local-peer-review.sh"), "r1", "main"], cwd=str(wt_d), text=True, capture_output=True, env=msl_env)
+        check(r_wtm.returncode == 0, f"[B5] Linked worktree r1 failed: rc={r_wtm.returncode} err={r_wtm.stderr}")
+    check(subprocess.run(["/bin/bash", str(wt_b5_1 / "scripts" / "local-peer-review.sh"), "minors"], cwd=str(wt_b5_1), text=True, capture_output=True, env=make_env()).returncode == 0, "[B5] Linked worktree minors failed")
+    subprocess.run(["git", "worktree", "remove", "--force", str(wt_b5_1)], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "worktree", "remove", "--force", str(wt_b5_2)], cwd=str(rev_repo), check=True, capture_output=True)
+    r_b5_minors = subprocess.run(["/bin/bash", str(lpr), "minors"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(
+        r_b5_minors.returncode == 0
+        and "wt1 unique minor" in r_b5_minors.stdout
+        and "wt2 unique minor" in r_b5_minors.stdout
+        and r_b5_minors.stdout.count("shared minor") == 1
+        and r_b5_minors.stdout.count("legacy wt1 item") == 1,
+        f"[B5] Primary worktree minor ledger lost entries or duplicated after removing linked worktrees: {r_b5_minors.stdout}",
+    )
     subprocess.run(["git", "checkout", prev_br], cwd=str(rev_repo), check=True, capture_output=True)
 
 
@@ -2612,6 +2749,86 @@ def verify_compiler_e2e() -> None:
                 },
             )
             check(r_tg.returncode == 0 and f"run_gate5={t_exp}" in gh_out_f.read_text("utf-8"), f"Gate 5 tiering mismatch for {t_lbl}: {gh_out_f.read_text('utf-8')}")
+
+        # [B1] Verify _ensure_gate5_stack_guard handles `- run: |` first, `- env:` first, and existing custom `if:` cleanly + idempotently
+        b1_cases = (
+            (
+                "run-first",
+                "      - run: |\n"
+                "          echo line1\n"
+                "          echo line2\n"
+                "        name: Gate 5 — Run First Custom\n",
+                "echo line1\necho line2\n",
+                None,
+                "steps.shas.outputs.run_gate5 == 'true'",
+            ),
+            (
+                "env-first",
+                "      - env:\n"
+                "          FOO: bar\n"
+                "          BAZ: qux\n"
+                "        name: Gate 5 — Env First Custom\n"
+                "        run: |\n"
+                "          echo \"$FOO\"\n",
+                "echo \"$FOO\"\n",
+                {"FOO": "bar", "BAZ": "qux"},
+                "steps.shas.outputs.run_gate5 == 'true'",
+            ),
+            (
+                "existing-if",
+                "      - name: Gate 5 — Existing If Custom\n"
+                "        if: ${{ github.actor != 'bot' }}\n"
+                "        run: |\n"
+                "          echo custom-if\n",
+                "echo custom-if\n",
+                None,
+                "steps.shas.outputs.run_gate5 == 'true' && (github.actor != 'bot')",
+            ),
+            (
+                "existing-dash-if",
+                "      - if: always()\n"
+                "        name: Gate 5 — Dash If Custom\n"
+                "        run: echo dash-if\n",
+                "echo dash-if",
+                None,
+                "steps.shas.outputs.run_gate5 == 'true' && (always())",
+            ),
+        )
+        for b1_lbl, b1_tail, exp_run, exp_env, exp_if in b1_cases:
+            b1_repo = tmp / f"b1-{b1_lbl}"
+            b1_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(b1_repo), check=True, capture_output=True)
+            subprocess.run(
+                [sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme", "--verify-cmd", "echo ok", "--release-build-cmd", "echo ok"],
+                check=True,
+                capture_output=True,
+            )
+            b1_wf_p = b1_repo / ".github" / "workflows" / "agent-pr-gate.yml"
+            b1_base_txt = b1_wf_p.read_text("utf-8")
+            b1_wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: b1_tail, b1_base_txt, flags=re.S), encoding="utf-8")
+            subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], check=True, capture_output=True)
+            b1_up1 = b1_wf_p.read_text("utf-8")
+            try:
+                import yaml as _yaml  # type: ignore
+                parsed_b1 = _yaml.safe_load(b1_up1)
+            except ImportError:
+                r_ry = subprocess.run(
+                    ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+                    input=b1_up1,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                parsed_b1 = json.loads(r_ry.stdout)
+            g5_steps = [s for s in parsed_b1["jobs"]["governance-and-verify"]["steps"] if str(s.get("name", "")).startswith("Gate 5")]
+            check(len(g5_steps) == 1, f"[B1] YAML parse expected 1 Gate 5 step for {b1_lbl}: {g5_steps}")
+            check(g5_steps[0].get("run") == exp_run, f"[B1] {b1_lbl} run altered: got={g5_steps[0].get('run')!r} exp={exp_run!r}")
+            check(g5_steps[0].get("env") == exp_env, f"[B1] {b1_lbl} env altered: got={g5_steps[0].get('env')!r} exp={exp_env!r}")
+            check(g5_steps[0].get("if") == exp_if, f"[B1] {b1_lbl} if mismatch: got={g5_steps[0].get('if')!r} exp={exp_if!r}")
+            # Second apply must be strictly idempotent (no duplicate `&&` or duplicate `if:`)
+            subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme"], check=True, capture_output=True)
+            b1_up2 = b1_wf_p.read_text("utf-8")
+            check(b1_up2 == b1_up1, f"[B1] {b1_lbl} hot-upgrade was not idempotent on second apply!")
 
         r_idem = subprocess.run(
             [sys.executable, str(BUNDLE_DIR / "scripts" / "yh-wf.py"), "apply", "--target", str(cli_repo)],
@@ -2864,6 +3081,42 @@ def verify_compiler_e2e() -> None:
             and not (sd_copy / ".claude" / "commands").exists(),
             "Self-dogfood apply did not write expected files or leaked duplicate .agents/.claude skill copies",
         )
+
+        # [B2] Self-dogfood source repo init-matrix must exempt scripts/verify-playbooks.py test fixtures (unimplemented!()) while still blocking real prod stubs
+        (sd_copy / "scripts" / "verify-playbooks.py").write_text("#!/usr/bin/env python3\nFIXTURE = 'unimplemented!()'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(sd_copy), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "v3.4.0"], cwd=str(sd_copy), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "tag", "-a", "v3.4.0", "-m", "v3.4.0"], cwd=str(sd_copy), check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "release/v3.4.1"], cwd=str(sd_copy), check=True, capture_output=True)
+        (sd_copy / "scripts" / "verify-playbooks.py").write_text("#!/usr/bin/env python3\nFIXTURE = 'unimplemented!()'\n# updated test\n", encoding="utf-8")
+        (sd_copy / "scripts" / "yh-wf.py").write_text((sd_copy / "scripts" / "yh-wf.py").read_text("utf-8") + "\n# clean prod change\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(sd_copy), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "feat: next"], cwd=str(sd_copy), check=True, capture_output=True)
+        r_b2_ok = subprocess.run(
+            ["/bin/bash", str(sd_copy / "scripts" / "release-preflight.sh"), "init-matrix", "v3.4.1"],
+            cwd=str(sd_copy),
+            text=True,
+            capture_output=True,
+            env={**os.environ, "RELEASE_OFFLINE": "1"},
+        )
+        check(r_b2_ok.returncode == 0, f"[B2] Source-repo init-matrix wrongly flagged verify-playbooks.py fixture as stub: rc={r_b2_ok.returncode} err={r_b2_ok.stderr}")
+        sc_b2 = json.loads((sd_copy / ".wt-meta" / "release-qa" / "v3.4.1" / "scope.json").read_text("utf-8"))
+        check(
+            "scripts/verify-playbooks.py" not in sc_b2["changed_prod_files"] and "scripts/yh-wf.py" in sc_b2["changed_prod_files"],
+            f"[B2] Unexpected source-repo changed_prod_files: {sc_b2['changed_prod_files']}",
+        )
+        # Real stub in scripts/yh-wf.py MUST still be blocked by Gate R2
+        (sd_copy / "scripts" / "yh-wf.py").write_text((sd_copy / "scripts" / "yh-wf.py").read_text("utf-8") + "\n# TODO(stub)\n", encoding="utf-8")
+        subprocess.run(["git", "add", "scripts/yh-wf.py"], cwd=str(sd_copy), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "stub in prod"], cwd=str(sd_copy), check=True, capture_output=True)
+        r_b2_bad = subprocess.run(
+            ["/bin/bash", str(sd_copy / "scripts" / "release-preflight.sh"), "init-matrix", "v3.4.1"],
+            cwd=str(sd_copy),
+            text=True,
+            capture_output=True,
+            env={**os.environ, "RELEASE_OFFLINE": "1"},
+        )
+        check(r_b2_bad.returncode != 0 and "yh-wf.py" in r_b2_bad.stderr, f"[B2] Real TODO(stub) in scripts/yh-wf.py was not blocked! rc={r_b2_bad.returncode} err={r_b2_bad.stderr}")
 
         subprocess.run(["git", "add", "-A"], cwd=str(cli_repo), check=True, capture_output=True)
         subprocess.run(

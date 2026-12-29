@@ -103,7 +103,7 @@ python3 scripts/yh-wf.py configure-reviewer \
 - **小步实时入干（Streaming `/ship-stack`）**：常规变更单 PR 或紧耦合小栈严格控制在 **`<= 5` 层（推荐 `1–3` 层）**，每完成一小批即通过 `posture:stack-land` 实时合入主干再开下一波，禁止本地攒出 15–45 层巨栈再统一排水；特性开关隔离的新独立模块支持本地逐模块评审后按架构子域合并里程碑 PR（`allow-large-pr`）。
 - **P0/P1 唯一阻断 + 零 CI Minor 台账 + 2 轮同构止损**：
   - 本地 `local-peer-review.sh` 与云端 `ce-babysit-pr` / `ce-resolve-pr-feedback` 统一只允许 **P0 / P1** 阻断并触发代码 push；
-  - 所有 **P2 / P3 / nitpick** 自动登记至未跟踪的 `.wt-meta/minor-ledger.md`（查看：`scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，严禁在 PR 落地期触发重跑 CI，攒批后单开 `chore/minor-cleanup` PR 统一清账；
+  - 所有 **P2 / P3 / nitpick** 自动去重归档至主工作树未跟踪持久台账 `<主工作树>/.wt-meta/minor-ledger.md`（跨 Worktree 回收保留，查看：`scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，严禁在 PR 落地期触发重跑 CI，攒批后单开 `chore/minor-cleanup` PR 统一清账；
   - 同一模块或正则/启发式安全规则连续 2 轮同构打回时，`r2` 直接触发 `ESCALATION_REASON: ISOMORPHIC_STOP_LOSS`（`exit 42`）终止打地鼠，强制改用闭式机制或声明 Defense-in-Depth 非安全边界降级 P2 台账。
 - **堆叠 PR 三级 CI 分层（免切 Draft 防雪崩）**：`agent-pr-gate.yml` 通过 `steps.shas.outputs.run_gate5` 对非栈底 PR（`base_ref != default_branch`）与 Draft PR 仅跑秒级 `Gate 0–4b` 元数据门禁、自动跳过重型 `Gate 5`，保持上层 Open 状态即可与 `ce-babysit-pr posture:stack-land` 原生联动；`docs/agent-playbooks/04-pr-governance-and-rework.md` 同时内置重型 `ci.yml` 的路径分流与 `push: main` 去重取消规范。
 - **源码仓自身可显式 Dogfooding**：`yh-wf.py inspect` 自动上报 `is_source_repository`，默认 `apply` 防误操作拒止；传入 `--allow-self-dogfood` 后可在 `yh-project-workflow` 自身部署全套治理脚本、CI 门禁与评审宪章（自动跳过与根目录 `skills/` 冲突的 `.agents/skills/` 和 `.claude/commands/`）。

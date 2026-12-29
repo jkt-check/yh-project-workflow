@@ -267,14 +267,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -2477,16 +2478,112 @@ parse_r2_convergence() {
   ' "$file"
 }
 
+resolve_minor_ledger_root() {
+  local primary_wt=""
+  primary_wt="$(resolve_primary_worktree_root || true)"
+  if [[ -n "$primary_wt" ]] && [[ ! -L "$primary_wt" ]] && [[ -d "$primary_wt" ]]; then
+    printf '%s\n' "$primary_wt"
+  else
+    printf '%s\n' "$REPO_ROOT"
+  fi
+}
+
+append_minor_entries_to_ledger() {
+  local ledger_root="$1"
+  local ledger_file="$2"
+  local branch_name="$3"
+  local short_sha="$4"
+  local round_tag="$5"
+  local entries_tsv="$6"
+  [[ -n "$entries_tsv" ]] || { echo "0"; return 0; }
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  mkdir -p "${ledger_root}/.wt-meta"
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  if [[ ! -f "$ledger_file" ]]; then
+    {
+      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
+      echo ""
+      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
+      echo ""
+    } > "$ledger_file"
+  fi
+  local new_cnt=0
+  local sev body
+  while IFS=$'\t' read -r sev body; do
+    [[ -n "$sev" && -n "$body" ]] || continue
+    if ! MINOR_NEEDLE="$body" awk '
+      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
+      /^- \[P[23]\] \([^)]*\) / {
+        line = $0
+        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
+        gsub(/[[:blank:]]+/, " ", line)
+        sub(/[[:blank:]]+$/, "", line)
+        if (line == needle) { found = 1; exit }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$ledger_file"; then
+      printf -- '- %s (%s@%s %s) %s\n' "$sev" "$branch_name" "$short_sha" "$round_tag" "$body" >> "$ledger_file"
+      new_cnt=$(( new_cnt + 1 ))
+    fi
+  done <<< "$entries_tsv"
+  printf '%d\n' "$new_cnt"
+}
+
+sync_legacy_local_minor_ledger() {
+  local primary_root="$1"
+  local primary_ledger="$2"
+  if [[ "$primary_root" -ef "$REPO_ROOT" ]]; then
+    return 0
+  fi
+  local local_ledger="${REPO_ROOT}/.wt-meta/minor-ledger.md"
+  [[ -e "$local_ledger" || -L "$local_ledger" ]] || return 0
+  ensure_safe_state_path "$local_ledger" "$REPO_ROOT"
+  [[ -f "$local_ledger" ]] || return 0
+  ensure_safe_state_path "$primary_ledger" "$primary_root"
+  mkdir -p "${primary_root}/.wt-meta"
+  ensure_safe_state_path "$primary_ledger" "$primary_root"
+  if [[ ! -f "$primary_ledger" ]]; then
+    {
+      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
+      echo ""
+      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
+      echo ""
+    } > "$primary_ledger"
+  fi
+  local minor_line_re='^- \[P[23]\] \('
+  while IFS= read -r lline; do
+    [[ "$lline" =~ $minor_line_re ]] || continue
+    local lbody
+    lbody="$(printf '%s\n' "$lline" | awk '{ sub(/^- \[P[23]\] \([^)]*\) /, ""); gsub(/[[:blank:]]+/, " "); sub(/[[:blank:]]+$/, ""); print }')"
+    [[ -n "$lbody" ]] || continue
+    if ! MINOR_NEEDLE="$lbody" awk '
+      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
+      /^- \[P[23]\] \([^)]*\) / {
+        line = $0
+        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
+        gsub(/[[:blank:]]+/, " ", line)
+        sub(/[[:blank:]]+$/, "", line)
+        if (line == needle) { found = 1; exit }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$primary_ledger"; then
+      printf '%s\n' "$lline" >> "$primary_ledger"
+    fi
+  done < "$local_ledger"
+}
+
 record_minor_ledger() {
   local verdict_file="$1"
   local branch_name="$2"
   local head_sha="$3"
   local round_tag="$4"
   [[ -f "$verdict_file" ]] || return 0
-  local wt_meta_dir="${REPO_ROOT}/.wt-meta"
-  local ledger_file="${wt_meta_dir}/minor-ledger.md"
-  ensure_safe_state_dir "$wt_meta_dir"
-  ensure_safe_state_path "$ledger_file"
+  local ledger_root
+  ledger_root="$(resolve_minor_ledger_root)"
+  local ledger_file="${ledger_root}/.wt-meta/minor-ledger.md"
+  # Validate only the ledger file and its ancestor path (never recursively scan .wt-meta/release-qa/staged-app symlinks)
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  sync_legacy_local_minor_ledger "$ledger_root" "$ledger_file"
 
   local extracted
   extracted="$(awk '
@@ -2516,38 +2613,12 @@ record_minor_ledger() {
   ' "$verdict_file")"
   [[ -n "$extracted" ]] || return 0
 
-  if [[ ! -f "$ledger_file" ]]; then
-    {
-      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
-      echo ""
-      echo "<!-- Untracked local backlog; do NOT fix during PR landing. Batch-clean periodically or sync to GitHub Minor Backlog Issue. -->"
-      echo ""
-    } > "$ledger_file"
-  fi
-
   local short_sha="${head_sha:0:7}"
-  local new_cnt=0
-  local sev body
-  while IFS=$'\t' read -r sev body; do
-    [[ -n "$sev" && -n "$body" ]] || continue
-    if ! MINOR_NEEDLE="$body" awk '
-      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
-      /^- \[P[23]\] \([^)]*\) / {
-        line = $0
-        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
-        gsub(/[[:blank:]]+/, " ", line)
-        sub(/[[:blank:]]+$/, "", line)
-        if (line == needle) { found = 1; exit }
-      }
-      END { exit (found ? 0 : 1) }
-    ' "$ledger_file"; then
-      printf -- '- %s (%s@%s %s) %s\n' "$sev" "$branch_name" "$short_sha" "$round_tag" "$body" >> "$ledger_file"
-      new_cnt=$(( new_cnt + 1 ))
-    fi
-  done <<< "$extracted"
+  local new_cnt
+  new_cnt="$(append_minor_entries_to_ledger "$ledger_root" "$ledger_file" "$branch_name" "$short_sha" "$round_tag" "$extracted")"
 
   if (( new_cnt > 0 )); then
-    echo "[Minor Ledger] 已自动登记 ${new_cnt} 条非阻断 P2/P3 项至 .wt-meta/minor-ledger.md（本 PR 严禁为此修改或重跑 CI，请攒批清理；查看命令: scripts/local-peer-review.sh minors）。"
+    echo "[Minor Ledger] 已自动登记 ${new_cnt} 条非阻断 P2/P3 项至主工作树持久台账 ${ledger_file}（跨 Worktree 回收不丢失；本 PR 严禁为此修改或重跑 CI，查看命令: scripts/local-peer-review.sh minors）。"
   fi
 }
 
@@ -2780,7 +2851,7 @@ EOF
 【封账核销纪律 — 严禁移动球门】：
 1. 逐条核销下方《第 1 轮契约深审账单》中的 [C1]..[Ck] 是否已在修订版蓝图中彻底闭环明确（或被合理申诉证据证伪），必须按 "- [C1]: RESOLVED" 或 "- [C1]: UNRESOLVED (仍缺失的具体契约定义)" 逐项标明；
 2. 检查本次蓝图修订增量本身是否引入了新的自相矛盾或破坏性契约漏洞；严禁对 R1 未报错的未改动章节追加新挑刺！
-3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT，否则标为 NONE。
+3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若同一契约校验/启发式规则已连续 2 轮出现同构边角料，将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构止损熔断；否则标为 NONE。
 
 === 第 1 轮契约深审封账账单 (spec-r1-ledger.md) ===
 EOF
@@ -2809,7 +2880,7 @@ EOF
 请逐条输出 [C1]..[Ck] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出：
 UNRESOLVED_COUNT: <剩余未解决的R1契约阻断项整数>
 NEW_REGRESSIONS: <本次修订新引入的确凿P0/P1契约缺陷整数>
-ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT 或 ISOMORPHIC_STOP_LOSS>
 VERDICT: APPROVED
 （或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
 EOF
@@ -2819,8 +2890,9 @@ EOF
     run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT" "DEEP"
     VERDICT="$(require_valid_verdict "$SPEC_R2_OUT")"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+    IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_C" == "NONE" ]]; then
       {
         printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
         printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
@@ -2841,12 +2913,13 @@ EOF
       exit 0
     else
       rm -f "${SPEC_DIR}/SPEC_APPROVED"
-      IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
       TOT_REM_C=$(( UNRES_C + NEW_REG_C ))
       CAN_SPEC_R3=0
       SPEC_HALT_WHY=""
       if [[ "$ESC_C" == "ARCH_CONTRACT_CONFLICT" ]]; then
         SPEC_HALT_WHY="涉及跨系统/外部协议根本冲突 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$ESC_C" == "ISOMORPHIC_STOP_LOSS" ]]; then
+        SPEC_HALT_WHY="同一契约校验/启发式规则连续 2 轮出现同构边角料，触发架构止损熔断 (ISOMORPHIC_STOP_LOSS)"
       elif [[ "$PURE_SPEC_REBUTTAL" == "1" ]]; then
         SPEC_HALT_WHY="未修订蓝图仅提交申诉且被独立架构审计驳回"
       elif (( TOT_REM_C < ${SPEC_BLOCKER_COUNT:-1} )); then
@@ -3384,8 +3457,9 @@ EOF
     run_peer_llm "$R2_PROMPT" "$R2_OUT" "$R2_PROFILE"
     VERDICT="$(require_valid_verdict "$R2_OUT")"
     record_minor_ledger "$R2_OUT" "$CURRENT_BRANCH" "$CURRENT_SHA" "R2"
+    IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_REASON" == "NONE" ]]; then
       {
         printf 'PARENT_REF=%q\n' "$PARENT_REF"
         printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
@@ -3414,7 +3488,6 @@ EOF
       exit 0
     else
       rm -f "${STATE_DIR}/APPROVED"
-      IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
       TOTAL_REMAINING=$(( UNRESOLVED_CNT + NEW_REG_CNT ))
       CAN_AUTO_R3=0
       HALT_REASON=""
@@ -3793,17 +3866,17 @@ EOF
     ;;
 
   minors)
-    WT_META_DIR="${REPO_ROOT}/.wt-meta"
-    LEDGER_FILE="${WT_META_DIR}/minor-ledger.md"
-    ensure_safe_state_dir "$WT_META_DIR"
-    ensure_safe_state_path "$LEDGER_FILE"
+    LEDGER_ROOT="$(resolve_minor_ledger_root)"
+    LEDGER_FILE="${LEDGER_ROOT}/.wt-meta/minor-ledger.md"
+    ensure_safe_state_path "$LEDGER_FILE" "$LEDGER_ROOT"
+    sync_legacy_local_minor_ledger "$LEDGER_ROOT" "$LEDGER_FILE"
     if [[ ! -f "$LEDGER_FILE" ]] || ! grep -Eq '^- \[P[23]\]' "$LEDGER_FILE"; then
-      echo "[Minor Ledger] 当前工作树无未清理的 P2/P3 非阻断台账项。"
+      echo "[Minor Ledger] 当前仓库主工作树台账 (${LEDGER_FILE}) 无未清理的 P2/P3 非阻断项。"
       exit 0
     fi
     cat "$LEDGER_FILE"
     echo ""
-    echo "[提示] P2/P3 台账项严禁在业务 PR 落地门禁期间修复；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。"
+    echo "[提示] 主工作树持久台账路径: ${LEDGER_FILE}（跨 Worktree 回收自动保留）；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。"
     ;;
 
   reset)
@@ -3927,14 +4000,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -6145,6 +6219,8 @@ def is_non_prod(p, base_ref=None):
     if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
         return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True
@@ -14387,6 +14463,8 @@ def is_non_prod(p, base_ref=None):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
         return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
+        return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True
     if re.search(r"(\.md$|\.lockb?$|(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|shrinkwrap\.yaml|go\.sum|Cargo\.lock|Package\.resolved)$|\.snap$)", p):
@@ -15743,7 +15821,7 @@ esac
 
 ## 4. PR 粒度、Minor 台账、经验沉淀库与战术手册按需路由
 - **小步实时入干与栈深红线**：改动既有核心逻辑保持 **150–250 行/PR**（上限 400 行）；单条 `gh stack` **严禁超过 5 层（推荐 1–3 层，写完即刻 `stack-land` 落袋再开下一波，严禁攒成十几层巨栈再统一排水）**；特性开关隔离的新独立模块/新 Crate 可在本地逐模块评审后按架构子域合并提交（配合 `allow-large-pr`）避免数十次串行重型 CI；纯重构或 `git mv` 与业务修改物理拆单。
-- **Minor 台账与定期清理**：本地 `local-peer-review.sh` 与云端 `ce-resolve-pr-feedback` 产出的 P2/P3 统一记台账（`.wt-meta/minor-ledger.md` / `[Ledger] Minor Review Backlog` Issue），攒批后单开 `chore/minor-cleanup` PR 统一清账。
+- **Minor 台账与定期清理**：本地 `local-peer-review.sh` 与云端 `ce-resolve-pr-feedback` 产出的 P2/P3 自动去重归档至**主工作树持久台账** `<主工作树>/.wt-meta/minor-ledger.md`（跨 Worktree 回收不丢失，亦支持同步至 `[Ledger] Minor Review Backlog` Issue），攒批后单开 `chore/minor-cleanup` PR 统一清账。
 - **问题沉淀库（编码或排障涉及相关领域前必先检索）**：`docs/solutions/`（按 `problem_type` 类别分目录存放已验证排障根因与解法，含 `module` / `tags` / `problem_type` 等 YAML frontmatter 供快速检索；新沉淀仅在本地封账前通过 `/ce-compound mode:headless` 随当前业务 PR 写入 `docs/solutions/` 并以 `git -C "$(git rev-parse --show-toplevel)"` 强制还原根治理文件与清理 `CONCEPTS.md`，严禁修改 `AGENTS.md` / `CLAUDE.md` 或新建根 `CONCEPTS.md`）。
 - **场景手册**：常规并行/修 Bug → `docs/agent-playbooks/01-daily-feature-and-bugfix.md` | 上万行新模块四波次 → `docs/agent-playbooks/02-large-module-waves.md` | 上万行老代码重构 → `docs/agent-playbooks/03-large-refactoring.md` | 滚动排水与批注裁决 → `docs/agent-playbooks/04-pr-governance-and-rework.md` | 全自动发版与一图一测 → `docs/agent-playbooks/05-release-and-versioning.md`
 ~~~~
@@ -15862,7 +15940,7 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 1. **P0 / P1 唯一阻断线（严禁为 P2 / P3 / nitpick 改代码或重跑 CI）**：
    - **P0（Critical · 必拦）**：可复现崩溃/空指针/越界/数据丢失损坏、可利用鉴权绕过/注入/密钥泄露、越界修改禁改路径、**堆叠栈单层先独立合入主干会导致编译失败或现有功能损坏**。
    - **P1（Important · 必拦）**：正常路径核心状态机或业务逻辑错误、并发竞态/死锁/事务漏回滚、重构破坏外部可观测行为等价、违反脊柱契约红线、或核心逻辑变更缺失自动化测试（含删改弱化既有断言、布尔/可空开关缺失反向分支测试）。
-   - **P2 / P3（Minor / Nit · 严禁阻断，统一记台账攒批清理）**：变量/函数命名偏好、函数拆分审美、注释措辞、假想未来扩展性、已被类型系统/错误出口/调用方兜底的防御性冗余、非热路径微优化、Linter 已覆盖的格式细节，以及显式标注为 `defense-in-depth` 非授权边界的边角料一律**禁止**阻断。本地评审统一输出至 `=== NON_BLOCKING_MINORS (P2/P3) ===` 由 `local-peer-review.sh` 自动记录到未跟踪的 `.wt-meta/minor-ledger.md`；云端 PR Review（`ce-babysit-pr` / `ce-resolve-pr-feedback`）遵循本宪章覆盖规则：**对 P2/P3 与 nitpick 一律记入台账（`.wt-meta/minor-ledger.md` 或仓库滚动 GitHub Issue `[Ledger] Minor Review Backlog`）、回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve，严禁为此提交 commit/push 触发重跑 CI**，攒满 15–20 条后单开 1 个 `chore/minor-cleanup` PR 集中清理。
+   - **P2 / P3（Minor / Nit · 严禁阻断，统一记台账攒批清理）**：变量/函数命名偏好、函数拆分审美、注释措辞、假想未来扩展性、已被类型系统/错误出口/调用方兜底的防御性冗余、非热路径微优化、Linter 已覆盖的格式细节，以及显式标注为 `defense-in-depth` 非授权边界的边角料一律**禁止**阻断。本地评审统一输出至 `=== NON_BLOCKING_MINORS (P2/P3) ===` 由 `local-peer-review.sh` 自动去重归档到**主工作树未跟踪持久台账 `<主工作树>/.wt-meta/minor-ledger.md`**（跨 Worktree 回收不丢失）；云端 PR Review（`ce-babysit-pr` / `ce-resolve-pr-feedback`）遵循本宪章覆盖规则：**对 P2/P3 与 nitpick 一律记入台账（`<主工作树>/.wt-meta/minor-ledger.md` 或仓库滚动 GitHub Issue `[Ledger] Minor Review Backlog`）、回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve，严禁为此提交 commit/push 触发重跑 CI**，攒满 15–20 条后单开 1 个 `chore/minor-cleanup` PR 集中清理。
 2. **安全 / 正则 / 启发式规则 2 轮同构架构止损（Anti-Whack-a-Mole）**：
    - **禁止用 ad-hoc 正则或行扫描解析可执行语言（Bash/SQL/HTML/JS/Shell 路径）来充当授权边界**；
    - 同一函数/模块连续 **2 轮**出现同构绕过或正则边角料时，`R2` 必须输出 `ESCALATION_REASON: ISOMORPHIC_STOP_LOSS` 触发 `exit 42` 并点亮 Orca 未读提醒立即终止打地鼠修补，只允许二选一：① 改用闭式机制（白名单枚举 / AST 或真实解析器 / 模板 SHA-256 校验 / OS 沙箱权限隔离 / 显式人工确认）；② 若真实安全边界已由上游权限/预览确认/可逆操作兜底，在代码注释与文档显式声明 `defense-in-depth`（非授权边界），后续同构边角料强制降级为 P2/P3 记台账。
@@ -15961,7 +16039,7 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
    - **仅响应代码与就绪事件**：`on: pull_request: types: [opened, synchronize, reopened, ready_for_review]` + `merge_group:`（**严禁**监听 `edited` / `labeled` / `unlabeled`，防止修改 PR 描述或加标签反复重跑重型 CI 或用 `skipped` 覆盖红灯）；
    - **栈底门控 + 路径分流**：重型测试 job 统一加 `if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft)`，并按改动目录拆分 `rust` / `frontend` / `contracts` 分流（纯后端改动跳过前端 E2E/Vitest/tsc，纯前端改动跳过后端全量编译单测，跨界契约全跑），末置单一 `ci-gate` 汇总 job；
    - **中间层合并取消冗余 `push: main`**：`push` 触发的重型工作流配置 `concurrency: { group: ci-push-${{ github.ref }}, cancel-in-progress: true }`，连续滚栈时自动取消中间层冗余跑测，只保留最终状态跑绿；支持 GitHub Merge Queue 的仓库优先启用批量 `merge_group` 合并。
-3. **Minor 台账集中清理与 2 轮止损**：PR 落地门禁期间严禁为 P2/P3 / nitpick 提交修复或重跑 CI，统一登记 `.wt-meta/minor-ledger.md`（查看 `scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，攒批后单开 `chore/minor-cleanup` PR 清账；同类安全/正则启发式规则连续 2 轮同构打回即触发 `ISOMORPHIC_STOP_LOSS` 硬熔断，强制改闭式架构或声明 Defense-in-Depth 边界降级 P2 台账。
+3. **Minor 台账集中清理与 2 轮止损**：PR 落地门禁期间严禁为 P2/P3 / nitpick 提交修复或重跑 CI，统一自动归档至主工作树持久台账 `<主工作树>/.wt-meta/minor-ledger.md`（跨 Worktree 回收保留，查看 `scripts/local-peer-review.sh minors`）或仓库 `[Ledger] Minor Review Backlog` Issue，攒批后单开 `chore/minor-cleanup` PR 清账；同类安全/正则启发式规则连续 2 轮同构打回即触发 `ISOMORPHIC_STOP_LOSS` 硬熔断，强制改闭式架构或声明 Defense-in-Depth 边界降级 P2 台账。
 ~~~~
 
 5. **`docs/agent-playbooks/05-release-and-versioning.md`**：

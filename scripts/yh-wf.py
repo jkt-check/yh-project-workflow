@@ -4698,16 +4698,124 @@ def _replace_gate5_step_run_cmd(step_txt: str, cmd_body: str) -> Optional[str]:
     return rebuilt
 
 
-def _ensure_gate5_stack_guard(step_txt: str) -> str:
-    """Attach the non-bottom-stack/draft skip guard (`if: steps.shas.outputs.run_gate5 == 'true'`) unless Gate 5 already declares an `if:`."""
+def _extract_step_top_level_props(step_txt: str) -> List[Tuple[str, int, int, bool]]:
+    """Return `(key_name, start_line_idx, end_line_idx, is_dash_line)` for each top-level property in an indent-6 YAML step."""
     lines = step_txt.splitlines(True)
-    if any(re.match(r"^(?:      -[ \t]+|        )if:[ \t]*", ln.rstrip("\r\n")) for ln in lines):
-        return step_txt
+    n = len(lines)
+    props: List[Tuple[str, int, int, bool]] = []
+    first_idx = -1
     for i, ln in enumerate(lines):
         if re.match(r"^      -(?:[ \t]|$)", ln):
-            lines.insert(i + 1, "        if: steps.shas.outputs.run_gate5 == 'true'\n")
-            return "".join(lines)
-    return step_txt
+            first_idx = i
+            break
+    if first_idx == -1:
+        return props
+
+    def _consume_prop_end(start_i: int, after_colon: str) -> int:
+        rest = after_colon.strip()
+        m_blk = re.match(r"^([|>])([+-]?|[1-9][+-]?|[+-][1-9])?(?:[ \t]+#.*)?$", rest)
+        if m_blk:
+            j = start_i + 1
+            ind_digits = re.sub(r"[^0-9]", "", m_blk.group(2) or "")
+            min_content_ind = (8 + int(ind_digits)) if ind_digits else 9
+            while j < n:
+                bln = lines[j]
+                if not bln.strip():
+                    j += 1
+                    continue
+                b_ind = len(bln) - len(bln.lstrip(" "))
+                if b_ind < min_content_ind:
+                    break
+                j += 1
+            return j
+        j = start_i + 1
+        while j < n:
+            bln = lines[j]
+            if not bln.strip():
+                j += 1
+                continue
+            b_ind = len(bln) - len(bln.lstrip(" "))
+            if b_ind == 8 and re.match(r"^        [A-Za-z0-9_-]+:(?:[ \t]|$)", bln.rstrip("\r\n")):
+                break
+            if b_ind <= 6:
+                break
+            j += 1
+        return j
+
+    m_first = re.match(r"^      -[ \t]+([A-Za-z0-9_-]+):(.*)$", lines[first_idx].rstrip("\r\n"))
+    if m_first:
+        k_end = _consume_prop_end(first_idx, m_first.group(2))
+        props.append((m_first.group(1), first_idx, k_end, True))
+        cur = k_end
+    else:
+        cur = first_idx + 1
+
+    while cur < n:
+        ln_ne = lines[cur].rstrip("\r\n")
+        if not ln_ne.strip() or re.match(r"^        #", ln_ne):
+            cur += 1
+            continue
+        m_k = re.match(r"^        ([A-Za-z0-9_-]+):(.*)$", ln_ne)
+        if m_k:
+            k_end = _consume_prop_end(cur, m_k.group(2))
+            props.append((m_k.group(1), cur, k_end, False))
+            cur = k_end
+        else:
+            cur += 1
+    return props
+
+
+def _ensure_gate5_stack_guard(step_txt: str) -> str:
+    """Attach or merge the non-bottom-stack/draft guard (`steps.shas.outputs.run_gate5 == 'true'`) at a safe YAML property boundary."""
+    guard_expr = "steps.shas.outputs.run_gate5 == 'true'"
+    lines = step_txt.splitlines(True)
+    props = _extract_step_top_level_props(step_txt)
+    if not props:
+        return step_txt
+
+    for kname, p_start, p_end, is_dash in props:
+        if kname != "if":
+            continue
+        trailing_blanks_start = p_end
+        while trailing_blanks_start > p_start + 1 and not lines[trailing_blanks_start - 1].strip():
+            trailing_blanks_start -= 1
+        m_hdr = re.match(r"^(?:      -[ \t]+|        )if:(.*)$", lines[p_start].rstrip("\r\n"))
+        after_c = m_hdr.group(1) if m_hdr else ""
+        if re.match(r"^[ \t]*[|>][0-9+-]*(?:[ \t]+#.*)?$", after_c):
+            raw_parts = [ln.strip() for ln in lines[p_start + 1 : trailing_blanks_start] if ln.strip()]
+            existing_expr = " ".join(raw_parts).strip()
+        elif trailing_blanks_start > p_start + 1:
+            raw_multi = "\n".join(
+                [after_c] + [ln.rstrip("\r\n") for ln in lines[p_start + 1 : trailing_blanks_start]]
+            )
+            existing_expr = _strip_yaml_inline_comment_and_quotes(raw_multi)
+        else:
+            existing_expr = _strip_yaml_inline_comment_and_quotes(after_c)
+
+        m_wrap = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", existing_expr, flags=re.S)
+        if m_wrap:
+            existing_expr = m_wrap.group(1).strip()
+
+        if re.search(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", existing_expr):
+            return step_txt
+
+        merged_expr = f"{guard_expr} && ({existing_expr})" if existing_expr else guard_expr
+        if ": " in merged_expr or " #" in merged_expr or "\n" in merged_expr:
+            yaml_val = json.dumps(merged_expr)
+        else:
+            yaml_val = merged_expr
+        prefix = "      - if: " if is_dash else "        if: "
+        new_lines = lines[:p_start] + [f"{prefix}{yaml_val}\n"] + lines[trailing_blanks_start:]
+        return "".join(new_lines)
+
+    # Insert at the first complete top-level property boundary (never slicing a `- run: |` scalar or `- env:` mapping)
+    insert_idx = props[0][2]
+    while insert_idx > props[0][1] + 1 and not lines[insert_idx - 1].strip():
+        insert_idx -= 1
+    if insert_idx > 0 and not lines[insert_idx - 1].endswith("\n"):
+        lines[insert_idx - 1] += "\n"
+    lines.insert(insert_idx, f"        if: {guard_expr}\n")
+    return "".join(lines)
 
 
 def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:

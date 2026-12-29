@@ -77,14 +77,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -2266,6 +2267,8 @@ def is_non_prod(p, base_ref=None):
     if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
         return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True
@@ -10504,6 +10507,8 @@ def is_non_prod(p, base_ref=None):
     if p.startswith((".github/", ".agents/", ".claude/", ".config/", "docs/", ".wt-meta/")):
         return True
     if p in PURE_MANIFEST_AND_GOV_FILES:
+        return True
+    if p == "scripts/verify-playbooks.py" and os.path.isfile(os.path.join(repo_root, "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md")) and os.path.isfile(os.path.join(repo_root, "scripts", "yh-wf.py")):
         return True
     if _TAURI_CONF_RE.search(p) and is_version_only_tauri_conf(p, base_ref=base_ref):
         return True

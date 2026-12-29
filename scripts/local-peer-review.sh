@@ -51,14 +51,15 @@ fi
 
 ensure_safe_state_path() {
   local sp="$1"
+  local base_stop="${2:-$REPO_ROOT}"
   local cur="$sp"
-  [[ "$cur" != /* ]] && cur="${REPO_ROOT}/${cur#./}"
+  [[ "$cur" != /* ]] && cur="${base_stop}/${cur#./}"
   while [[ -n "$cur" && "$cur" != "/" && "$cur" != "." ]]; do
     if [[ -L "$cur" ]]; then
       echo "ERROR: 拒绝访问包含符号链接的状态路径: ${sp} (发现软链接组件: ${cur})" >&2
       exit 1
     fi
-    [[ "$cur" == "$REPO_ROOT" ]] && break
+    [[ "$cur" == "$base_stop" ]] && break
     cur="$(dirname "$cur")"
   done
 }
@@ -2233,16 +2234,112 @@ parse_r2_convergence() {
   ' "$file"
 }
 
+resolve_minor_ledger_root() {
+  local primary_wt=""
+  primary_wt="$(resolve_primary_worktree_root || true)"
+  if [[ -n "$primary_wt" ]] && [[ ! -L "$primary_wt" ]] && [[ -d "$primary_wt" ]]; then
+    printf '%s\n' "$primary_wt"
+  else
+    printf '%s\n' "$REPO_ROOT"
+  fi
+}
+
+append_minor_entries_to_ledger() {
+  local ledger_root="$1"
+  local ledger_file="$2"
+  local branch_name="$3"
+  local short_sha="$4"
+  local round_tag="$5"
+  local entries_tsv="$6"
+  [[ -n "$entries_tsv" ]] || { echo "0"; return 0; }
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  mkdir -p "${ledger_root}/.wt-meta"
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  if [[ ! -f "$ledger_file" ]]; then
+    {
+      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
+      echo ""
+      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
+      echo ""
+    } > "$ledger_file"
+  fi
+  local new_cnt=0
+  local sev body
+  while IFS=$'\t' read -r sev body; do
+    [[ -n "$sev" && -n "$body" ]] || continue
+    if ! MINOR_NEEDLE="$body" awk '
+      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
+      /^- \[P[23]\] \([^)]*\) / {
+        line = $0
+        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
+        gsub(/[[:blank:]]+/, " ", line)
+        sub(/[[:blank:]]+$/, "", line)
+        if (line == needle) { found = 1; exit }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$ledger_file"; then
+      printf -- '- %s (%s@%s %s) %s\n' "$sev" "$branch_name" "$short_sha" "$round_tag" "$body" >> "$ledger_file"
+      new_cnt=$(( new_cnt + 1 ))
+    fi
+  done <<< "$entries_tsv"
+  printf '%d\n' "$new_cnt"
+}
+
+sync_legacy_local_minor_ledger() {
+  local primary_root="$1"
+  local primary_ledger="$2"
+  if [[ "$primary_root" -ef "$REPO_ROOT" ]]; then
+    return 0
+  fi
+  local local_ledger="${REPO_ROOT}/.wt-meta/minor-ledger.md"
+  [[ -e "$local_ledger" || -L "$local_ledger" ]] || return 0
+  ensure_safe_state_path "$local_ledger" "$REPO_ROOT"
+  [[ -f "$local_ledger" ]] || return 0
+  ensure_safe_state_path "$primary_ledger" "$primary_root"
+  mkdir -p "${primary_root}/.wt-meta"
+  ensure_safe_state_path "$primary_ledger" "$primary_root"
+  if [[ ! -f "$primary_ledger" ]]; then
+    {
+      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
+      echo ""
+      echo "<!-- Persistent primary-worktree untracked backlog (survives linked worktree removal). Do NOT fix during PR landing. -->"
+      echo ""
+    } > "$primary_ledger"
+  fi
+  local minor_line_re='^- \[P[23]\] \('
+  while IFS= read -r lline; do
+    [[ "$lline" =~ $minor_line_re ]] || continue
+    local lbody
+    lbody="$(printf '%s\n' "$lline" | awk '{ sub(/^- \[P[23]\] \([^)]*\) /, ""); gsub(/[[:blank:]]+/, " "); sub(/[[:blank:]]+$/, ""); print }')"
+    [[ -n "$lbody" ]] || continue
+    if ! MINOR_NEEDLE="$lbody" awk '
+      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
+      /^- \[P[23]\] \([^)]*\) / {
+        line = $0
+        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
+        gsub(/[[:blank:]]+/, " ", line)
+        sub(/[[:blank:]]+$/, "", line)
+        if (line == needle) { found = 1; exit }
+      }
+      END { exit (found ? 0 : 1) }
+    ' "$primary_ledger"; then
+      printf '%s\n' "$lline" >> "$primary_ledger"
+    fi
+  done < "$local_ledger"
+}
+
 record_minor_ledger() {
   local verdict_file="$1"
   local branch_name="$2"
   local head_sha="$3"
   local round_tag="$4"
   [[ -f "$verdict_file" ]] || return 0
-  local wt_meta_dir="${REPO_ROOT}/.wt-meta"
-  local ledger_file="${wt_meta_dir}/minor-ledger.md"
-  ensure_safe_state_dir "$wt_meta_dir"
-  ensure_safe_state_path "$ledger_file"
+  local ledger_root
+  ledger_root="$(resolve_minor_ledger_root)"
+  local ledger_file="${ledger_root}/.wt-meta/minor-ledger.md"
+  # Validate only the ledger file and its ancestor path (never recursively scan .wt-meta/release-qa/staged-app symlinks)
+  ensure_safe_state_path "$ledger_file" "$ledger_root"
+  sync_legacy_local_minor_ledger "$ledger_root" "$ledger_file"
 
   local extracted
   extracted="$(awk '
@@ -2272,38 +2369,12 @@ record_minor_ledger() {
   ' "$verdict_file")"
   [[ -n "$extracted" ]] || return 0
 
-  if [[ ! -f "$ledger_file" ]]; then
-    {
-      echo "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)"
-      echo ""
-      echo "<!-- Untracked local backlog; do NOT fix during PR landing. Batch-clean periodically or sync to GitHub Minor Backlog Issue. -->"
-      echo ""
-    } > "$ledger_file"
-  fi
-
   local short_sha="${head_sha:0:7}"
-  local new_cnt=0
-  local sev body
-  while IFS=$'\t' read -r sev body; do
-    [[ -n "$sev" && -n "$body" ]] || continue
-    if ! MINOR_NEEDLE="$body" awk '
-      BEGIN { needle = ENVIRON["MINOR_NEEDLE"]; found = 0 }
-      /^- \[P[23]\] \([^)]*\) / {
-        line = $0
-        sub(/^- \[P[23]\] \([^)]*\) /, "", line)
-        gsub(/[[:blank:]]+/, " ", line)
-        sub(/[[:blank:]]+$/, "", line)
-        if (line == needle) { found = 1; exit }
-      }
-      END { exit (found ? 0 : 1) }
-    ' "$ledger_file"; then
-      printf -- '- %s (%s@%s %s) %s\n' "$sev" "$branch_name" "$short_sha" "$round_tag" "$body" >> "$ledger_file"
-      new_cnt=$(( new_cnt + 1 ))
-    fi
-  done <<< "$extracted"
+  local new_cnt
+  new_cnt="$(append_minor_entries_to_ledger "$ledger_root" "$ledger_file" "$branch_name" "$short_sha" "$round_tag" "$extracted")"
 
   if (( new_cnt > 0 )); then
-    echo "[Minor Ledger] 已自动登记 ${new_cnt} 条非阻断 P2/P3 项至 .wt-meta/minor-ledger.md（本 PR 严禁为此修改或重跑 CI，请攒批清理；查看命令: scripts/local-peer-review.sh minors）。"
+    echo "[Minor Ledger] 已自动登记 ${new_cnt} 条非阻断 P2/P3 项至主工作树持久台账 ${ledger_file}（跨 Worktree 回收不丢失；本 PR 严禁为此修改或重跑 CI，查看命令: scripts/local-peer-review.sh minors）。"
   fi
 }
 
@@ -2527,7 +2598,7 @@ EOF
 【封账核销纪律 — 严禁移动球门】：
 1. 逐条核销下方《第 1 轮契约深审账单》中的 [C1]..[Ck] 是否已在修订版蓝图中彻底闭环明确（或被合理申诉证据证伪），必须按 "- [C1]: RESOLVED" 或 "- [C1]: UNRESOLVED (仍缺失的具体契约定义)" 逐项标明；
 2. 检查本次蓝图修订增量本身是否引入了新的自相矛盾或破坏性契约漏洞；严禁对 R1 未报错的未改动章节追加新挑刺！
-3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT，否则标为 NONE。
+3. 若未核销项涉及业务产品目标根本冲突或必须破坏外部已发布协议需人类拍板，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若同一契约校验/启发式规则已连续 2 轮出现同构边角料，将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构止损熔断；否则标为 NONE。
 
 === 第 1 轮契约深审封账账单 (spec-r1-ledger.md) ===
 EOF
@@ -2556,7 +2627,7 @@ EOF
 请逐条输出 [C1]..[Ck] 的 RESOLVED / UNRESOLVED 核销结论，并在末尾最后四行严格输出：
 UNRESOLVED_COUNT: <剩余未解决的R1契约阻断项整数>
 NEW_REGRESSIONS: <本次修订新引入的确凿P0/P1契约缺陷整数>
-ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT>
+ESCALATION_REASON: <NONE 或 ARCH_CONTRACT_CONFLICT 或 ISOMORPHIC_STOP_LOSS>
 VERDICT: APPROVED
 （或当 UNRESOLVED_COUNT + NEW_REGRESSIONS > 0 时最后一行输出 VERDICT: CHANGES_REQUESTED）
 EOF
@@ -2566,8 +2637,9 @@ EOF
     run_peer_llm "$SPEC_R2_PROMPT" "$SPEC_R2_OUT" "DEEP"
     VERDICT="$(require_valid_verdict "$SPEC_R2_OUT")"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-last.snapshot.md"
+    IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_C" == "NONE" ]]; then
       {
         printf 'SPEC_REL_PATH=%q\n' "$SPEC_REL"
         printf 'SPEC_R1_SHA256=%q\n' "$SPEC_R1_SHA256"
@@ -2587,12 +2659,13 @@ EOF
       exit 0
     else
       rm -f "${SPEC_DIR}/SPEC_APPROVED"
-      IFS='|' read -r UNRES_C NEW_REG_C ESC_C <<< "$(parse_r2_convergence "$SPEC_R2_OUT" "${SPEC_BLOCKER_COUNT:-1}")"
       TOT_REM_C=$(( UNRES_C + NEW_REG_C ))
       CAN_SPEC_R3=0
       SPEC_HALT_WHY=""
       if [[ "$ESC_C" == "ARCH_CONTRACT_CONFLICT" ]]; then
         SPEC_HALT_WHY="涉及跨系统/外部协议根本冲突 (ARCH_CONTRACT_CONFLICT)"
+      elif [[ "$ESC_C" == "ISOMORPHIC_STOP_LOSS" ]]; then
+        SPEC_HALT_WHY="同一契约校验/启发式规则连续 2 轮出现同构边角料，触发架构止损熔断 (ISOMORPHIC_STOP_LOSS)"
       elif [[ "$PURE_SPEC_REBUTTAL" == "1" ]]; then
         SPEC_HALT_WHY="未修订蓝图仅提交申诉且被独立架构审计驳回"
       elif (( TOT_REM_C < ${SPEC_BLOCKER_COUNT:-1} )); then
@@ -3118,8 +3191,9 @@ EOF
     run_peer_llm "$R2_PROMPT" "$R2_OUT" "$R2_PROFILE"
     VERDICT="$(require_valid_verdict "$R2_OUT")"
     record_minor_ledger "$R2_OUT" "$CURRENT_BRANCH" "$CURRENT_SHA" "R2"
+    IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
 
-    if [[ "$VERDICT" == "APPROVED" ]]; then
+    if [[ "$VERDICT" == "APPROVED" && "$ESC_REASON" == "NONE" ]]; then
       {
         printf 'PARENT_REF=%q\n' "$PARENT_REF"
         printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
@@ -3147,7 +3221,6 @@ EOF
       exit 0
     else
       rm -f "${STATE_DIR}/APPROVED"
-      IFS='|' read -r UNRESOLVED_CNT NEW_REG_CNT ESC_REASON <<< "$(parse_r2_convergence "$R2_OUT" "${R1_BLOCKER_COUNT:-1}")"
       TOTAL_REMAINING=$(( UNRESOLVED_CNT + NEW_REG_CNT ))
       CAN_AUTO_R3=0
       HALT_REASON=""
@@ -3518,17 +3591,17 @@ EOF
     ;;
 
   minors)
-    WT_META_DIR="${REPO_ROOT}/.wt-meta"
-    LEDGER_FILE="${WT_META_DIR}/minor-ledger.md"
-    ensure_safe_state_dir "$WT_META_DIR"
-    ensure_safe_state_path "$LEDGER_FILE"
+    LEDGER_ROOT="$(resolve_minor_ledger_root)"
+    LEDGER_FILE="${LEDGER_ROOT}/.wt-meta/minor-ledger.md"
+    ensure_safe_state_path "$LEDGER_FILE" "$LEDGER_ROOT"
+    sync_legacy_local_minor_ledger "$LEDGER_ROOT" "$LEDGER_FILE"
     if [[ ! -f "$LEDGER_FILE" ]] || ! grep -Eq '^- \[P[23]\]' "$LEDGER_FILE"; then
-      echo "[Minor Ledger] 当前工作树无未清理的 P2/P3 非阻断台账项。"
+      echo "[Minor Ledger] 当前仓库主工作树台账 (${LEDGER_FILE}) 无未清理的 P2/P3 非阻断项。"
       exit 0
     fi
     cat "$LEDGER_FILE"
     echo ""
-    echo "[提示] P2/P3 台账项严禁在业务 PR 落地门禁期间修复；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。"
+    echo "[提示] 主工作树持久台账路径: ${LEDGER_FILE}（跨 Worktree 回收自动保留）；攒满 15–20 条或阶段收口时可同步至 GitHub Issue ([Ledger] Minor Review Backlog) 或单开 1 个 chore/minor-cleanup PR 集中清理。"
     ;;
 
   reset)
