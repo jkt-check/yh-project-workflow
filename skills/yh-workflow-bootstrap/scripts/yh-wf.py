@@ -4616,7 +4616,7 @@ def _locate_gate5_run_span(step_txt: str) -> Optional[Tuple[int, int, List[str]]
     run_after = ""
     for i in range(step_item_idxs[0], len(lines)):
         ln_no_eol = lines[i].rstrip("\r\n")
-        m_r = re.match(r"^(?:      -[ \t]+|        )run:[ \t]*(.*)$", ln_no_eol)
+        m_r = re.match(r"^(?:      -[ \t]+|        )['\"]?run['\"]?:[ \t]*(.*)$", ln_no_eol)
         if m_r:
             run_idx = i
             run_after = m_r.group(1)
@@ -4678,11 +4678,11 @@ def _replace_gate5_step_run_cmd(step_txt: str, cmd_body: str) -> Optional[str]:
     lines = step_txt.splitlines(True)
     indented_body = format_yaml_run_lines(cmd_body)
     first_ln = lines[run_start]
-    is_dash_run = bool(re.match(r"^      -[ \t]+run:", first_ln))
+    is_dash_run = bool(re.match(r"^      -[ \t]+['\"]?run['\"]?:", first_ln))
     new_run_hdr = ("      - run: |2\n" if is_dash_run else "        run: |2\n")
     new_run_blk = f"{new_run_hdr}{indented_body}\n"
     rebuilt = "".join(lines[:run_start]) + new_run_blk + "".join(lines[run_end:])
-    has_env = any(re.match(r"^(?:      -[ \t]+|        )env:(?:[ \t]|$)", ln.rstrip("\r\n")) for ln in lines)
+    has_env = any(re.match(r"^(?:      -[ \t]+|        )['\"]?env['\"]?:(?:[ \t]|$)", ln.rstrip("\r\n")) for ln in lines)
     if not has_env and not is_dash_run:
         r_lines = rebuilt.splitlines(True)
         for ri, rln in enumerate(r_lines):
@@ -4739,17 +4739,245 @@ def _is_complete_single_line_yaml_scalar(raw_after_colon: str) -> bool:
     return True
 
 
-def _ensure_gate5_stack_guard(step_txt: str) -> Tuple[str, bool]:
-    """Attach `if: steps.shas.outputs.run_gate5 == 'true'` ONLY to canonical single-line `- name:` Gate 5 steps without `if:`.
+def _format_gate5_if_yaml_scalar(expr: str, flow_style: bool) -> str:
+    if flow_style:
+        return json.dumps(expr, ensure_ascii=False)
+    if ": " in expr or " #" in expr or "\n" in expr or "\r" in expr or expr.endswith(":"):
+        return json.dumps(expr, ensure_ascii=False)
+    return expr
 
-    Returns `(step_text, skipped_custom_step)`. Non-canonical or custom steps (existing `if:`, `- run:` / `- env:` first,
-    multiline `name:`, quoted keys, etc.) are preserved byte-for-byte verbatim so anchors, YAML 1.1 scalars (`on`/`off`),
-    comments, and custom logic are never rewritten or corrupted.
+
+def _find_gate5_node_in_workflow_doc(root: object, yaml_mod: object, g5_start: int, g5_end: int) -> Optional[object]:
+    """Locate the Gate 5 MappingNode inside a full-workflow `yaml.compose` AST matching `[g5_start, g5_end]`."""
+    MappingNode = getattr(yaml_mod, "MappingNode")
+    SequenceNode = getattr(yaml_mod, "SequenceNode")
+    ScalarNode = getattr(yaml_mod, "ScalarNode")
+    if not isinstance(root, MappingNode):
+        return None
+    jobs_node = None
+    for jk, jv in root.value:
+        if isinstance(jk, ScalarNode) and jk.value == "jobs" and isinstance(jv, MappingNode):
+            jobs_node = jv
+            break
+    if jobs_node is None:
+        return None
+    for _, job_val in jobs_node.value:
+        if not isinstance(job_val, MappingNode):
+            continue
+        for sk, sv in job_val.value:
+            if isinstance(sk, ScalarNode) and sk.value == "steps" and isinstance(sv, SequenceNode):
+                for item in sv.value:
+                    if isinstance(item, MappingNode):
+                        if item.start_mark.index >= g5_start and item.end_mark.index <= g5_end:
+                            return item
+    return None
+
+
+def _ensure_gate5_stack_guard(step_txt: str, full_wf_text: str = "") -> Tuple[str, bool]:
+    """Attach or merge `steps.shas.outputs.run_gate5 == 'true'` via in-place YAML AST source-span patching.
+
+    Uses PyYAML `yaml.compose()` to locate exact property spans (`start_mark`/`end_mark`) and edits ONLY the `if`
+    property span (or inserts a single `if:` line at an exact mapping boundary), never re-serializing `env`, `run`,
+    anchors (`&`/`*`), YAML 1.1 scalars (`on`/`off`), comments, or sibling jobs. On minimal hosts lacking PyYAML,
+    falls back to a strict canonical-template allowlist and preserves custom steps verbatim with a warning.
     """
     guard_expr = "steps.shas.outputs.run_gate5 == 'true'"
     leading_comments, body_txt = _split_leading_step_comments(step_txt)
+    if not body_txt.strip():
+        return step_txt, True
+
+    try:
+        import yaml as _yaml  # type: ignore
+    except ImportError:
+        _yaml = None
+
+    if _yaml is not None:
+        MappingNode = _yaml.MappingNode
+        SequenceNode = _yaml.SequenceNode
+        ScalarNode = _yaml.ScalarNode
+
+        step_node = None
+        base_off = 0
+        used_full_doc = False
+        doc_prefix = "steps:\n"
+        doc_txt = doc_prefix + body_txt
+        try:
+            root = _yaml.compose(doc_txt)
+            if (
+                isinstance(root, MappingNode)
+                and len(root.value) == 1
+                and isinstance(root.value[0][1], SequenceNode)
+                and len(root.value[0][1].value) == 1
+                and isinstance(root.value[0][1].value[0], MappingNode)
+            ):
+                step_node = root.value[0][1].value[0]
+                base_off = len(doc_prefix)
+        except Exception:
+            step_node = None
+
+        if step_node is None and full_wf_text:
+            g5_off = full_wf_text.find(body_txt)
+            if g5_off != -1:
+                try:
+                    full_root = _yaml.compose(full_wf_text)
+                    found = _find_gate5_node_in_workflow_doc(full_root, _yaml, g5_off, g5_off + len(body_txt))
+                    if isinstance(found, MappingNode):
+                        step_node = found
+                        base_off = g5_off
+                        used_full_doc = True
+                except Exception:
+                    step_node = None
+
+        if step_node is None:
+            return step_txt, True
+
+        orig_non_if_count = 0
+        if_pairs: List[Tuple[object, object]] = []
+        for kn, vn in step_node.value:
+            if isinstance(kn, ScalarNode) and kn.value == "if":
+                if_pairs.append((kn, vn))
+            else:
+                orig_non_if_count += 1
+
+        if len(if_pairs) > 1:
+            return step_txt, True
+
+        new_body: Optional[str] = None
+        expected_if = guard_expr
+
+        if len(if_pairs) == 1:
+            if_k, if_v = if_pairs[0]
+            if not isinstance(if_v, ScalarNode):
+                return step_txt, True
+            if if_v.tag == "tag:yaml.org,2002:null" and str(if_v.value) in ("", "~", "null", "Null", "NULL"):
+                ex_str = ""
+            else:
+                ex_str = re.sub(r"[ \t]*\r?\n[ \t]*", " ", str(if_v.value)).strip()
+            m_wrap = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", ex_str, flags=re.S)
+            if m_wrap:
+                ex_str = m_wrap.group(1).strip()
+            if re.search(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", ex_str):
+                return step_txt, False
+            expected_if = f"{guard_expr} && ({ex_str})" if ex_str else guard_expr
+            yaml_val = _format_gate5_if_yaml_scalar(expected_if, bool(step_node.flow_style))
+
+            in_step_bounds = (
+                step_node.start_mark.index <= if_v.start_mark.index <= if_v.end_mark.index <= step_node.end_mark.index
+            )
+            if in_step_bounds:
+                vs = if_v.start_mark.index - base_off
+                ve = if_v.end_mark.index - base_off
+                if 0 <= vs <= ve <= len(body_txt):
+                    if vs == ve:
+                        if vs > 0 and body_txt[vs - 1] == ":":
+                            new_body = body_txt[:vs] + f" {yaml_val}" + body_txt[ve:]
+                        else:
+                            # Explicit `? if` without `:` line (implicit null value)
+                            step_col = step_node.start_mark.column
+                            line_st = body_txt.rfind("\n", 0, vs) + 1
+                            nl_pre = "" if (line_st == 0 or body_txt[line_st - 1] == "\n") else "\n"
+                            new_body = body_txt[:line_st] + nl_pre + f"{' ' * step_col}: {yaml_val}\n" + body_txt[line_st:]
+                    else:
+                        raw_slice = body_txt[vs:ve]
+                        m_anc = re.match(r"^(&[^\s,\[\]{}]+)[ \t\r\n]+", raw_slice)
+                        anc_prefix = (m_anc.group(1) + " ") if m_anc else ""
+                        nl_suffix = "\n" if raw_slice.endswith("\n") else ""
+                        new_body = body_txt[:vs] + anc_prefix + yaml_val + nl_suffix + body_txt[ve:]
+            else:
+                # `if: *alias` pointing outside Gate 5: replace only the `*alias` token right after key `if` (skipping `#` comments)
+                ke = if_k.end_mark.index - base_off
+                if 0 <= ke <= len(body_txt):
+                    for m_al in re.finditer(r"#[^\n]*|(\*[^\s,\[\]{}]+)", body_txt[ke:]):
+                        if m_al.group(1):
+                            as_i = ke + m_al.start(1)
+                            ae_i = ke + m_al.end(1)
+                            new_body = body_txt[:as_i] + yaml_val + body_txt[ae_i:]
+                            break
+        else:
+            # No existing `if` key: insert ONE single `if:` entry in-place without touching any sibling key/value
+            if step_node.flow_style:
+                se = step_node.end_mark.index - base_off
+                close_i = body_txt.rfind("}", 0, se)
+                if close_i != -1:
+                    prev_i = close_i - 1
+                    while prev_i >= 0 and body_txt[prev_i] in (" ", "\t", "\r", "\n"):
+                        prev_i -= 1
+                    flow_val = _format_gate5_if_yaml_scalar(guard_expr, True)
+                    if prev_i >= 0 and body_txt[prev_i] == "{":
+                        ins_txt = f"if: {flow_val}"
+                    elif prev_i >= 0 and body_txt[prev_i] == ",":
+                        ins_txt = f" if: {flow_val}"
+                    else:
+                        ins_txt = f", if: {flow_val}"
+                    new_body = body_txt[:close_i] + ins_txt + body_txt[close_i:]
+            else:
+                step_col = step_node.start_mark.column
+                ins_line = f"{' ' * step_col}if: {guard_expr}\n"
+                inserted = False
+                if (
+                    len(step_node.value) >= 2
+                    and isinstance(step_node.value[0][0], ScalarNode)
+                    and step_node.value[0][0].value == "name"
+                ):
+                    k1 = step_node.value[1][0]
+                    k1_idx = k1.start_mark.index - base_off
+                    line_st = body_txt.rfind("\n", 0, k1_idx) + 1
+                    if 0 <= line_st <= k1_idx and k1.start_mark.column == step_col and body_txt[line_st:k1_idx] == (" " * step_col):
+                        new_body = body_txt[:line_st] + ins_line + body_txt[line_st:]
+                        inserted = True
+                if not inserted:
+                    se = step_node.end_mark.index - base_off
+                    if 0 <= se <= len(body_txt):
+                        nl_pre = "" if (se == 0 or body_txt[se - 1] == "\n") else "\n"
+                        new_body = body_txt[:se] + nl_pre + ins_line + body_txt[se:]
+
+        if new_body is None:
+            return step_txt, True
+
+        # Post-edit AST verification gate: prove valid YAML, single expected `if`, and zero lost sibling keys
+        try:
+            if used_full_doc and full_wf_text:
+                ver_full = full_wf_text[:base_off] + new_body + full_wf_text[base_off + len(body_txt) :]
+                ver_root = _yaml.compose(ver_full)
+                ver_step = _find_gate5_node_in_workflow_doc(ver_root, _yaml, base_off, base_off + len(new_body))
+            else:
+                ver_root = _yaml.compose(doc_prefix + new_body)
+                ver_step = (
+                    ver_root.value[0][1].value[0]
+                    if (
+                        isinstance(ver_root, MappingNode)
+                        and len(ver_root.value) == 1
+                        and isinstance(ver_root.value[0][1], SequenceNode)
+                        and len(ver_root.value[0][1].value) == 1
+                        and isinstance(ver_root.value[0][1].value[0], MappingNode)
+                    )
+                    else None
+                )
+            if isinstance(ver_step, MappingNode):
+                v_ifs = [vn for kn, vn in ver_step.value if isinstance(kn, ScalarNode) and kn.value == "if"]
+                v_non_ifs = sum(1 for kn, _ in ver_step.value if not (isinstance(kn, ScalarNode) and kn.value == "if"))
+                if (
+                    len(v_ifs) == 1
+                    and isinstance(v_ifs[0], ScalarNode)
+                    and v_ifs[0].value == expected_if
+                    and v_non_ifs == orig_non_if_count
+                ):
+                    return leading_comments + new_body, False
+        except Exception:
+            pass
+
+        return step_txt, True
+
+    # Minimal-host fallback when PyYAML is not installed: strict canonical allowlist (rejects `?` explicit keys, multiline `name:`, custom `if:`)
     body_lines = body_txt.splitlines(True)
     if not body_lines:
+        return step_txt, True
+
+    has_explicit_q_key = any(
+        re.match(r"^(?:      -[ \t]+|        )\?(?:[ \t]|$)", ln.rstrip("\r\n"))
+        for ln in body_lines
+    )
+    if has_explicit_q_key:
         return step_txt, True
 
     has_if_key = any(
@@ -4761,7 +4989,6 @@ def _ensure_gate5_stack_guard(step_txt: str) -> Tuple[str, bool]:
             return step_txt, False
         return step_txt, True
 
-    # Reject any step containing an indent < 6 non-blank, non-comment line (e.g., job boundary)
     for ln in body_lines:
         stripped = ln.strip()
         if not stripped or stripped.startswith("#"):
@@ -4769,7 +4996,6 @@ def _ensure_gate5_stack_guard(step_txt: str) -> Tuple[str, bool]:
         if (len(ln) - len(ln.lstrip(" "))) < 6:
             return step_txt, True
 
-    # Strict canonical allowlist: single-line `      - name: <scalar>` immediately followed by an indent-8 sibling step key
     m_name = re.match(r"^      - name:[ \t]+(.+)$", body_lines[0].rstrip("\r\n"))
     if not m_name or not _is_complete_single_line_yaml_scalar(m_name.group(1)):
         return step_txt, True
@@ -4797,6 +5023,25 @@ def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
             nm_val = _strip_yaml_inline_comment_and_quotes(m_nm.group(1))
             if re.match(gate_pat, nm_val):
                 return True
+    if "Gate " in step_txt:
+        try:
+            import yaml as _yaml  # type: ignore
+
+            _, body_txt = _split_leading_step_comments(step_txt)
+            root = _yaml.compose("steps:\n" + body_txt)
+            if (
+                isinstance(root, _yaml.MappingNode)
+                and len(root.value) == 1
+                and isinstance(root.value[0][1], _yaml.SequenceNode)
+                and len(root.value[0][1].value) == 1
+                and isinstance(root.value[0][1].value[0], _yaml.MappingNode)
+            ):
+                for kn, vn in root.value[0][1].value[0].value:
+                    if isinstance(kn, _yaml.ScalarNode) and kn.value == "name" and isinstance(vn, _yaml.ScalarNode):
+                        if re.match(gate_pat, str(vn.value).strip()):
+                            return True
+        except Exception:
+            pass
     return False
 
 
@@ -4832,7 +5077,10 @@ def _split_gate5_tail_parts(wf_text: str) -> Optional[Tuple[str, str, str]]:
     i = 0
     while i < n:
         ln = lines[i]
-        if re.match(r"^      -(?:[ \t]+['\"]?(?:name|uses|run|id|if|env|with|working-directory|shell|timeout-minutes|continue-on-error)['\"]?:|[ \t]*$)", ln.rstrip("\r\n")):
+        if re.match(
+            r"^      -(?:[ \t]+(?:\?(?:[ \t]|$)|\{|['\"]?(?:name|uses|run|id|if|env|with|working-directory|shell|timeout-minutes|continue-on-error)['\"]?:)|[ \t]*$)",
+            ln.rstrip("\r\n"),
+        ):
             start_i = i
             while start_i > 0:
                 prev_ln = lines[start_i - 1]
@@ -6196,9 +6444,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     wf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
     wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
     ensure_no_symlink_dir_escape(target_root, wf_path)
+    existing_wf_text = ""
     existing_split: Optional[Tuple[str, str, str]] = None
     if not wf_path.is_symlink() and wf_path.is_file():
-        existing_split = _split_gate5_tail_parts(wf_path.read_text(encoding="utf-8", errors="replace"))
+        existing_wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+        existing_split = _split_gate5_tail_parts(existing_wf_text)
 
     def _render_gate5_step(cmd_body: str) -> str:
         indented_body = format_yaml_run_lines(cmd_body)
@@ -6216,21 +6466,21 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if args.gate5_cmd is not None:
         if existing_split is not None:
             pre_s, g5_s_old, post_s = existing_split
-            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(
-                _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
-            )
+            g5_replaced = _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
+            wf_ctx = existing_wf_text.replace(g5_s_old, g5_replaced, 1) if g5_s_old in existing_wf_text else existing_wf_text
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
         else:
             g5_replacement = _render_gate5_step(str(args.gate5_cmd))
     elif existing_split is not None:
         pre_s, g5_s, post_s = existing_split
         if _is_uninitialized_gate5_step(g5_s):
-            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(
-                _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
-            )
+            g5_replaced = _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
+            wf_ctx = existing_wf_text.replace(g5_s, g5_replaced, 1) if g5_s in existing_wf_text else existing_wf_text
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
         else:
-            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_s)
+            g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_s, full_wf_text=existing_wf_text)
             g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
     else:
         g5_replacement = _render_gate5_step(full_verify_cmd)
@@ -6514,8 +6764,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if gate5_custom_guard_skipped:
         warnings.append(
             "Custom Gate 5 step in .github/workflows/agent-pr-gate.yml was preserved verbatim without auto-injecting "
-            "`if: steps.shas.outputs.run_gate5 == 'true'`. Add that condition manually (or re-run with --gate5-cmd) "
-            "to skip Gate 5 on non-bottom stack PRs and Drafts."
+            "`if: steps.shas.outputs.run_gate5 == 'true'`. Add that condition manually to skip Gate 5 on non-bottom stack PRs and Drafts."
         )
 
     return {
