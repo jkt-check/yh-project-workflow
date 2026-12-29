@@ -5023,6 +5023,12 @@ def _step_has_gate_name(step_txt: str, gate_pat: str) -> bool:
             nm_val = _strip_yaml_inline_comment_and_quotes(m_nm.group(1))
             if re.match(gate_pat, nm_val):
                 return True
+        if "{" in ln and "name" in ln:
+            m_fl = re.search(r"(?:^|[{, \t])['\"]?name['\"]?[ \t]*:[ \t]*(\"[^\"]*\"|'[^']*'|[^,}#]+)", ln)
+            if m_fl:
+                nm_fl = _strip_yaml_inline_comment_and_quotes(m_fl.group(1))
+                if re.match(gate_pat, nm_fl):
+                    return True
     if "Gate " in step_txt:
         try:
             import yaml as _yaml  # type: ignore

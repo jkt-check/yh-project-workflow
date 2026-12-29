@@ -1757,6 +1757,19 @@ spec_rebuttal_cksum() {
   fi
 }
 
+spec_decision_cksum() {
+  local sdir="$1"
+  local dfile="${sdir}/human-decisions.md"
+  if [[ -e "$dfile" || -L "$dfile" ]]; then
+    ensure_safe_state_path "$dfile"
+  fi
+  if [[ -f "$dfile" ]] && [[ -s "$dfile" ]]; then
+    cksum < "$dfile" | awk '{print $1 ":" $2}'
+  else
+    echo ""
+  fi
+}
+
 is_secret_or_noisy_path() {
   local rel="$1"
   case "$rel" in
@@ -2085,6 +2098,18 @@ write_filtered_diff() {
 rebuttal_cksum() {
   if [[ -f "${STATE_DIR}/rebuttal.md" ]] && [[ -s "${STATE_DIR}/rebuttal.md" ]]; then
     cksum < "${STATE_DIR}/rebuttal.md" | awk '{print $1 ":" $2}'
+  else
+    echo ""
+  fi
+}
+
+decision_cksum() {
+  local dfile="${STATE_DIR}/human-decisions.md"
+  if [[ -e "$dfile" || -L "$dfile" ]]; then
+    ensure_safe_state_path "$dfile"
+  fi
+  if [[ -f "$dfile" ]] && [[ -s "$dfile" ]]; then
+    cksum < "$dfile" | awk '{print $1 ":" $2}'
   else
     echo ""
   fi
@@ -2554,7 +2579,7 @@ EOF
     fi
     if [[ -f "${SPEC_DIR}/SPEC_APPROVED" ]]; then
       echo "[Info] 检测到 '${SPEC_REL}' 在获批后发生了内容变更，旧 SPEC_APPROVED 印章自动失效，重新启动第 1 轮契约深审..."
-      rm -f "${SPEC_DIR}/SPEC_APPROVED" "${SPEC_DIR}/spec-state.env" "${SPEC_DIR}/rebuttal.md" "${SPEC_DIR}"/spec-r*
+      rm -f "${SPEC_DIR}/SPEC_APPROVED" "${SPEC_DIR}/spec-state.env" "${SPEC_DIR}/rebuttal.md" "${SPEC_DIR}/human-decisions.md" "${SPEC_DIR}"/spec-r*
     elif [[ -f "${SPEC_DIR}/spec-state.env" || -L "${SPEC_DIR}/spec-state.env" ]]; then
       safe_source_state_file "${SPEC_DIR}/spec-state.env"
       if [[ "${SPEC_HALTED_42:-0}" == "1" ]]; then
@@ -2568,6 +2593,10 @@ EOF
       fi
     fi
 
+    if [[ -e "${SPEC_DIR}/human-decisions.md" || -L "${SPEC_DIR}/human-decisions.md" ]]; then
+      ensure_safe_state_path "${SPEC_DIR}/human-decisions.md"
+      rm -f "${SPEC_DIR}/human-decisions.md"
+    fi
     SPEC_PROMPT="${SPEC_DIR}/spec-r1-prompt.txt"
     SPEC_LEDGER="${SPEC_DIR}/spec-r1-ledger.md"
     cp -f "$SPEC_FILE" "${SPEC_DIR}/spec-r1.snapshot.md"
@@ -2624,6 +2653,7 @@ EOF
       printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
       printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_LEDGER"
       printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' ""
       printf 'SPEC_BLOCKER_COUNT=%d\n' "$SPEC_CNT"
       printf 'SPEC_ROUND=1\n'
       printf 'SPEC_MAX_ROUNDS=2\n'
@@ -2747,6 +2777,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=2\n'
         printf 'SPEC_MAX_ROUNDS=2\n'
@@ -2784,6 +2815,7 @@ EOF
           printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
           printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
           printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
           printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
           printf 'SPEC_ROUND=2\n'
           printf 'SPEC_MAX_ROUNDS=3\n'
@@ -2801,6 +2833,7 @@ EOF
           printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
           printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R2_OUT"
           printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+          printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
           printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
           printf 'SPEC_ROUND=2\n'
           printf 'SPEC_MAX_ROUNDS=2\n'
@@ -2848,11 +2881,14 @@ EOF
       exit 42
     fi
     CUR_SPEC_REB="$(spec_rebuttal_cksum "$SPEC_DIR")"
-    if [[ "$CUR_SPEC_HASH" == "${SPEC_LAST_SHA256:-}" ]]; then
-      if [[ -z "$CUR_SPEC_REB" ]] || [[ "$CUR_SPEC_REB" == "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
-        echo "ERROR: 契约蓝图 '${SPEC_REL}' 相较上一轮未发生任何修改（且 rebuttal.md 未更新，本次未扣减轮次）。" >&2
-        exit 1
-      fi
+    CUR_SPEC_DEC="$(spec_decision_cksum "$SPEC_DIR")"
+    HAS_NEW_SPEC_REB=0
+    [[ -n "$CUR_SPEC_REB" && "$CUR_SPEC_REB" != "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}" ]] && HAS_NEW_SPEC_REB=1
+    HAS_NEW_SPEC_DEC=0
+    [[ -n "$CUR_SPEC_DEC" && "$CUR_SPEC_DEC" != "${SPEC_CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_SPEC_DEC=1
+    if [[ "$CUR_SPEC_HASH" == "${SPEC_LAST_SHA256:-}" ]] && (( HAS_NEW_SPEC_REB == 0 && HAS_NEW_SPEC_DEC == 0 )); then
+      echo "ERROR: 契约蓝图 '${SPEC_REL}' 相较上一轮未发生任何修改（且 rebuttal.md 与人类 --decision 裁决均未更新，本次未扣减轮次）。" >&2
+      exit 1
     fi
 
     NEXT_SPEC_ROUND=$(( SPEC_ROUND + 1 ))
@@ -2865,7 +2901,16 @@ EOF
     {
       cat <<EOF
 你是独立无状态只读首席架构契约审计官（第 ${NEXT_SPEC_ROUND} 轮：契约蓝图残余尾项终审收口 / Final Sealed Spec Verification）。
-【终审封账免追诉铁律】：所有在前序核销记录中已标为 RESOLVED 的 [Ci] 契约项永久销号免追诉，严禁翻案！本轮仅核查上一轮残留的 UNRESOLVED 尾项是否在本次修订中彻底闭环，以及本次修订是否引入与存量仓库冲突的新契约矛盾。
+【终审封账免追诉铁律】：所有在前序核销记录中已标为 RESOLVED 的 [Ci] 契约项永久销号免追诉，严禁翻案！本轮仅核查上一轮残留的 UNRESOLVED 尾项是否在本次修订中彻底闭环，以及本次修订是否引入与存量仓库冲突的新契约矛盾。若下方存在《人类开发者权威拍板裁决》，其优先级高于第 1 轮原始账单中与之冲突的旧要求，凡已被人类降级或收窄范围的条款必须直接标为 RESOLVED。
+EOF
+      if [[ -s "${SPEC_DIR}/human-decisions.md" ]]; then
+        cat <<'EOF'
+
+=== 人类开发者权威拍板裁决 (human-decisions.md — 最高优先级约束，无状态评审员必须严格服从！) ===
+EOF
+        cat "${SPEC_DIR}/human-decisions.md"
+      fi
+      cat <<'EOF'
 
 === 第 1 轮契约深审账单 ===
 EOF
@@ -2879,7 +2924,7 @@ EOF
       printf '\n=== 架构申诉说明 (如有) ===\n'
       if [[ -f "${SPEC_DIR}/rebuttal.md" ]]; then cat "${SPEC_DIR}/rebuttal.md"; else echo "（无申诉说明）"; fi
       printf '\n=== 本轮新增修订 Diff ===\n'
-      if [[ -s "$SPEC_STEP_DIFF" ]]; then cat "$SPEC_STEP_DIFF"; else echo "（本轮未修改蓝图正文，请结合上方架构申诉说明核对）"; fi
+      if [[ -s "$SPEC_STEP_DIFF" ]]; then cat "$SPEC_STEP_DIFF"; else echo "（本轮未修改蓝图正文，请结合上方人类拍板裁决与架构申诉说明核对）"; fi
       printf '\n=== 自 R1 以来的累计蓝图修订 Diff ===\n'
       cat "$SPEC_CUM_DIFF"
       printf '\n=== 存量仓库上下文核对 ===\n'
@@ -2908,6 +2953,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "$CUR_SPEC_DEC"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
         printf 'SPEC_MAX_ROUNDS=%d\n' "${SPEC_MAX_ROUNDS:-3}"
@@ -2928,6 +2974,7 @@ EOF
         printf 'SPEC_LAST_SHA256=%q\n' "$CUR_SPEC_HASH"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "$SPEC_R3_OUT"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_SPEC_REB"
+        printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "$CUR_SPEC_DEC"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "$NEXT_SPEC_ROUND"
         printf 'SPEC_MAX_ROUNDS=%d\n' "${SPEC_MAX_ROUNDS:-3}"
@@ -3014,7 +3061,7 @@ EOF
 
     if [[ -f "${STATE_DIR}/APPROVED" ]]; then
       echo "[Info] 检测到在旧 APPROVED 快照之后又新增了提交，旧通行证自动失效，正在基于父基线 ${PARENT_REF} 重新执行 R1 封账初审..."
-      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}"/r*-*
+      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
     fi
 
     run_deterministic_preflight
@@ -3054,6 +3101,10 @@ EOF
       exit 0
     fi
 
+    if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
+      ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
+      rm -f "${STATE_DIR}/human-decisions.md"
+    fi
     R1_PROMPT="${STATE_DIR}/r1-prompt.txt"
     R1_LEDGER="${STATE_DIR}/r1-ledger.md"
     {
@@ -3066,7 +3117,9 @@ EOF
    - P0（必拦）：可复现崩溃/空指针/数据丢失损坏、可利用鉴权绕过/注入/密钥泄露、越界篡改保护文件、破坏主干编译或既有功能；
    - P1（必拦）：正常路径核心状态机/业务逻辑错误、并发竞态/死锁/事务漏回滚、重构破坏外部行为等价、违反下方脊柱契约红线、核心变更缺失有效单测。
 2. P2/P3 一律免拦并自动入台账：变量命名偏好、函数拆分品味、注释措辞、假想未来扩展性、代码风格、已被类型系统/调用方/错误出口兜底的防御性冗余，以及显式声明为 Defense-in-Depth 非授权边界的边角料，一律不得作为阻断项（严禁输出 CHANGES_REQUESTED）。请将此类非阻断观察统一写在末尾 === NON_BLOCKING_MINORS (P2/P3) === 小节（每条格式 "- [P2] 文件:行号 — 简述" 或 "- [P3] ..."，无则写 NONE），供脚本自动登记台账并在后续集中清理；随业务提交同车新增/更新的常规 docs/solutions/**/*.md 疑难经验沉淀属合法伴生文档（只要未泄露真实凭据且技术描述与代码一致，严禁判为越界混装）。
-3. 禁止用正则启发式充当可执行语言授权边界：若代码试图用 ad-hoc 正则/行扫描解析 Bash/SQL/HTML/JS 来充当安全授权边界，指出其应改用闭式机制（白名单/AST 解析器/模板哈希/OS 沙箱/显式确认），严禁陷入逐个枚举正则绕过边角料的打地鼠评审。
+3. 禁止用正则启发式充当可执行语言授权边界，同时严禁非安全边界边角料泛化：
+   - 若代码试图用 ad-hoc 正则/行扫描解析 Bash/SQL/HTML/JS 来充当安全授权边界，指出其应改用闭式机制（白名单/AST 解析器/模板哈希/OS 沙箱/显式确认），严禁陷入逐个枚举正则绕过边角料的打地鼠评审；
+   - 【非安全边界防泛化 P1 门槛】：对于非安全授权边界的便利工具、脚手架、热升级器或配置辅助脚本，只要主流正常输入工作完备且对异常/未支持输入具备无损保留或 fail-closed 安全兜底，极罕见人工合成语法边角料（如显式 YAML 复杂键 `? key`、跨步锚点复用、非常规嵌套格式等真实工程极少出现的构造）严禁判为 P0/P1 阻断或要求泛化重写，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) === 台账！
 4. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
 EOF
       if [[ "$REVIEW_MODE" == "contract" ]]; then
@@ -3167,6 +3220,7 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
       printf 'LAST_VERDICT_FILE=%q\n' "$R1_LEDGER"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+      printf 'CONSUMED_DECISION_CKSUM=%q\n' ""
       printf 'R1_BLOCKER_COUNT=%d\n' "$R1_BLOCKER_COUNT"
       printf 'ROUND_COUNT=1\n'
       printf 'MAX_ROUNDS=2\n'
@@ -3260,7 +3314,7 @@ EOF
 2. 严禁对第 1 轮未报错的未改动代码追加任何新意见！严禁因命名、风格、重构品味等 P2/P3 事项阻断放行！（随修复补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码修复一致，严禁将其计入 NEW_REGRESSIONS 或判为越界混装。）
 3. 若当前为 contract 脊柱契约深审模式，必须严查要求补齐的序列化往返/缺省兼容黄金单测或强类型不变量是否包含真实有效断言（严禁以 #[ignore]、.skip 或空测试体糊弄过关）。
 4. 若未核销项属于「必须破坏已发布的公共接口契约/生产 DB 表结构或产品需求本身存在根本矛盾，AI 无权擅自决定」，将 ESCALATION_REASON 标为 ARCH_CONTRACT_CONFLICT；若仅属常规契约边界补齐或补充/强化单测断言，必须标为 NONE。
-5. 【同类缺陷 2 轮架构止损红线（Anti-Whack-a-Mole）】：若同一函数/模块（尤其是试图用正则或启发式规则解析 Bash/SQL/HTML/JS 等可执行语言的安全校验）已连续 2 轮出现同构绕过或边角料缺陷，严禁要求第 3 轮继续叠正则补丁！必须将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构重置熔断（切换白名单/真实解析器/模板哈希校验/OS 权限隔离，或显式声明 Defense-in-Depth 非安全边界并降级为 P2 台账）。非阻断 P2/P3 观察仍只写入 === NON_BLOCKING_MINORS (P2/P3) ===，严禁计入 UNRESOLVED_COUNT 或 NEW_REGRESSIONS。
+5. 【同类缺陷 2 轮架构止损与非安全边界防泛化红线（Anti-Whack-a-Mole）】：若同一函数/模块（尤其是试图用正则或启发式规则解析 Bash/SQL/HTML/JS 等可执行语言的安全校验）已连续 2 轮出现同构绕过或边角料缺陷，严禁要求第 3 轮继续叠正则补丁！必须将 ESCALATION_REASON 标为 ISOMORPHIC_STOP_LOSS 立即触发架构重置熔断（切换白名单/真实解析器/模板哈希校验/OS 权限隔离，或显式声明 Defense-in-Depth 非安全边界并降级为 P2 台账）。对于非安全授权边界的便利工具/热升级器，只要主流场景完备且异常输入已无损保留或安全兜底，极罕见人工合成语法边角料（如显式 `? key`、跨步锚点复用等）严禁判 P0/P1 阻断或计入 NEW_REGRESSIONS，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) ===。
 
 === 第 1 轮封账账单 (r1-ledger.md) ===
 EOF
@@ -3305,6 +3359,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=2\n'
         printf 'MAX_ROUNDS=2\n'
@@ -3351,6 +3406,7 @@ EOF
           printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
           printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
           printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
           printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
           printf 'ROUND_COUNT=2\n'
           printf 'MAX_ROUNDS=3\n'
@@ -3374,6 +3430,7 @@ EOF
           printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
           printf 'LAST_VERDICT_FILE=%q\n' "$R2_OUT"
           printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+          printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
           printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
           printf 'ROUND_COUNT=2\n'
           printf 'MAX_ROUNDS=2\n'
@@ -3423,13 +3480,16 @@ EOF
     CURRENT_SHA="$(git rev-parse HEAD)"
     BASE_R_SHA="${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
     CUR_REB_CKSUM="$(rebuttal_cksum)"
+    CUR_DEC_CKSUM="$(decision_cksum)"
+    HAS_NEW_REB=0
+    [[ -n "$CUR_REB_CKSUM" && "$CUR_REB_CKSUM" != "${CONSUMED_REBUTTAL_CKSUM:-}" ]] && HAS_NEW_REB=1
+    HAS_NEW_DEC=0
+    [[ -n "$CUR_DEC_CKSUM" && "$CUR_DEC_CKSUM" != "${CONSUMED_DECISION_CKSUM:-}" ]] && HAS_NEW_DEC=1
 
-    if [[ "$CURRENT_SHA" == "$BASE_R_SHA" ]]; then
-      if [[ -z "$CUR_REB_CKSUM" ]] || [[ "$CUR_REB_CKSUM" == "${CONSUMED_REBUTTAL_CKSUM:-}" ]]; then
-        echo "ERROR: HEAD 仍停留在上一轮快照 (${BASE_R_SHA:0:7})，未检测到新的收口修复与单测 commit（且 rebuttal.md 未更新，本次未扣减轮次）。" >&2
-        exit 1
-      fi
-    elif ! git merge-base --is-ancestor "$BASE_R_SHA" "$CURRENT_SHA" || ! git merge-base --is-ancestor "$PRE_FIX_SHA" "$CURRENT_SHA"; then
+    if [[ "$CURRENT_SHA" == "$BASE_R_SHA" ]] && (( HAS_NEW_REB == 0 && HAS_NEW_DEC == 0 )); then
+      echo "ERROR: HEAD 仍停留在上一轮快照 (${BASE_R_SHA:0:7})，未检测到新的收口修复与单测 commit（且 rebuttal.md 与人类 --decision 裁决均未更新，本次未扣减轮次）。" >&2
+      exit 1
+    elif [[ "$CURRENT_SHA" != "$BASE_R_SHA" ]] && ( ! git merge-base --is-ancestor "$BASE_R_SHA" "$CURRENT_SHA" || ! git merge-base --is-ancestor "$PRE_FIX_SHA" "$CURRENT_SHA" ); then
       echo "ERROR: 检测到 git commit --amend 或 rebase 改写了封账评审基线 (${BASE_R_SHA:0:7})！严禁改写历史抹除对比基线；确需重开请经人类确认后执行 reset。" >&2
       exit 1
     fi
@@ -3453,13 +3513,23 @@ EOF
 你是独立无状态只读代码评审员（第 ${NEXT_ROUND} 轮：封账残余尾项终审收口 / Final Sealed Tail Verification）。
 当前分支: ${CURRENT_BRANCH} | 评审模式: ${REVIEW_MODE:-standard} | 本轮新增收口补丁: ${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7} | 累计修复范围: ${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}
 
-【终审封账免追诉铁律 — 违反即视为无效评审】
+【终审封账免追诉与防泛化铁律 — 违反即视为无效评审】
 1. 所有在前序核销记录中已标记为 RESOLVED 的条目已永久封账销号，绝对禁止翻案重审！
-2. 本轮仅允许核查以下两件事：
-   (a) 上一轮残留的 UNRESOLVED / 新增回归尾项，是否已在本次收口补丁（结合累计修复上下文）中妥善修复并补齐有效单测（或被新申诉证据合理证伪）；
-   (b) 本次新增收口补丁 (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) 本身是否引入了新的 P0/P1 崩溃、逻辑错误或安全漏洞。
-3. 若当前为 contract 脊柱契约深审模式，必须确认补齐的契约序列化往返/缺省兼容单测或强类型断言真实可执行（严禁以 #[ignore]、.skip 或空测试体蒙混过关）。
-4. 严禁对 R1 未报错的未改动代码追加任何新意见！严禁因 P2/P3 命名、拆分品味或注释措辞阻断放行！（随收口补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，只要未泄露真实凭据且与代码一致，不得阻断放行。）
+2. 若下方存在《人类开发者权威拍板裁决 (human-decisions.md)》，其优先级高于第 1 轮原始账单中与之冲突的旧要求！凡已被人类明确降级为 P2/台账、收窄支持范围或认可当前安全兜底行为的条款，本轮必须直接标为 RESOLVED（可写入 === NON_BLOCKING_MINORS (P2/P3) ===），绝对禁止继续以此为由输出 UNRESOLVED 或 CHANGES_REQUESTED！
+3. 本轮仅允许核查以下两件事：
+   (a) 上一轮残留的 UNRESOLVED / 新增回归尾项，是否已在本次收口补丁（结合累计修复上下文、申诉证据及人类权威裁决）中妥善解决；
+   (b) 本次新增收口补丁 (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) 本身是否引入了新的真实生产 P0/P1 级崩溃、逻辑错误或安全漏洞。
+4. 若当前为 contract 脊柱契约深审模式，必须确认补齐的契约序列化往返/缺省兼容单测或强类型断言真实可执行（严禁以 #[ignore]、.skip 或空测试体蒙混过关）。
+5. 严禁对 R1 未报错的未改动代码追加新意见！严禁因 P2/P3 命名、拆分品味或注释措辞阻断放行；对非安全授权边界的便利工具/热升级器，严禁在终审收口阶段为了追求泛化而新发明超出真实工程常见输入范围的极罕见合成边角料（如显式 `? key`、跨步锚点复用等）来阻断放行——此类观察一律只写入 === NON_BLOCKING_MINORS (P2/P3) ===！（随收口补丁同车新增/更新的常规 docs/solutions/**/*.md 经验沉淀属合法伴生文档，不得阻断放行。）
+EOF
+      if [[ -s "${STATE_DIR}/human-decisions.md" ]]; then
+        cat <<'EOF'
+
+=== 人类开发者权威拍板裁决 (human-decisions.md — 最高优先级约束，无状态评审员必须严格服从！) ===
+EOF
+        cat "${STATE_DIR}/human-decisions.md"
+      fi
+      cat <<'EOF'
 
 === 第 1 轮原始封账账单 (r1-ledger.md) ===
 EOF
@@ -3482,7 +3552,7 @@ EOF
 
 === 本轮新增收口补丁 Diff (${BASE_R_SHA:0:7}..${CURRENT_SHA:0:7}) ===
 EOF
-      cat "$STEP_DIFF"
+      if [[ -s "$STEP_DIFF" ]]; then cat "$STEP_DIFF"; else echo "（本轮未新增代码提交，请严格依据上方人类拍板裁决、申诉说明与累计修复上下文完成收口核销）"; fi
       cat <<EOF
 
 === 自 R1 以来的累计修复上下文 Diff (${PRE_FIX_SHA:0:7}..${CURRENT_SHA:0:7}，仅供关联核对) ===
@@ -3513,6 +3583,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CUR_DEC_CKSUM"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
         printf 'MAX_ROUNDS=%d\n' "${MAX_ROUNDS:-3}"
@@ -3541,6 +3612,7 @@ EOF
         printf 'LAST_REVIEWED_SHA=%q\n' "$CURRENT_SHA"
         printf 'LAST_VERDICT_FILE=%q\n' "$R3_OUT"
         printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "$CUR_REB_CKSUM"
+        printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CUR_DEC_CKSUM"
         printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
         printf 'ROUND_COUNT=%d\n' "$NEXT_ROUND"
         printf 'MAX_ROUNDS=%d\n' "${MAX_ROUNDS:-3}"
@@ -3559,17 +3631,97 @@ EOF
 
   continue-sealed)
     if [[ "${2:-}" != "--human-approved" ]]; then
-      echo "ERROR: continue-sealed 仅限人类开发者明确拍板授权后调用（精确语法: scripts/local-peer-review.sh continue-sealed --human-approved [可选:spec.md]）！严禁 Agent 未经人类当轮指令擅自解锁熔断。" >&2
+      echo "ERROR: continue-sealed 仅限人类开发者明确拍板授权后调用（精确语法: scripts/local-peer-review.sh continue-sealed --human-approved [--decision \"<人类裁决>\" | --decision-file <path>] [可选:spec.md]）！严禁 Agent 未经人类当轮指令擅自解锁熔断。" >&2
       exit 1
     fi
-    if [[ -n "${3:-}" ]]; then
-      if ! TARGET_SPEC_FILE="$(resolve_input_file "$3")" || ! TARGET_SPEC_REL="$(to_repo_rel_path "$TARGET_SPEC_FILE")"; then
-        echo "ERROR: 找不到有效的仓库内契约蓝图: $3" >&2
+    shift 2 || true
+    CS_SPEC_ARG=""
+    CS_DECISION=""
+    CS_HAS_DECISION=0
+    while (( $# > 0 )); do
+      case "$1" in
+        --decision)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          if (( $# < 2 )); then
+            echo "ERROR: --decision 缺少裁决内容参数。" >&2
+            exit 1
+          fi
+          CS_DECISION="$2"
+          CS_HAS_DECISION=1
+          shift 2
+          ;;
+        --decision=*)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          CS_DECISION="${1#--decision=}"
+          CS_HAS_DECISION=1
+          shift
+          ;;
+        --decision-file|--decision-file=*)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          CS_DF=""
+          if [[ "$1" == "--decision-file" ]]; then
+            if (( $# < 2 )); then
+              echo "ERROR: --decision-file 缺少文件路径参数。" >&2
+              exit 1
+            fi
+            CS_DF="$2"
+            shift 2
+          else
+            CS_DF="${1#--decision-file=}"
+            shift
+          fi
+          if [[ -z "$CS_DF" || -L "$CS_DF" || ! -f "$CS_DF" || ! -r "$CS_DF" ]]; then
+            echo "ERROR: --decision-file 必须是存在且可读的常规非软链接文件: ${CS_DF}" >&2
+            exit 1
+          fi
+          CS_DF_BYTES="$(wc -c < "$CS_DF" | tr -d '[:space:]')"
+          if (( CS_DF_BYTES > 65536 )); then
+            echo "ERROR: --decision-file 超过 64 KiB 上限，请精简人类拍板裁决内容: ${CS_DF}" >&2
+            exit 1
+          fi
+          CS_DECISION="$(cat "$CS_DF")"
+          CS_HAS_DECISION=1
+          ;;
+        --*)
+          echo "ERROR: continue-sealed 未知参数: $1（支持: --decision \"<文本>\" | --decision-file <文件> [spec.md]）" >&2
+          exit 1
+          ;;
+        *)
+          if [[ -n "$CS_SPEC_ARG" ]]; then
+            echo "ERROR: continue-sealed 最多接受一个契约蓝图路径参数（多余参数: $1）。" >&2
+            exit 1
+          fi
+          CS_SPEC_ARG="$1"
+          shift
+          ;;
+      esac
+    done
+    if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_TRIM="$(printf '%s' "$CS_DECISION" | tr -d '[:space:]')"
+      if [[ -z "$CS_DEC_TRIM" ]]; then
+        echo "ERROR: --decision 裁决内容不能为空白。" >&2
+        exit 1
+      fi
+    fi
+
+    if [[ -n "$CS_SPEC_ARG" ]]; then
+      if ! TARGET_SPEC_FILE="$(resolve_input_file "$CS_SPEC_ARG")" || ! TARGET_SPEC_REL="$(to_repo_rel_path "$TARGET_SPEC_FILE")"; then
+        echo "ERROR: 找不到有效的仓库内契约蓝图: $CS_SPEC_ARG" >&2
         exit 1
       fi
       TARGET_SPEC_DIR="$(spec_state_dir_for "$TARGET_SPEC_REL")"
       ensure_safe_state_dir "$TARGET_SPEC_DIR"
       ensure_safe_state_path "${TARGET_SPEC_DIR}/SPEC_APPROVED"
+      ensure_safe_state_path "${TARGET_SPEC_DIR}/human-decisions.md"
       if [[ ! -f "${TARGET_SPEC_DIR}/spec-state.env" ]]; then
         echo "ERROR: '${TARGET_SPEC_REL}' 不存在进行中的契约深审会话。" >&2
         exit 1
@@ -3577,10 +3729,18 @@ EOF
       safe_source_state_file "${TARGET_SPEC_DIR}/spec-state.env"
       CUR_TARGET_HASH="$(file_sha256 "$TARGET_SPEC_FILE")"
       if [[ -f "${TARGET_SPEC_DIR}/SPEC_APPROVED" ]] && [[ "$(cat "${TARGET_SPEC_DIR}/SPEC_APPROVED")" == "$CUR_TARGET_HASH" ]]; then
+        if (( CS_HAS_DECISION == 1 )); then
+          echo "ERROR: 契约蓝图 '${TARGET_SPEC_REL}' 已持有有效 SPEC_APPROVED 印章，拒绝静默丢弃 --decision。" >&2
+          exit 1
+        fi
         echo "[Info] 契约蓝图 '${TARGET_SPEC_REL}' 已持有有效 SPEC_APPROVED 印章，无需解锁。"
         exit 0
       fi
       if [[ "${SPEC_HALTED_42:-0}" != "1" ]] && (( ${SPEC_ROUND:-0} < ${SPEC_MAX_ROUNDS:-2} )); then
+        if (( CS_HAS_DECISION == 1 )); then
+          echo "ERROR: 契约蓝图 '${TARGET_SPEC_REL}' 尚未触发硬熔断，拒绝静默丢弃 --decision（请直接运行 ${SPEC_NEXT_CMD:-contract-spec-r2}，或在熔断后再传 --decision）。" >&2
+          exit 1
+        fi
         echo "[Info] 契约蓝图 '${TARGET_SPEC_REL}' 尚未触发硬熔断，请直接按流程运行: scripts/local-peer-review.sh ${SPEC_NEXT_CMD:-contract-spec-r2} ${TARGET_SPEC_REL}"
         exit 0
       fi
@@ -3589,12 +3749,17 @@ EOF
         exit 1
       fi
       NEW_SPEC_MAX=$(( ${SPEC_ROUND:-2} + 1 ))
+      if (( CS_HAS_DECISION == 1 )); then
+        CS_DEC_FLAT="$(printf '%s' "$CS_DECISION" | tr '\r\n' '  ' | awk '{ gsub(/[[:blank:]]+/, " "); sub(/^[[:blank:]]+/, ""); sub(/[[:blank:]]+$/, ""); print }')"
+        printf -- '- [Round %d -> %d 人类拍板裁决] %s\n' "${SPEC_ROUND:-2}" "$NEW_SPEC_MAX" "$CS_DEC_FLAT" >> "${TARGET_SPEC_DIR}/human-decisions.md"
+      fi
       {
         printf 'SPEC_REL_PATH=%q\n' "${SPEC_REL_PATH:-$TARGET_SPEC_REL}"
         printf 'SPEC_R1_SHA256=%q\n' "${SPEC_R1_SHA256:-}"
         printf 'SPEC_LAST_SHA256=%q\n' "${SPEC_LAST_SHA256:-}"
         printf 'SPEC_LAST_VERDICT_FILE=%q\n' "${SPEC_LAST_VERDICT_FILE:-${TARGET_SPEC_DIR}/spec-r2-verdict.md}"
         printf 'SPEC_CONSUMED_REBUTTAL_CKSUM=%q\n' "${SPEC_CONSUMED_REBUTTAL_CKSUM:-}"
+        printf 'SPEC_CONSUMED_DECISION_CKSUM=%q\n' "${SPEC_CONSUMED_DECISION_CKSUM:-}"
         printf 'SPEC_BLOCKER_COUNT=%d\n' "${SPEC_BLOCKER_COUNT:-1}"
         printf 'SPEC_ROUND=%d\n' "${SPEC_ROUND:-2}"
         printf 'SPEC_MAX_ROUNDS=%d\n' "$NEW_SPEC_MAX"
@@ -3603,19 +3768,29 @@ EOF
         printf 'SPEC_R1_VERDICT=%q\n' "${SPEC_R1_VERDICT:-CHANGES_REQUESTED}"
         printf 'SPEC_R2_VERDICT=%q\n' "${SPEC_R2_VERDICT:-CHANGES_REQUESTED}"
       } > "${TARGET_SPEC_DIR}/spec-state.env"
-      echo "[契约蓝图封账续审已授权] 已保留原契约封账账单并解锁第 ${NEW_SPEC_MAX} 轮收口额度（修订后请运行: scripts/local-peer-review.sh contract-spec-r3 ${TARGET_SPEC_REL}）。"
+      echo "[契约蓝图封账续审已授权] 已保留原契约封账账单并解锁第 ${NEW_SPEC_MAX} 轮收口额度$( (( CS_HAS_DECISION == 1 )) && printf '（已写入人类权威拍板裁决至 %s/human-decisions.md，将自动注入下一轮评审 Prompt）' "$TARGET_SPEC_DIR" )（请运行: scripts/local-peer-review.sh contract-spec-r3 ${TARGET_SPEC_REL}）。"
       exit 0
     fi
+    ensure_safe_state_dir "$STATE_DIR"
+    ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
     if [[ ! -f "${STATE_DIR}/state.env" ]] || [[ ! -f "${STATE_DIR}/r1-ledger.md" ]]; then
       echo "ERROR: 当前分支不存在进行中的封账评审会话，无需 continue-sealed（请直接运行 r1）。" >&2
       exit 1
     fi
     safe_source_state_file "${STATE_DIR}/state.env"
     if is_head_approved; then
+      if (( CS_HAS_DECISION == 1 )); then
+        echo "ERROR: 当前 HEAD 已持有有效 APPROVED 通行证，拒绝静默丢弃 --decision。" >&2
+        exit 1
+      fi
       echo "[Info] 当前 HEAD 已持有有效 APPROVED 通行证，无需解锁。"
       exit 0
     fi
     if [[ "${HALTED_42:-0}" != "1" ]] && (( ${ROUND_COUNT:-0} < ${MAX_ROUNDS:-2} )); then
+      if (( CS_HAS_DECISION == 1 )); then
+        echo "ERROR: 当前分支尚未触发硬熔断，拒绝静默丢弃 --decision（请直接运行 ${NEXT_CMD:-r2}，或在熔断后再传 --decision）。" >&2
+        exit 1
+      fi
       echo "[Info] 当前分支尚未触发硬熔断，可直接按流程运行: scripts/local-peer-review.sh ${NEXT_CMD:-r2}"
       exit 0
     fi
@@ -3624,6 +3799,10 @@ EOF
       exit 1
     fi
     NEW_MAX=$(( ${ROUND_COUNT:-2} + 1 ))
+    if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_FLAT="$(printf '%s' "$CS_DECISION" | tr '\r\n' '  ' | awk '{ gsub(/[[:blank:]]+/, " "); sub(/^[[:blank:]]+/, ""); sub(/[[:blank:]]+$/, ""); print }')"
+      printf -- '- [Round %d -> %d 人类拍板裁决] %s\n' "${ROUND_COUNT:-2}" "$NEW_MAX" "$CS_DEC_FLAT" >> "${STATE_DIR}/human-decisions.md"
+    fi
     {
       printf 'PARENT_REF=%q\n' "${PARENT_REF:-}"
       printf 'REVIEW_MODE=%q\n' "${REVIEW_MODE:-standard}"
@@ -3634,6 +3813,7 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "${LAST_REVIEWED_SHA:-${POST_FIX_SHA:-$PRE_FIX_SHA}}"
       printf 'LAST_VERDICT_FILE=%q\n' "${LAST_VERDICT_FILE:-${STATE_DIR}/r2-verdict.md}"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' "${CONSUMED_REBUTTAL_CKSUM:-}"
+      printf 'CONSUMED_DECISION_CKSUM=%q\n' "${CONSUMED_DECISION_CKSUM:-}"
       printf 'R1_BLOCKER_COUNT=%d\n' "${R1_BLOCKER_COUNT:-1}"
       printf 'ROUND_COUNT=%d\n' "${ROUND_COUNT:-2}"
       printf 'MAX_ROUNDS=%d\n' "$NEW_MAX"
@@ -3643,7 +3823,7 @@ EOF
       printf 'R1_VERDICT=%q\n' "${R1_VERDICT:-CHANGES_REQUESTED}"
       printf 'R2_VERDICT=%q\n' "${R2_VERDICT:-CHANGES_REQUESTED}"
     } > "${STATE_DIR}/state.env"
-    echo "[封账续审已授权] 已保留原 R1 封账账单 (${STATE_DIR}/r1-ledger.md) 免受移动球门干扰，并单次解锁第 ${NEW_MAX} 轮增量收口额度（提交修复后请运行: scripts/local-peer-review.sh r3）。"
+    echo "[封账续审已授权] 已保留原 R1 封账账单 (${STATE_DIR}/r1-ledger.md) 免受移动球门干扰，并单次解锁第 ${NEW_MAX} 轮增量收口额度$( (( CS_HAS_DECISION == 1 )) && printf '（已写入人类权威拍板裁决至 %s/human-decisions.md，将自动注入下一轮评审 Prompt，无需修改代码亦可直接重审）' "$STATE_DIR" )（请运行: scripts/local-peer-review.sh r3）。"
     ;;
 
   status)
@@ -3657,7 +3837,11 @@ EOF
     ensure_safe_state_dir "$STATE_DIR"
     ensure_safe_state_path "${STATE_DIR}/state.env"
     ensure_safe_state_path "${STATE_DIR}/APPROVED"
+    ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
     [[ -f "${STATE_DIR}/state.env" ]] && cat "${STATE_DIR}/state.env" || echo "尚未发起本地封账评审。"
+    if [[ -s "${STATE_DIR}/human-decisions.md" ]]; then
+      echo "HUMAN_DECISIONS=$(wc -l < "${STATE_DIR}/human-decisions.md" | tr -d '[:space:]')"
+    fi
     if [[ -f "${STATE_DIR}/APPROVED" ]]; then
       APP_SHA="$(cat "${STATE_DIR}/APPROVED")"
       if [[ "$APP_SHA" == "$HEAD_NOW" ]]; then
@@ -3686,6 +3870,12 @@ EOF
           echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=HALTED_42"
         else
           echo "SPEC_APPROVAL_STATUS[${SPEC_REL_PATH}]=PENDING (${SPEC_NEXT_CMD:-contract-spec-r2})"
+        fi
+        if [[ -e "${sdir}/human-decisions.md" || -L "${sdir}/human-decisions.md" ]]; then
+          ensure_safe_state_path "${sdir}/human-decisions.md"
+          if [[ -s "${sdir}/human-decisions.md" ]]; then
+            echo "SPEC_HUMAN_DECISIONS[${SPEC_REL_PATH}]=$(wc -l < "${sdir}/human-decisions.md" | tr -d '[:space:]')"
+          fi
         fi
       )
     done
@@ -3722,7 +3912,7 @@ EOF
     ;;
 
   *)
-    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [spec.md] | status | minors | reset}"
+    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [--decision \"<text>\" | --decision-file <path>] [spec.md] | status | minors | reset}"
     exit 1
     ;;
 esac

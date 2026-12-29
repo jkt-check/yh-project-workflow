@@ -413,6 +413,20 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         "NON_BLOCKING_MINORS" in txt and "record_minor_ledger()" in txt and "steps.shas.outputs.run_gate5 == 'true'" in txt,
         f"{name}: playbook missing minor ledger hook or tiered Gate 5 run_gate5 guard",
     )
+    check(
+        all(
+            k in txt
+            for k in (
+                "--decision",
+                "--decision-file",
+                "human-decisions.md",
+                "CONSUMED_DECISION_CKSUM",
+                "SPEC_CONSUMED_DECISION_CKSUM",
+                "非安全边界防泛化 P1 门槛",
+            )
+        ),
+        f"{name}: playbook missing human decision propagation or non-security P1 floor rules",
+    )
 
     ss = extract_fenced_after(txt, r"#### 3\.2 [^\n]+`/ship-stack`", "~~~~")
     step2, step5 = ss.split("3. **非交互提交正式 Open PR")[0], ss.split("5. **收尾")[1]
@@ -544,6 +558,10 @@ def verify_plugin_and_skills() -> None:
         "CHANGELOG.md" in readme_txt and "四层" in readme_txt and "三层" not in readme_txt,
         "README.md missing CHANGELOG.md link or still contains stale 3-layer reviewer precedence text",
     )
+    check(
+        "--decision" in readme_txt and "human-decisions.md" in readme_txt and "非安全边界防泛化 P1 门槛" in readme_txt,
+        "README.md missing human decision propagation or non-security P1 floor summary",
+    )
     for pb_p in (CLI_PB, ORCA_PB):
         pb_s = pb_p.read_text(encoding="utf-8")
         check("安全加载 3 层" not in pb_s, f"{pb_p.name} still contains stale '安全加载 3 层' comment")
@@ -559,8 +577,12 @@ def verify_plugin_and_skills() -> None:
     )
     ss_skill_txt = (REPO_ROOT / "skills" / "ship-stack" / "SKILL.md").read_text(encoding="utf-8")
     check(
-        "minor-ledger.md" in ss_skill_txt and "ISOMORPHIC_STOP_LOSS" in ss_skill_txt and "2-5" in ss_skill_txt,
-        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, or ISOMORPHIC_STOP_LOSS rules",
+        "minor-ledger.md" in ss_skill_txt
+        and "ISOMORPHIC_STOP_LOSS" in ss_skill_txt
+        and "2-5" in ss_skill_txt
+        and "--decision" in ss_skill_txt
+        and "human-decisions.md" in ss_skill_txt,
+        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, ISOMORPHIC_STOP_LOSS, or --decision rules",
     )
     if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
         r_sd_chk = subprocess.run(
@@ -2634,6 +2656,166 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         and r_b5_minors.stdout.count("legacy wt1 item") == 1,
         f"[B5/N1] Persistent minor ledger lost entries, truncated header, or duplicated after concurrent linked worktree writes: {r_b5_minors.stdout}",
     )
+
+    # 24. Human decision propagation (continue-sealed --human-approved --decision / --decision-file) for both code & contract-spec
+    subprocess.run(["git", "checkout", "-b", "feat/human-decision-e2e", "main"], cwd=str(rev_repo), check=True, capture_output=True)
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("[B1] app.py:1 synthetic edge case\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_hd_r1 = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_hd_r1.returncode == 1, f"[HD] r1 setup failed: rc={r_hd_r1.returncode} err={r_hd_r1.stderr}")
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-r2"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("- [B1]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_hd_r2 = subprocess.run(["/bin/bash", str(lpr), "r2"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_hd_r2.returncode == 42, f"[HD] r2 halt setup failed: rc={r_hd_r2.returncode} err={r_hd_r2.stderr}")
+    hd_state_d = rev_repo / ".wt-meta" / "peer-review" / "feat-human-decision-e2e"
+    hd_file = hd_state_d / "human-decisions.md"
+
+    # Fail-closed arg validation must leave state & human-decisions.md untouched
+    sym_dec_target = tmp / "dec-secret.txt"
+    sym_dec_target.write_text("secret ruling\n", encoding="utf-8")
+    sym_dec_link = tmp / "dec-link.txt"
+    sym_dec_link.symlink_to(sym_dec_target)
+    big_dec_file = tmp / "dec-huge.txt"
+    big_dec_file.write_text("x" * 70000, encoding="utf-8")
+    for bad_args in (
+        ["continue-sealed", "--human-approved", "--decision", "   "],
+        ["continue-sealed", "--human-approved", "--unknown-flag"],
+        ["continue-sealed", "--human-approved", "--decision", "a", "--decision", "b"],
+        ["continue-sealed", "--human-approved", "--decision-file", str(sym_dec_link)],
+        ["continue-sealed", "--human-approved", "--decision-file", str(big_dec_file)],
+    ):
+        r_bad = subprocess.run(["/bin/bash", str(lpr), *bad_args], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+        check(
+            r_bad.returncode != 0 and not hd_file.exists() and "HALTED_42=1" in (hd_state_d / "state.env").read_text("utf-8"),
+            f"[HD] fail-closed arg check failed for {bad_args}: rc={r_bad.returncode} err={r_bad.stderr}",
+        )
+
+    # Valid --decision persists ruling, surfaces in status, and unlocks same-HEAD r3 with prompt injection
+    ruling_1 = "B1 synthetic YAML edge case downgraded to P2 minor; approve main flow"
+    r_hd_cs1 = subprocess.run(
+        ["/bin/bash", str(lpr), "continue-sealed", "--human-approved", "--decision", ruling_1],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_hd_cs1.returncode == 0 and hd_file.is_file() and ruling_1 in hd_file.read_text("utf-8"), f"[HD] continue-sealed --decision failed: rc={r_hd_cs1.returncode} err={r_hd_cs1.stderr}")
+    r_hd_st1 = subprocess.run(["/bin/bash", str(lpr), "status"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(r_hd_st1.returncode == 0 and "HUMAN_DECISIONS=1" in r_hd_st1.stdout, f"[HD] status missing HUMAN_DECISIONS=1: {r_hd_st1.stdout}")
+
+    # Same-HEAD r3 consumes ruling_1 (mock rejects to verify consumed checksum tracking)
+    msl_out.write_text("- [B1]: UNRESOLVED\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_hd_r3 = subprocess.run(["/bin/bash", str(lpr), "r3"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    r3_prompt_txt = (hd_state_d / "r3-prompt.txt").read_text("utf-8")
+    check(
+        r_hd_r3.returncode == 42
+        and "=== 人类开发者权威拍板裁决" in r3_prompt_txt
+        and ruling_1 in r3_prompt_txt
+        and "本轮未新增代码提交" in r3_prompt_txt
+        and r3_prompt_txt.index("=== 人类开发者权威拍板裁决") < r3_prompt_txt.index("=== 第 1 轮原始封账账单"),
+        f"[HD] same-HEAD r3 did not inject ruling above R1 ledger: rc={r_hd_r3.returncode} err={r_hd_r3.stderr}",
+    )
+
+    # Unlock without new --decision: same-HEAD r3 must refuse (exit 1, no round burned); passing --decision while non-halted must fail-closed
+    r_hd_cs_no = subprocess.run(["/bin/bash", str(lpr), "continue-sealed", "--human-approved"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(r_hd_cs_no.returncode == 0, f"[HD] continue-sealed without decision failed: rc={r_hd_cs_no.returncode} err={r_hd_cs_no.stderr}")
+    r_hd_refuse = subprocess.run(["/bin/bash", str(lpr), "r3"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_hd_refuse.returncode == 1 and "裁决均未更新" in r_hd_refuse.stderr, f"[HD] r3 should refuse consumed decision on same HEAD: rc={r_hd_refuse.returncode} err={r_hd_refuse.stderr}")
+    r_hd_drop = subprocess.run(
+        ["/bin/bash", str(lpr), "continue-sealed", "--human-approved", "--decision", "must not drop"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_hd_drop.returncode != 0 and "must not drop" not in hd_file.read_text("utf-8"), f"[HD] non-halted --decision was silently accepted: rc={r_hd_drop.returncode} out={r_hd_drop.stdout}")
+
+    # Advance Round 4 to halt, then test --decision-file=<path> with multiline content + same-HEAD r3 APPROVED
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-r4"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("- [B1]: UNRESOLVED\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_hd_r4 = subprocess.run(["/bin/bash", str(lpr), "r3"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_hd_r4.returncode == 42, f"[HD] r4 halt setup failed: rc={r_hd_r4.returncode} err={r_hd_r4.stderr}")
+    dec_file_ok = tmp / "dec-ruling2.txt"
+    dec_file_ok.write_text("Line one ruling\n  Line two confirm P2\n", encoding="utf-8")
+    r_hd_cs2 = subprocess.run(
+        ["/bin/bash", str(lpr), "continue-sealed", "--human-approved", f"--decision-file={dec_file_ok}"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_hd_cs2.returncode == 0, f"[HD] --decision-file= failed: rc={r_hd_cs2.returncode} err={r_hd_cs2.stderr}")
+    r_hd_st2 = subprocess.run(["/bin/bash", str(lpr), "status"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(r_hd_st2.returncode == 0 and "HUMAN_DECISIONS=2" in r_hd_st2.stdout, f"[HD] status missing HUMAN_DECISIONS=2: {r_hd_st2.stdout}")
+    msl_out.write_text("- [B1]: RESOLVED\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_hd_r5 = subprocess.run(["/bin/bash", str(lpr), "r3"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    r5_prompt_txt = (hd_state_d / "r5-prompt.txt").read_text("utf-8")
+    check(
+        r_hd_r5.returncode == 0
+        and (hd_state_d / "APPROVED").is_file()
+        and ruling_1 in r5_prompt_txt
+        and "Line one ruling Line two confirm P2" in r5_prompt_txt,
+        f"[HD] same-HEAD r5 APPROVED with --decision-file failed: rc={r_hd_r5.returncode} err={r_hd_r5.stderr}",
+    )
+    r_hd_late = subprocess.run(
+        ["/bin/bash", str(lpr), "continue-sealed", "--human-approved", "--decision", "too late"],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_hd_late.returncode != 0, f"[HD] --decision on already APPROVED branch should fail: rc={r_hd_late.returncode}")
+    # Fresh r1 after a new commit must clear stale human-decisions.md
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 4\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-fresh-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_hd_fresh = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_hd_fresh.returncode == 0 and not hd_file.exists(), f"[HD] fresh r1 did not clear stale human-decisions.md: rc={r_hd_fresh.returncode}")
+
+    # Contract-spec continue-sealed --human-approved --decision allows same-hash contract-spec-r3 approval
+    sp_hd_dir = rev_repo / "docs" / "specs" / "hd-demo"
+    sp_hd_dir.mkdir(parents=True, exist_ok=True)
+    sp_hd_f = sp_hd_dir / "design.md"
+    sp_hd_rel = str(sp_hd_f.relative_to(rev_repo))
+    sp_hd_f.write_text("# HD Spec V1\n", encoding="utf-8")
+    msl_out.write_text("[C1] add field\nBLOCKER_COUNT: 1\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_sph1 = subprocess.run(["/bin/bash", str(lpr), "contract-spec", sp_hd_rel], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_sph1.returncode == 1, f"[HD-Spec] r1 setup failed: rc={r_sph1.returncode} err={r_sph1.stderr}")
+    sp_hd_f.write_text("# HD Spec V2\n", encoding="utf-8")
+    msl_out.write_text("- [C1]: UNRESOLVED\nUNRESOLVED_COUNT: 1\nNEW_REGRESSIONS: 0\nESCALATION_REASON: ISOMORPHIC_STOP_LOSS\nVERDICT: CHANGES_REQUESTED\n", encoding="utf-8")
+    r_sph2 = subprocess.run(["/bin/bash", str(lpr), "contract-spec-r2", sp_hd_rel], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    check(r_sph2.returncode == 42, f"[HD-Spec] r2 halt setup failed: rc={r_sph2.returncode} err={r_sph2.stderr}")
+    spec_ruling = "C1 optional extension deferred to Phase 2; approve spec as-is"
+    r_sph_cs = subprocess.run(
+        ["/bin/bash", str(lpr), "continue-sealed", "--human-approved", "--decision", spec_ruling, sp_hd_rel],
+        cwd=str(rev_repo),
+        text=True,
+        capture_output=True,
+        env=make_env(),
+    )
+    check(r_sph_cs.returncode == 0, f"[HD-Spec] continue-sealed --decision failed: rc={r_sph_cs.returncode} err={r_sph_cs.stderr}")
+    r_sph_st = subprocess.run(["/bin/bash", str(lpr), "status"], cwd=str(rev_repo), text=True, capture_output=True, env=make_env())
+    check(r_sph_st.returncode == 0 and f"SPEC_HUMAN_DECISIONS[{sp_hd_rel}]=1" in r_sph_st.stdout, f"[HD-Spec] status missing SPEC_HUMAN_DECISIONS: {r_sph_st.stdout}")
+    msl_out.write_text("- [C1]: RESOLVED\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_sph3 = subprocess.run(["/bin/bash", str(lpr), "contract-spec-r3", sp_hd_rel], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    sph_slug = re.sub(r"[/:@ ]", "-", sp_hd_rel)
+    sph_state_d = rev_repo / ".wt-meta" / "peer-review" / "_specs" / f"spec-{sph_slug}"
+    sph3_prompt = (sph_state_d / "spec-r3-prompt.txt").read_text("utf-8")
+    check(
+        r_sph3.returncode == 0
+        and (sph_state_d / "SPEC_APPROVED").is_file()
+        and "=== 人类开发者权威拍板裁决" in sph3_prompt
+        and spec_ruling in sph3_prompt,
+        f"[HD-Spec] same-hash contract-spec-r3 with --decision failed: rc={r_sph3.returncode} err={r_sph3.stderr}",
+    )
+    shutil.rmtree(rev_repo / "docs" / "specs", ignore_errors=True)
     subprocess.run(["git", "checkout", prev_br], cwd=str(rev_repo), check=True, capture_output=True)
 
 
@@ -3009,7 +3191,7 @@ def verify_compiler_e2e() -> None:
                     r_al2 = subprocess.run([actionlint_bin, "-shellcheck=", "-pyflakes=", str(b1_wf_p)], text=True, capture_output=True)
                     check(r_al2.returncode == 0, f"[B1] actionlint failed after --gate5-cmd: {r_al2.stdout} {r_al2.stderr}")
 
-        # Verify no-PyYAML minimal-host fallback rejects `? if` and multiline `name:` without duplicating `if:`
+        # Verify no-PyYAML minimal-host fallback rejects `? if`, multiline `name:`, and flow-style Gate 5 without overwriting or duplicating `if:`
         r_nop = subprocess.run(
             [
                 sys.executable,
@@ -3020,9 +3202,15 @@ def verify_compiler_e2e() -> None:
                     "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
                     "q = '      - name: Gate 5 — Q\\n        ? if\\n        : always()\\n        run: echo ok\\n'; "
                     "ml = '      - name: Gate 5 — Multi\\n          Line 2\\n        run: echo ok\\n'; "
+                    "fl = '      - {name: Gate 5 — FlowIf, if: always(), run: echo flow}\\n'; "
                     "can = '      - name: Gate 5 — Can\\n        run: echo ok\\n'; "
+                    "assert m._step_has_gate_name(fl, r'^Gate 5\\b'); "
                     "assert m._ensure_gate5_stack_guard(q) == (q, True); "
                     "assert m._ensure_gate5_stack_guard(ml) == (ml, True); "
+                    "assert m._ensure_gate5_stack_guard(fl) == (fl, True); "
+                    "wf = 'jobs:\\n  governance-and-verify:\\n    steps:\\n      - name: Gate 4b — C\\n        run: echo g4b\\n' + fl; "
+                    "parts = m._split_gate5_tail_parts(wf); "
+                    "assert parts is not None and 'echo flow' in parts[1]; "
                     "o, sk = m._ensure_gate5_stack_guard(can); "
                     "assert not sk and \"        if: steps.shas.outputs.run_gate5 == 'true'\\n\" in o"
                 ),
