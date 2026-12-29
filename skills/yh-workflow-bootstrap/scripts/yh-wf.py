@@ -226,7 +226,8 @@ def is_safe_repo_dir(target_root: pathlib.Path, path: pathlib.Path) -> bool:
     return (not has_symlink_dir_escape(target_root, path)) and (not path.is_symlink()) and path.is_dir()
 
 
-def _strip_unquoted_bash_comments(cmd: str) -> str:
+def _fold_bash_continuations_and_strip_comments(cmd: str) -> str:
+    """Fold unquoted/double-quoted backslash-newline continuations and strip unquoted # comments."""
     out: List[str] = []
     q = ""
     i = 0
@@ -240,26 +241,41 @@ def _strip_unquoted_bash_comments(cmd: str) -> str:
             i += 1
             continue
         if q == '"':
+            if ch == "\\":
+                if i + 1 < n and cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
+                if i + 1 < n:
+                    out.append(ch)
+                    out.append(cmd[i + 1])
+                    i += 2
+                    continue
             out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(cmd[i + 1])
-                i += 2
-                continue
             if ch == '"':
                 q = ""
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
-            out.append(ch)
-            out.append(cmd[i + 1])
-            i += 2
-            continue
+        if ch == "\\":
+            if i + 1 < n and cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(cmd[i + 1])
+                i += 2
+                continue
         if ch in ("'", '"'):
             q = ch
             out.append(ch)
             i += 1
             continue
-        if ch == "#" and (i == 0 or cmd[i - 1] in (" ", "\t", "\n", "\r", ";", "&", "|", "(", ")")):
+        if ch == "#" and (not out or out[-1] in (" ", "\t", "\n", "\r", ";", "&", "|", "(", ")")):
             while i < n and cmd[i] != "\n":
                 i += 1
             continue
@@ -268,16 +284,255 @@ def _strip_unquoted_bash_comments(cmd: str) -> str:
     return "".join(out)
 
 
+def _consume_shell_word_span(s: str, start_i: int) -> Tuple[int, str, bool]:
+    """Consume one shell word starting at start_i; return (next_i, unquoted_text, had_quotes)."""
+    n = len(s)
+    i = start_i
+    chars: List[str] = []
+    had_quotes = False
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+            break
+        if ch == "'":
+            had_quotes = True
+            i += 1
+            while i < n and s[i] != "'":
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            had_quotes = True
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n:
+                    if s[i + 1] in ('"', "\\", "$", "`"):
+                        chars.append(s[i + 1])
+                    else:
+                        chars.append(s[i])
+                        chars.append(s[i + 1])
+                    i += 2
+                    continue
+                if s.startswith("$(", i) and not s.startswith("$((", i):
+                    _, next_i = _extract_balanced_cmd_subst(s, i)
+                    chars.append("__SUBST__")
+                    i = next_i
+                    continue
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if s.startswith("$'", i):
+            had_quotes = True
+            i += 2
+            while i < n and s[i] != "'":
+                if s[i] == "\\" and i + 1 < n:
+                    chars.append(s[i + 1])
+                    i += 2
+                    continue
+                chars.append(s[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if s.startswith("$(", i) and not s.startswith("$((", i):
+            _, next_i = _extract_balanced_cmd_subst(s, i)
+            chars.append("__SUBST__")
+            i = next_i
+            continue
+        if s.startswith("${", i):
+            depth_b = 1
+            j = i + 2
+            bq = ""
+            while j < n and depth_b > 0:
+                bc = s[j]
+                if bq == "'":
+                    if bc == "'":
+                        bq = ""
+                    j += 1
+                    continue
+                if bq == '"':
+                    if bc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if bc == '"':
+                        bq = ""
+                    j += 1
+                    continue
+                if bc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if bc in ("'", '"'):
+                    bq = bc
+                elif bc == "{":
+                    depth_b += 1
+                elif bc == "}":
+                    depth_b -= 1
+                j += 1
+            chars.append(s[i:j])
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and s[j] != "`":
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            chars.append("__SUBST__")
+            i = j + 1 if j < n else n
+            continue
+        if ch == "\\" and i + 1 < n:
+            had_quotes = True
+            chars.append(s[i + 1])
+            i += 2
+            continue
+        chars.append(ch)
+        i += 1
+    return i, "".join(chars), had_quotes
+
+
+_BASH_REDIR_OP_RE = re.compile(
+    r"^(?:&>>|&>|(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<-|<<<|<<|<>|<&|>>|>&|>\||<|>))"
+)
+_BASH_UNQUOTED_ASSIGN_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n\r\]]+\])?\+?=")
+
+
+def _strip_bash_heredoc_bodies_with_subscripts(script: str) -> Tuple[str, List[str]]:
+    """Remove heredoc body lines from a folded Bash script while extracting command substitutions from unquoted heredocs."""
+    kept_lines: List[str] = []
+    extra_subs: List[str] = []
+    q = ""
+    heredoc_queue: List[Tuple[bool, str, bool]] = []
+    for ln in script.split("\n"):
+        if heredoc_queue:
+            strip_t, h_delim, quoted_delim = heredoc_queue[0]
+            chk = ln.lstrip("\t") if strip_t else ln
+            if chk.rstrip("\r") == h_delim:
+                heredoc_queue.pop(0)
+                continue
+            if not quoted_delim:
+                si = 0
+                sn = len(ln)
+                while si < sn:
+                    if ln[si] == "\\" and si + 1 < sn:
+                        si += 2
+                        continue
+                    if ln.startswith("$(", si) and not ln.startswith("$((", si):
+                        sub_s, next_si = _extract_balanced_cmd_subst(ln, si)
+                        extra_subs.append(sub_s)
+                        si = next_si
+                        continue
+                    if ln[si] == "`":
+                        sj = si + 1
+                        bt_b: List[str] = []
+                        while sj < sn and ln[sj] != "`":
+                            if ln[sj] == "\\" and sj + 1 < sn:
+                                bt_b.append(ln[sj + 1])
+                                sj += 2
+                                continue
+                            bt_b.append(ln[sj])
+                            sj += 1
+                        extra_subs.append("".join(bt_b))
+                        si = sj + 1 if sj < sn else sn
+                        continue
+                    si += 1
+            continue
+        was_q = bool(q)
+        i = 0
+        n = len(ln)
+        while i < n:
+            c = ln[i]
+            if q == "'":
+                if c == "'":
+                    q = ""
+                i += 1
+                continue
+            if q == '"':
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '"':
+                    q = ""
+                i += 1
+                continue
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c in ("'", '"'):
+                q = c
+                i += 1
+                continue
+            if c == "#" and (i == 0 or ln[i - 1] in (" ", "\t", ";", "&", "|", "(", ")")):
+                break
+            i += 1
+        kept_lines.append(ln)
+        if not was_q and q == "":
+            heredoc_queue.extend(_find_unquoted_bash_heredocs_ex(ln))
+    return "\n".join(kept_lines), extra_subs
+
+
+def bash_command_has_executable_tokens(cmd: str) -> bool:
+    """Return True iff `cmd` executes at least one command word (not solely comments, continuations, assignments, or redirections)."""
+    folded = _fold_bash_continuations_and_strip_comments(cmd)
+    if not folded.strip():
+        return False
+    stripped, _ = _strip_bash_heredoc_bodies_with_subscripts(folded)
+    s = stripped
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r", "\n", ";", "(", ")"):
+            i += 1
+            continue
+        if ch == "|":
+            i += 2 if (i + 1 < n and s[i + 1] in ("|", "&")) else 1
+            continue
+        if ch == "&" and not (i + 1 < n and s[i + 1] == ">"):
+            i += 2 if (i + 1 < n and s[i + 1] == "&") else 1
+            continue
+        if ch == "#":
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if s.startswith("((", i):
+            return True
+        m_red = _BASH_REDIR_OP_RE.match(s[i:])
+        if m_red:
+            i += m_red.end()
+            while i < n and s[i] in (" ", "\t"):
+                i += 1
+            if i < n and s[i] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+                i, _, _ = _consume_shell_word_span(s, i)
+            continue
+        next_i, word_txt, had_q = _consume_shell_word_span(s, i)
+        if next_i <= i:
+            i += 1
+            continue
+        raw_span = s[i:next_i]
+        i = next_i
+        if not had_q and word_txt in ("{", "}", "!"):
+            continue
+        if _BASH_UNQUOTED_ASSIGN_PREFIX_RE.match(raw_span):
+            continue
+        return True
+    return False
+
+
 def check_bash_command_syntax_err(cmd: str, label: str) -> Optional[str]:
     if not cmd.strip():
         return None
-    if not _strip_unquoted_bash_comments(cmd).strip():
-        return f"Comment-only Bash command in {label} ({cmd!r}) has no executable tokens"
     bash_bin = shutil.which("bash") or "/bin/bash"
     clean_cmd = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", cmd)
     r = subprocess.run([bash_bin, "-n"], input=clean_cmd + "\n", text=True, capture_output=True, check=False)
     if r.returncode != 0:
         return f"Invalid Bash syntax in {label} ({cmd!r}): {r.stderr.strip()}"
+    if not bash_command_has_executable_tokens(clean_cmd):
+        return f"No-op Bash command in {label} ({cmd!r}) has no executable tokens"
     return None
 
 
@@ -317,6 +572,34 @@ def detect_package_manager(target_root: pathlib.Path) -> str:
     if is_safe_repo_file(target_root, target_root / "yarn.lock"):
         return "yarn"
     return "npm"
+
+
+def infer_dependency_setup_command(target_root: pathlib.Path) -> str:
+    setup_parts: List[str] = []
+    if is_safe_repo_file(target_root, target_root / "package.json"):
+        pm = detect_package_manager(target_root)
+        if pm == "pnpm":
+            setup_parts.append("pnpm install --frozen-lockfile --prefer-offline")
+        elif pm == "yarn":
+            setup_parts.append("yarn install --frozen-lockfile")
+        elif pm == "bun":
+            setup_parts.append("bun install --frozen-lockfile")
+        elif is_safe_repo_file(target_root, target_root / "package-lock.json"):
+            setup_parts.append("npm ci --prefer-offline")
+        else:
+            setup_parts.append("npm install --prefer-offline --no-audit --no-fund")
+    if is_safe_repo_file(target_root, target_root / "src-tauri" / "Cargo.toml"):
+        setup_parts.append("cargo fetch --manifest-path src-tauri/Cargo.toml")
+    elif is_safe_repo_file(target_root, target_root / "Cargo.toml"):
+        setup_parts.append("cargo fetch")
+    if is_safe_repo_file(target_root, target_root / "go.mod"):
+        setup_parts.append("go mod download")
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml") and not setup_parts:
+        if is_safe_repo_file(target_root, target_root / "uv.lock"):
+            setup_parts.append("uv sync --frozen")
+        elif is_safe_repo_file(target_root, target_root / "poetry.lock"):
+            setup_parts.append("poetry install --no-interaction")
+    return " && ".join(setup_parts) if setup_parts else ":"
 
 
 def infer_project_commands(target_root: pathlib.Path) -> Tuple[str, str]:
@@ -474,9 +757,9 @@ def _mask_bash_quotes_and_comments_line(
     return "".join(out), q, saw_param_assign
 
 
-def _find_unquoted_bash_heredocs(ln: str) -> List[Tuple[bool, str]]:
-    """Extract ordered (strip_tabs, delimiter) pairs for real unquoted Bash heredocs on one line (ignoring <<< and (( << )))."""
-    heredocs: List[Tuple[bool, str]] = []
+def _find_unquoted_bash_heredocs_ex(ln: str) -> List[Tuple[bool, str, bool]]:
+    """Extract ordered (strip_tabs, delimiter, delimiter_was_quoted) triples for real unquoted Bash heredocs on one line."""
+    heredocs: List[Tuple[bool, str, bool]] = []
     q = ""
     arith_depth = 0
     i = 0
@@ -527,6 +810,7 @@ def _find_unquoted_bash_heredocs(ln: str) -> List[Tuple[bool, str]]:
                 j += 1
             delim_chars: List[str] = []
             dq = ""
+            was_quoted = False
             while j < n:
                 c = ln[j]
                 if dq == "'":
@@ -551,21 +835,129 @@ def _find_unquoted_bash_heredocs(ln: str) -> List[Tuple[bool, str]]:
                 if c in (" ", "\t", "\r", ";", "&", "|", "(", ")", "<", ">"):
                     break
                 if c in ("'", '"'):
+                    was_quoted = True
                     dq = c
                     j += 1
                     continue
                 if c == "\\" and j + 1 < n:
+                    was_quoted = True
                     delim_chars.append(ln[j + 1])
                     j += 2
                     continue
                 delim_chars.append(c)
                 j += 1
             if delim_chars and dq == "":
-                heredocs.append((strip_tabs, "".join(delim_chars)))
+                heredocs.append((strip_tabs, "".join(delim_chars), was_quoted))
             i = j
             continue
         i += 1
     return heredocs
+
+
+def _find_unquoted_bash_heredocs(ln: str) -> List[Tuple[bool, str]]:
+    return [(st, dl) for st, dl, _ in _find_unquoted_bash_heredocs_ex(ln)]
+
+
+def _detect_noncanonical_builtin_var_mutation(script_text: str, var_name: str) -> Optional[str]:
+    """Detect export/declare/typeset/readonly/local/eval/let/unset/printf/read mutations of var_name even when quoted."""
+    folded = _fold_bash_continuations_and_strip_comments(script_text)
+    s, _ = _strip_bash_heredoc_bodies_with_subscripts(folded)
+    cmds: List[List[Tuple[str, str, bool]]] = []
+    cur: List[Tuple[str, str, bool]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch in ("\n", ";", "(", ")"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 1
+            continue
+        if ch == "|":
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 2 if (i + 1 < n and s[i + 1] in ("|", "&")) else 1
+            continue
+        if ch == "&" and not (i + 1 < n and s[i + 1] == ">"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+            i += 2 if (i + 1 < n and s[i + 1] == "&") else 1
+            continue
+        m_red = _BASH_REDIR_OP_RE.match(s[i:])
+        if m_red:
+            i += m_red.end()
+            while i < n and s[i] in (" ", "\t"):
+                i += 1
+            if i < n and s[i] not in ("\r", "\n", ";", "&", "|", "(", ")"):
+                i, _, _ = _consume_shell_word_span(s, i)
+            continue
+        next_i, w_txt, had_q = _consume_shell_word_span(s, i)
+        if next_i <= i:
+            i += 1
+            continue
+        cur.append((w_txt, s[i:next_i], had_q))
+        i = next_i
+    if cur:
+        cmds.append(cur)
+
+    kw_skip = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}"}
+    decl_builtins = {"export", "declare", "typeset", "readonly", "local"}
+    var_idx_re = re.compile(r"^" + re.escape(var_name) + r"(?:\[.*\])?(?:\+?=|$)")
+    for c_words in cmds:
+        idx = 0
+        while idx < len(c_words):
+            w_txt, raw_w, had_q = c_words[idx]
+            if not had_q and w_txt in kw_skip:
+                idx += 1
+                continue
+            if _BASH_UNQUOTED_ASSIGN_PREFIX_RE.match(raw_w):
+                idx += 1
+                continue
+            bname = pathlib.Path(w_txt).name
+            if bname in ("builtin", "command"):
+                idx += 1
+                while idx < len(c_words) and c_words[idx][0].startswith("-") and c_words[idx][0] != "--":
+                    if "v" in c_words[idx][0][1:] or "V" in c_words[idx][0][1:]:
+                        idx = len(c_words)
+                        break
+                    idx += 1
+                if idx < len(c_words) and c_words[idx][0] == "--":
+                    idx += 1
+                continue
+            break
+        if idx >= len(c_words):
+            continue
+        cmd_name = pathlib.Path(c_words[idx][0]).name
+        args_w = [x[0] for x in c_words[idx + 1 :]]
+        if cmd_name in decl_builtins:
+            for aw in args_w:
+                if var_idx_re.match(aw):
+                    return f"Non-canonical {cmd_name} mutation of {var_name} detected"
+        elif cmd_name in ("eval", "let"):
+            joined_a = " ".join(args_w)
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"(?![A-Za-z0-9_])", joined_a):
+                return f"Non-canonical {cmd_name} mutation of {var_name} detected"
+        elif cmd_name == "unset":
+            for aw in args_w:
+                if aw == var_name or aw.startswith(var_name + "["):
+                    return f"Non-canonical unset of {var_name} detected"
+        elif cmd_name == "printf":
+            for ai, aw in enumerate(args_w):
+                if aw == "-v" and ai + 1 < len(args_w) and (
+                    args_w[ai + 1] == var_name or args_w[ai + 1].startswith(var_name + "[")
+                ):
+                    return f"Non-canonical indirect assignment to {var_name} detected"
+        elif cmd_name == "read":
+            for aw in args_w:
+                if aw == var_name or aw.startswith(var_name + "["):
+                    return f"Non-canonical indirect assignment to {var_name} detected"
+    return None
 
 
 def inspect_bash_var_assignments(
@@ -613,6 +1005,9 @@ def inspect_bash_var_assignments(
         return None, None, f"Unclosed heredoc ({heredoc_queue[0][1]!r}) in script affecting {var_name}"
     if in_quote != "":
         return None, None, f"Unclosed quote in script affecting {var_name}"
+    builtin_mut_err = _detect_noncanonical_builtin_var_mutation(script_text, var_name)
+    if builtin_mut_err is not None:
+        return None, None, builtin_mut_err
 
     if not cand_lines:
         return None, None, None
@@ -742,6 +1137,7 @@ def _fold_yaml_multiline_flow_text(lines_seg: List[str]) -> str:
 
 def _strip_yaml_line_comment(raw_line: str) -> str:
     q = ""
+    in_plain = False
     i = 0
     n = len(raw_line)
     while i < n:
@@ -755,12 +1151,30 @@ def _strip_yaml_line_comment(raw_line: str) -> str:
                 continue
             if ch == q:
                 q = ""
+                in_plain = False
             i += 1
             continue
-        if ch in ('"', "'"):
-            q = ch
-        elif ch == "#" and (i == 0 or raw_line[i - 1] in (" ", "\t")):
+        if ch == "#" and (i == 0 or raw_line[i - 1] in (" ", "\t")):
             return raw_line[:i].rstrip()
+        if ch in (" ", "\t", "\r", "\n"):
+            i += 1
+            continue
+        if ch in ('"', "'") and not in_plain:
+            q = ch
+            i += 1
+            continue
+        if ch in (",", "[", "]", "{", "}"):
+            in_plain = False
+            i += 1
+            continue
+        if ch in ("-", "?") and not in_plain and (i + 1 >= n or raw_line[i + 1] in (" ", "\t", "\r", "\n")):
+            i += 1
+            continue
+        if ch == ":" and (not in_plain or i + 1 >= n or raw_line[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+            in_plain = False
+            i += 1
+            continue
+        in_plain = True
         i += 1
     return raw_line.rstrip()
 
@@ -796,7 +1210,7 @@ def _strip_yaml_inline_comment_and_quotes(raw_val: str) -> str:
             inner_chars.append(s[i])
             i += 1
         return ""
-    s = _strip_yaml_line_comment(s).strip()
+    s = _fold_yaml_multiline_flow_text([_strip_yaml_line_comment(ln_s) for ln_s in s.split("\n")]).strip()
     return s
 
 
@@ -969,6 +1383,7 @@ def _split_yaml_top_level(inner: str, sep: str = ",") -> List[str]:
     parts: List[str] = []
     cur: List[str] = []
     q = ""
+    in_plain = False
     b_depth = 0
     c_depth = 0
     i = 0
@@ -987,28 +1402,46 @@ def _split_yaml_top_level(inner: str, sep: str = ",") -> List[str]:
                 continue
             if ch == q:
                 q = ""
+                in_plain = False
             cur.append(ch)
             i += 1
             continue
-        if ch in ('"', "'"):
+        if ch == sep and b_depth == 0 and c_depth == 0 and (
+            sep != ":" or not in_plain or i + 1 >= n or inner[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")
+        ):
+            parts.append("".join(cur))
+            cur = []
+            in_plain = False
+            i += 1
+            continue
+        if ch in ('"', "'") and not in_plain:
             q = ch
             cur.append(ch)
         elif ch == "[":
             b_depth += 1
+            in_plain = False
             cur.append(ch)
         elif ch == "]":
             b_depth -= 1
+            in_plain = False
             cur.append(ch)
         elif ch == "{":
             c_depth += 1
+            in_plain = False
             cur.append(ch)
         elif ch == "}":
             c_depth -= 1
+            in_plain = False
             cur.append(ch)
-        elif ch == sep and b_depth == 0 and c_depth == 0:
-            parts.append("".join(cur))
-            cur = []
+        elif ch == ",":
+            in_plain = False
+            cur.append(ch)
+        elif ch == ":" and (not in_plain or i + 1 >= n or inner[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+            in_plain = False
+            cur.append(ch)
         else:
+            if ch not in (" ", "\t", "\r", "\n"):
+                in_plain = True
             cur.append(ch)
         i += 1
     parts.append("".join(cur))
@@ -1035,12 +1468,13 @@ def _consume_balanced_yaml_flow(
 ) -> Tuple[Optional[str], int]:
     buf: List[str] = []
     q = ""
+    in_plain = False
     depth = 0
     started = False
     idx = start_idx
     n = len(lines)
     while idx < n:
-        seg = first_rest if idx == start_idx else _strip_yaml_line_comment(lines[idx]).strip()
+        seg = first_rest if idx == start_idx else lines[idx]
         i = 0
         while i < len(seg):
             ch = seg[i]
@@ -1056,32 +1490,49 @@ def _consume_balanced_yaml_flow(
                     continue
                 if ch == q:
                     q = ""
+                    in_plain = False
                 buf.append(ch)
                 i += 1
                 continue
-            if ch in ('"', "'"):
+            if ch == "#" and (i == 0 or seg[i - 1] in (" ", "\t")):
+                break
+            if ch in ('"', "'") and not in_plain:
                 q = ch
-                buf.append(ch)
+                if started:
+                    buf.append(ch)
             elif ch == open_ch:
                 depth += 1
                 started = True
+                in_plain = False
                 if depth > 1:
                     buf.append(ch)
             elif ch == close_ch:
                 depth -= 1
+                in_plain = False
                 if depth < 0:
                     return None, n
                 if depth == 0 and started:
                     trailing = _strip_yaml_line_comment(seg[i + 1 :]).strip()
                     if trailing:
                         return None, n
-                    return " ".join("".join(buf).splitlines()), idx + 1
+                    return "".join(buf), idx + 1
                 buf.append(ch)
+            elif ch in (",", "[", "]", "{", "}"):
+                in_plain = False
+                if started:
+                    buf.append(ch)
+            elif ch == ":" and (not in_plain or i + 1 >= len(seg) or seg[i + 1] in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}")):
+                in_plain = False
+                if started:
+                    buf.append(ch)
             else:
+                if ch not in (" ", "\t", "\r", "\n"):
+                    in_plain = True
                 if started:
                     buf.append(ch)
             i += 1
-        buf.append("\n")
+        if started:
+            buf.append("\n")
         idx += 1
     return None, n
 
@@ -1543,13 +1994,96 @@ def _parse_gh_expr_str_lit(tok: str) -> Optional[str]:
     return None
 
 
+def _norm_gh_ctx_ref(raw_tok: str) -> str:
+    s = _unwrap_gh_expr(raw_tok)
+    s = re.sub(
+        r"""\[\s*(?:'([^']*(?:''[^']*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)")\s*\]""",
+        lambda m: "." + (
+            m.group(1).replace("''", "'")
+            if m.group(1) is not None
+            else (_unescape_yaml_double_quoted_inner(m.group(2)) or m.group(2))
+        ),
+        s,
+    )
+    s = re.sub(r"\s*\.\s*", ".", s)
+    return s.strip().lower()
+
+
+def _resolve_gha_template_str(
+    raw_s: str,
+    norm_tag: str,
+    allow_repo_placeholder: bool = False,
+) -> Tuple[str, bool]:
+    """Expand deterministic `${{ ... }}` tag-push expressions; replace unknown ones with `__GHA_EXPR__`."""
+    if "${{" not in raw_s:
+        return raw_s, False
+    ctx_exact = {
+        "github.event_name": "push",
+        "github.ref_type": "tag",
+        "github.ref": f"refs/tags/{norm_tag}",
+        "github.event.ref": f"refs/tags/{norm_tag}",
+        "github.ref_name": norm_tag,
+    }
+    out: List[str] = []
+    has_unknown = False
+    i = 0
+    n = len(raw_s)
+    while i < n:
+        pos = raw_s.find("${{", i)
+        if pos == -1:
+            out.append(raw_s[i:])
+            break
+        out.append(raw_s[i:pos])
+        j = pos + 3
+        eq = ""
+        found_close = False
+        while j < n:
+            ec = raw_s[j]
+            if eq:
+                if eq == "'" and ec == "'" and j + 1 < n and raw_s[j + 1] == "'":
+                    j += 2
+                    continue
+                if eq == '"' and ec == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ec == eq:
+                    eq = ""
+                j += 1
+                continue
+            if ec in ("'", '"'):
+                eq = ec
+                j += 1
+                continue
+            if raw_s.startswith("}}", j):
+                inner_expr = raw_s[pos + 3 : j]
+                norm_k = _norm_gh_ctx_ref(inner_expr)
+                lit_v = _parse_gh_expr_str_lit(_unwrap_gh_expr(inner_expr))
+                if norm_k in ctx_exact and norm_tag:
+                    out.append(ctx_exact[norm_k])
+                elif lit_v is not None:
+                    out.append(lit_v)
+                elif allow_repo_placeholder and norm_k in ("github.repository", "github.repository_owner", "github.actor"):
+                    out.append("acme/repo" if norm_k == "github.repository" else "acme")
+                else:
+                    out.append("__GHA_EXPR__")
+                    has_unknown = True
+                i = j + 2
+                found_close = True
+                break
+            j += 1
+        if not found_close:
+            out.append("__GHA_EXPR__")
+            has_unknown = True
+            break
+    return "".join(out), has_unknown
+
+
 def _eval_gh_if_tri_on_tag_push(raw_expr: str, tag: str) -> Optional[bool]:
     """Return True/False when GitHub Actions `if:` statically evaluates to truthy/falsy on a push of `tag`, else None."""
     s = _unwrap_gh_expr(raw_expr)
     if not s:
         return None
     if "${{" in s:
-        # Handle inline template wrappers such as `${{ false }}` or `${{ a }} && ${{ b }}` when simple
         if s.count("${{") == 1 and s.startswith("${{") and s.endswith("}}"):
             s = _unwrap_gh_expr(s)
         else:
@@ -1592,6 +2126,7 @@ def _eval_gh_if_tri_on_tag_push(raw_expr: str, tag: str) -> Optional[bool]:
         "github.event_name": "push",
         "github.ref_type": "tag",
         "github.ref": f"refs/tags/{tag}",
+        "github.event.ref": f"refs/tags/{tag}",
         "github.ref_name": tag,
     }
 
@@ -1600,8 +2135,8 @@ def _eval_gh_if_tri_on_tag_push(raw_expr: str, tag: str) -> Optional[bool]:
             arg_inner = s[len(fn_name) + 1 : -1]
             args = _split_gh_expr_top(arg_inner, ",")
             if len(args) == 2:
-                a0 = args[0].strip().lower()
-                a1 = _parse_gh_expr_str_lit(args[1])
+                a0 = _norm_gh_ctx_ref(args[0])
+                a1 = _parse_gh_expr_str_lit(_unwrap_gh_expr(args[1]))
                 if a0 in ctx and a1 is not None:
                     hay = ctx[a0].lower()
                     ndl = a1.lower()
@@ -1614,10 +2149,10 @@ def _eval_gh_if_tri_on_tag_push(raw_expr: str, tag: str) -> Optional[bool]:
     for op in ("==", "!="):
         cmp_parts = _split_gh_expr_top(s, op)
         if len(cmp_parts) == 2:
-            lhs = cmp_parts[0].strip()
-            rhs = cmp_parts[1].strip()
-            lhs_l = lhs.lower()
-            rhs_l = rhs.lower()
+            lhs = _unwrap_gh_expr(cmp_parts[0])
+            rhs = _unwrap_gh_expr(cmp_parts[1])
+            lhs_l = _norm_gh_ctx_ref(lhs)
+            rhs_l = _norm_gh_ctx_ref(rhs)
             lhs_lit = _parse_gh_expr_str_lit(lhs)
             rhs_lit = _parse_gh_expr_str_lit(rhs)
             if lhs_l in ctx and rhs_lit is not None:
@@ -1647,6 +2182,11 @@ def _fold_shell_line_continuations(script: str) -> str:
             if ch == "'":
                 q = ""
             i += 1
+            continue
+        if not q and ch == "#" and (not out or out[-1] in (" ", "\t", "\n", "\r", ";", "&", "|", "(", ")")):
+            while i < n and script[i] != "\n":
+                out.append(script[i])
+                i += 1
             continue
         if ch == "\\":
             if i + 1 < n and script[i + 1] == "\n":
@@ -1692,10 +2232,10 @@ def _extract_balanced_cmd_subst(s: str, open_idx: int) -> Tuple[str, int]:
                 continue
             if ch == '"':
                 q = ""
-            elif s.startswith("$(", i):
-                depth += 1
-                buf.append("$(")
-                i += 2
+            elif s.startswith("$(", i) and not s.startswith("$((", i):
+                _, next_i = _extract_balanced_cmd_subst(s, i)
+                buf.append(s[i:next_i])
+                i = next_i
                 continue
             buf.append(ch)
             i += 1
@@ -1736,7 +2276,7 @@ def _extract_balanced_cmd_subst(s: str, open_idx: int) -> Tuple[str, int]:
     return "".join(buf), n
 
 
-def _simple_command_is_gh_release_create(words: List[str]) -> bool:
+def _simple_command_is_gh_release_create(words: List[str], norm_tag: str = "") -> bool:
     idx = 0
     n = len(words)
     shell_kw_prefix = {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
@@ -1756,7 +2296,28 @@ def _simple_command_is_gh_release_create(words: List[str]) -> bool:
                 if ew == "--":
                     idx += 1
                     break
-                if ew in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                if ew in ("-S", "--split-string"):
+                    if idx + 1 >= n:
+                        return False
+                    try:
+                        sp_toks = shlex.split(words[idx + 1])
+                    except ValueError:
+                        sp_toks = words[idx + 1].split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 2 :], norm_tag)
+                if ew.startswith("-S") and len(ew) > 2:
+                    try:
+                        sp_toks = shlex.split(ew[2:])
+                    except ValueError:
+                        sp_toks = ew[2:].split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 1 :], norm_tag)
+                if ew.startswith("--split-string="):
+                    raw_sp = ew.split("=", 1)[1]
+                    try:
+                        sp_toks = shlex.split(raw_sp)
+                    except ValueError:
+                        sp_toks = raw_sp.split()
+                    return _simple_command_is_gh_release_create(sp_toks + words[idx + 1 :], norm_tag)
+                if ew in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
                 elif ew.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", ew):
                     idx += 1
@@ -1816,41 +2377,119 @@ def _simple_command_is_gh_release_create(words: List[str]) -> bool:
         return False
     if pathlib.Path(words[idx]).name != "gh":
         return False
-    pos_args: List[str] = []
+    sub_tokens: List[str] = []
     j = idx + 1
-    while j < n:
+    while j < n and len(sub_tokens) < 2:
         arg = words[j]
         if arg in ("-h", "--help", "--version"):
             return False
+        if arg == "--":
+            j += 1
+            while j < n and len(sub_tokens) < 2:
+                sub_tokens.append(words[j])
+                j += 1
+            break
         if arg in ("-R", "--repo", "-H", "--hostname"):
             j += 2
             continue
-        if arg.startswith("-"):
+        if arg.startswith("--"):
             j += 1
             continue
-        pos_args.append(arg)
+        if arg.startswith("-") and len(arg) > 1:
+            consumed_g = False
+            for fi, fc in enumerate(arg[1:]):
+                if fc in ("R", "H"):
+                    j += 2 if (fi == len(arg) - 2) else 1
+                    consumed_g = True
+                    break
+            if not consumed_g:
+                j += 1
+            continue
+        sub_tokens.append(arg)
         j += 1
-    return len(pos_args) >= 2 and pos_args[0] == "release" and pos_args[1] == "create"
-
-
-def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bool:
-    if _depth > 8 or not raw_script or "gh" not in raw_script or "release" not in raw_script or "create" not in raw_script:
+    if sub_tokens != ["release", "create"]:
         return False
-    s = _fold_shell_line_continuations(raw_script)
+
+    create_val_flags = {
+        "-R",
+        "--repo",
+        "-H",
+        "--hostname",
+        "-F",
+        "--notes-file",
+        "-n",
+        "--notes",
+        "-t",
+        "--title",
+        "--target",
+        "--discussion-category",
+        "--notes-start-tag",
+    }
+    create_pos: List[str] = []
+    while j < n:
+        arg = words[j]
+        if arg in ("-h", "--help"):
+            return False
+        if arg == "--":
+            create_pos.extend(words[j + 1 :])
+            break
+        if arg in create_val_flags:
+            j += 2
+            continue
+        if arg.startswith("--"):
+            j += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            consumed_short = False
+            for fi, fc in enumerate(arg[1:]):
+                if fc in ("R", "H", "F", "n", "t"):
+                    j += 2 if (fi == len(arg) - 2) else 1
+                    consumed_short = True
+                    break
+            if not consumed_short:
+                j += 1
+            continue
+        create_pos.append(arg)
+        j += 1
+
+    if not norm_tag or not create_pos:
+        return True
+    cand_tag = create_pos[0]
+    if "__GHA_EXPR__" in cand_tag or "__SUBST__" in cand_tag:
+        return True
+    cand_exp = re.sub(r"\$\{GITHUB_REF_NAME\}|\$GITHUB_REF_NAME(?![A-Za-z0-9_])", lambda _: norm_tag, cand_tag)
+    cand_exp = re.sub(r"\$\{GITHUB_REF\}|\$GITHUB_REF(?![A-Za-z0-9_])", lambda _: f"refs/tags/{norm_tag}", cand_exp)
+    if any(mc in cand_exp for mc in ("$", "`", "*", "?")):
+        return True
+    if cand_exp.startswith("refs/tags/"):
+        cand_exp = cand_exp[10:]
+    return cand_exp == norm_tag
+
+
+def _shell_script_runs_gh_release_create(raw_script: str, norm_tag: str = "", _depth: int = 0) -> bool:
+    if _depth > 8 or not raw_script:
+        return False
+    pre_s, _ = _resolve_gha_template_str(raw_script, norm_tag, allow_repo_placeholder=True)
+    folded = _fold_shell_line_continuations(pre_s)
+    if "gh" not in folded or "release" not in folded or "create" not in folded:
+        return False
+    s, heredoc_subs = _strip_bash_heredoc_bodies_with_subscripts(folded)
     commands: List[List[str]] = []
     cur_cmd: List[str] = []
     cur_word: List[str] = []
     in_word = False
-    subscripts: List[str] = []
+    word_has_quotes = False
+    subscripts: List[str] = list(heredoc_subs)
     i = 0
     n = len(s)
 
     def flush_word() -> None:
-        nonlocal cur_word, in_word
+        nonlocal cur_word, in_word, word_has_quotes
         if in_word:
             cur_cmd.append("".join(cur_word))
             cur_word = []
             in_word = False
+            word_has_quotes = False
 
     def flush_cmd() -> None:
         nonlocal cur_cmd
@@ -1859,11 +2498,51 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
             commands.append(cur_cmd)
             cur_cmd = []
 
+    def consume_redir_target(pos: int) -> int:
+        while pos < n and s[pos] in (" ", "\t"):
+            pos += 1
+        rq = ""
+        while pos < n:
+            rch = s[pos]
+            if rq == "'":
+                if rch == "'":
+                    rq = ""
+                pos += 1
+                continue
+            if rq == '"':
+                if rch == "\\" and pos + 1 < n:
+                    pos += 2
+                    continue
+                if s.startswith("$(", pos) and not s.startswith("$((", pos):
+                    sub_s, next_p = _extract_balanced_cmd_subst(s, pos)
+                    subscripts.append(sub_s)
+                    pos = next_p
+                    continue
+                if rch == '"':
+                    rq = ""
+                pos += 1
+                continue
+            if rch in ("'", '"'):
+                rq = rch
+                pos += 1
+                continue
+            if rch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if rch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+                break
+            pos += 1
+        return pos
+
     while i < n:
         ch = s[i]
         if ch in (" ", "\t", "\r"):
             flush_word()
             i += 1
+            continue
+        if ch == "&" and not in_word and i + 1 < n and s[i + 1] == ">":
+            i += 3 if (i + 2 < n and s[i + 2] == ">") else 2
+            i = consume_redir_target(i)
             continue
         if ch == "\n" or ch in (";", "&", "|", "(", ")"):
             flush_cmd()
@@ -1874,47 +2553,18 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
                 i += 1
             continue
         if ch in ("<", ">"):
-            # Skip redirection operator and its target word so `echo foo > gh` never shifts command tokens
-            flush_word()
-            while i < n and s[i] in ("<", ">", "&", "|", "-"):
-                i += 1
-            while i < n and s[i] in (" ", "\t"):
-                i += 1
-            # Consume one redirection target word
-            rq = ""
-            while i < n:
-                rch = s[i]
-                if rq == "'":
-                    if rch == "'":
-                        rq = ""
-                    i += 1
-                    continue
-                if rq == '"':
-                    if rch == "\\" and i + 1 < n:
-                        i += 2
-                        continue
-                    if s.startswith("$(", i) and not s.startswith("$((", i):
-                        sub_s, next_i = _extract_balanced_cmd_subst(s, i)
-                        subscripts.append(sub_s)
-                        i = next_i
-                        continue
-                    if rch == '"':
-                        rq = ""
-                    i += 1
-                    continue
-                if rch in ("'", '"'):
-                    rq = rch
-                    i += 1
-                    continue
-                if rch == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if rch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
-                    break
-                i += 1
+            if in_word and not word_has_quotes and "".join(cur_word).isdigit():
+                cur_word = []
+                in_word = False
+            else:
+                flush_word()
+            m_rop = re.match(r"^(?:<<-|<<<|<<|<>|<&|>>|>&|>\||<|>)", s[i:])
+            i += m_rop.end() if m_rop else 1
+            i = consume_redir_target(i)
             continue
         if ch == "'":
             in_word = True
+            word_has_quotes = True
             i += 1
             while i < n and s[i] != "'":
                 cur_word.append(s[i])
@@ -1924,6 +2574,7 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
             continue
         if ch == '"':
             in_word = True
+            word_has_quotes = True
             i += 1
             while i < n and s[i] != '"':
                 if s[i] == "\\" and i + 1 < n:
@@ -1933,6 +2584,7 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
                 if s.startswith("$(", i) and not s.startswith("$((", i):
                     sub_s, next_i = _extract_balanced_cmd_subst(s, i)
                     subscripts.append(sub_s)
+                    cur_word.append("__SUBST__")
                     i = next_i
                     continue
                 if s[i] == "`":
@@ -1946,6 +2598,7 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
                         bt_buf.append(s[j])
                         j += 1
                     subscripts.append("".join(bt_buf))
+                    cur_word.append("__SUBST__")
                     i = j + 1 if j < n else n
                     continue
                 cur_word.append(s[i])
@@ -1977,6 +2630,7 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
             continue
         if ch == "\\" and i + 1 < n:
             in_word = True
+            word_has_quotes = True
             cur_word.append(s[i + 1])
             i += 2
             continue
@@ -1986,10 +2640,10 @@ def _shell_script_runs_gh_release_create(raw_script: str, _depth: int = 0) -> bo
     flush_cmd()
 
     for cmd_words in commands:
-        if _simple_command_is_gh_release_create(cmd_words):
+        if _simple_command_is_gh_release_create(cmd_words, norm_tag):
             return True
     for sub_sc in subscripts:
-        if _shell_script_runs_gh_release_create(sub_sc, _depth + 1):
+        if _shell_script_runs_gh_release_create(sub_sc, norm_tag, _depth + 1):
             return True
     return False
 
@@ -2207,7 +2861,7 @@ def _extract_workflow_jobs_steps(raw_lines: List[str]) -> List[Tuple[str, List[D
                                 raw_after_dash = raw_stripped[1:]
                                 pad_len = len(raw_after_dash) - len(raw_after_dash.lstrip())
                                 first_prop_raw = raw_after_dash.lstrip()
-                                if first_prop_raw:
+                                if after_dash_clean:
                                     inline_ind = st_ind + 1 + len(raw_after_dash[:pad_len].expandtabs(2))
                                     synth_line = (" " * inline_ind) + first_prop_raw
                                     step_key_ind = inline_ind
@@ -2301,17 +2955,37 @@ def _extract_workflow_jobs_steps(raw_lines: List[str]) -> List[Tuple[str, List[D
     return jobs_out
 
 
+def _action_tag_input_matches(raw_tn: str, norm_tag: str, expand_tauri_ver: bool = False) -> bool:
+    if not raw_tn or raw_tn in ("~", "null") or not norm_tag:
+        return True
+    res_tn, has_unk = _resolve_gha_template_str(raw_tn, norm_tag, allow_repo_placeholder=False)
+    if has_unk or "__GHA_EXPR__" in res_tn:
+        return True
+    if expand_tauri_ver:
+        ver_no_v = norm_tag[1:] if norm_tag.startswith("v") else norm_tag
+        res_tn = res_tn.replace("__VERSION__", ver_no_v)
+    if any(mc in res_tn for mc in ("$", "`", "*", "?")):
+        return True
+    if res_tn.startswith("refs/tags/"):
+        res_tn = res_tn[10:]
+    return res_tn == norm_tag
+
+
 def _step_creates_release_for_tag(step_d: Dict[str, object], norm_tag: str) -> bool:
     step_if = str(step_d.get("if") or "")
     if _gh_if_excludes_tag_push(step_if, norm_tag):
         return False
     uses_val = str(step_d.get("uses") or "").strip()
     if uses_val:
-        if re.search(r"(?:^|/)(?:softprops/action-gh-release|ncipollo/release-action)(?:@|$)", uses_val):
-            return True
+        w_raw = step_d.get("with")
+        w_map = w_raw if isinstance(w_raw, dict) else {}
+        if re.search(r"(?:^|/)softprops/action-gh-release(?:@|$)", uses_val):
+            tn_soft = str(w_map.get("tag_name") or "").strip()
+            return _action_tag_input_matches(tn_soft, norm_tag, expand_tauri_ver=False)
+        if re.search(r"(?:^|/)ncipollo/release-action(?:@|$)", uses_val):
+            tn_nc = str(w_map.get("tag") or w_map.get("tag_name") or "").strip()
+            return _action_tag_input_matches(tn_nc, norm_tag, expand_tauri_ver=False)
         if re.search(r"(?:^|/)tauri-apps/tauri-action(?:@|$)", uses_val):
-            w_raw = step_d.get("with")
-            w_map = w_raw if isinstance(w_raw, dict) else {}
             rn = str(w_map.get("releaseName") or "").strip()
             tn = str(w_map.get("tagName") or "").strip()
             rid = str(w_map.get("releaseId") or "").strip()
@@ -2319,16 +2993,9 @@ def _step_creates_release_for_tag(step_d: Dict[str, object], norm_tag: str) -> b
                 return False
             if rid and rid not in ("~", "null"):
                 return False
-            if "${{" not in tn and "$" not in tn:
-                ver_no_v = norm_tag[1:] if norm_tag.startswith("v") else norm_tag
-                resolved_tn = tn.replace("__VERSION__", ver_no_v)
-                if resolved_tn.startswith("refs/tags/"):
-                    resolved_tn = resolved_tn[10:]
-                if resolved_tn != norm_tag:
-                    return False
-            return True
+            return _action_tag_input_matches(tn, norm_tag, expand_tauri_ver=True)
     run_val = str(step_d.get("run") or "")
-    if run_val and _shell_script_runs_gh_release_create(run_val):
+    if run_val and _shell_script_runs_gh_release_create(run_val, norm_tag):
         return True
     return False
 
@@ -2366,14 +3033,18 @@ def workflow_creates_semver_release(
     if target_tags is None:
         probe_list = [
             "v0.1.0",
+            "v0.1.1",
             "v0.1.0-alpha.1",
             "v0.1.0-beta.1",
             "v0.1.0-rc.1",
             "v1.0.0",
+            "v1.0.1",
+            "v1.2.3",
             "v1.0.0-alpha.1",
             "v1.0.0-beta.1",
             "v1.0.0-rc.1",
             "v2.0.0",
+            "v2.0.1",
             "v2.0.0-alpha.1",
             "v2.0.0-beta.1",
             "v2.0.0-rc.1",
@@ -2381,7 +3052,23 @@ def workflow_creates_semver_release(
         ]
         seen_nums: List[int] = []
         seen_maj_min: List[Tuple[int, int]] = []
-        for raw_pat in tag_pats + ignore_pats:
+        cond_sources: List[str] = []
+        for j_if, sts in jobs_steps:
+            if j_if:
+                cond_sources.append(j_if)
+            for st_d in sts:
+                st_if_s = str(st_d.get("if") or "")
+                if st_if_s:
+                    cond_sources.append(st_if_s)
+                st_run_s = str(st_d.get("run") or "")
+                if st_run_s:
+                    cond_sources.append(st_run_s)
+                w_d = st_d.get("with")
+                if isinstance(w_d, dict):
+                    for wv_s in w_d.values():
+                        if wv_s:
+                            cond_sources.append(str(wv_s))
+        for raw_pat in tag_pats + ignore_pats + cond_sources:
             for sv in re.findall(
                 r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)\.(?:0|[1-9][0-9]*))?",
                 raw_pat,
@@ -2394,6 +3081,7 @@ def workflow_creates_semver_release(
                     cand_sv = f"{base_sv}{pre_sfx}"
                     if cand_sv not in probe_list:
                         probe_list.append(cand_sv)
+        for raw_pat in tag_pats + ignore_pats:
             for maj_s, min_s in re.findall(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", raw_pat):
                 try:
                     mm = (int(maj_s), int(min_s))
@@ -2426,6 +3114,7 @@ def workflow_creates_semver_release(
         for num in seen_nums:
             for cand in (
                 f"v{num}.0.0",
+                f"v{num}.0.1",
                 f"v{num}.0.0-alpha.1",
                 f"v{num}.0.0-beta.1",
                 f"v{num}.0.0-rc.1",
@@ -2597,13 +3286,13 @@ def escape_toml_basic_string(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
 
 
-def _is_uninitialized_gate5_tail(tail: str) -> bool:
-    step_headers = re.findall(r"^      - ", tail, flags=re.M)
+def _is_uninitialized_gate5_step(step_txt: str) -> bool:
+    step_headers = re.findall(r"^      - ", step_txt, flags=re.M)
     if len(step_headers) != 1:
         return False
-    m_run = re.search(r"^        run:[ \t]*(?:\|[+-]?|>[+-]?)?[ \t]*\n(.*)\Z", tail, flags=re.M | re.S)
+    m_run = re.search(r"^        run:[ \t]*(?:\|[0-9+-]*|>[0-9+-]*)?[ \t]*\n(.*)\Z", step_txt, flags=re.M | re.S)
     if not m_run:
-        m_inline = re.search(r"^        run:[ \t]+(.+)$", tail, flags=re.M)
+        m_inline = re.search(r"^        run:[ \t]+(.+)$", step_txt, flags=re.M)
         if not m_inline:
             return False
         body_lines = [m_inline.group(1).strip()]
@@ -2623,7 +3312,7 @@ def _is_uninitialized_gate5_tail(tail: str) -> bool:
     return False
 
 
-def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
+def _split_gate5_tail_parts(wf_text: str) -> Optional[Tuple[str, str, str]]:
     parts = re.split(
         r"(?=(?:^      #[^\n]*\n)*^      - (?:name|uses|run|id): )",
         wf_text,
@@ -2635,10 +3324,28 @@ def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
             last_gov_idx = idx
     if last_gov_idx == -1 or last_gov_idx + 1 >= len(parts):
         return None
-    tail = "".join(parts[last_gov_idx + 1 :]).rstrip() + "\n"
-    if "Gate 5" not in tail or _is_uninitialized_gate5_tail(tail):
+    tail_parts = parts[last_gov_idx + 1 :]
+    g5_idx = -1
+    for r_idx, tp in enumerate(tail_parts):
+        if re.search(r"^      - name: Gate 5\b", tp, flags=re.M) or "Gate 5" in tp:
+            g5_idx = r_idx
+            break
+    if g5_idx == -1:
         return None
-    return tail
+    pre_s = "".join(tail_parts[:g5_idx])
+    g5_s = tail_parts[g5_idx]
+    post_s = "".join(tail_parts[g5_idx + 1 :])
+    return pre_s, g5_s, post_s
+
+
+def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
+    split_res = _split_gate5_tail_parts(wf_text)
+    if split_res is None:
+        return None
+    pre_s, g5_s, post_s = split_res
+    if _is_uninitialized_gate5_step(g5_s):
+        return None
+    return (pre_s + g5_s + post_s).rstrip() + "\n"
 
 
 def build_host_search_path() -> str:
@@ -2957,7 +3664,6 @@ def detect_version_manifests(target_root: pathlib.Path) -> List[str]:
         "src-tauri/Cargo.toml",
         "src-tauri/Cargo.lock",
         "src-tauri/tauri.conf.json",
-        "pyproject.toml",
     ):
         if is_safe_repo_file(target_root, target_root / rel):
             manifests.append(rel)
@@ -2974,6 +3680,19 @@ def detect_version_manifests(target_root: pathlib.Path) -> List[str]:
                     rel_p = f"src-tauri/{fname}"
                     if rel_p not in manifests:
                         manifests.append(rel_p)
+    if is_safe_repo_file(target_root, target_root / "tauri.conf.json"):
+        manifests.append("tauri.conf.json")
+    try:
+        root_entries = sorted(os.listdir(target_root))
+    except OSError:
+        root_entries = []
+    for fname in root_entries:
+        if fname.startswith("tauri.") and fname.endswith(".conf.json") and fname != "tauri.conf.json":
+            cand = target_root / fname
+            if is_safe_repo_file(target_root, cand) and fname not in manifests:
+                manifests.append(fname)
+    if is_safe_repo_file(target_root, target_root / "pyproject.toml"):
+        manifests.append("pyproject.toml")
     return manifests
 
 
@@ -3551,7 +4270,27 @@ def should_preserve_peer_cmd(peer_val: Optional[str]) -> bool:
             idx += 1
             while idx < len(toks):
                 et = toks[idx]
-                if et in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                if et == "--":
+                    idx += 1
+                    break
+                if et in ("-S", "--split-string"):
+                    if idx + 1 >= len(toks):
+                        return False
+                    rest_s = toks[idx + 1]
+                    if idx + 2 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 2 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et.startswith("-S") and len(et) > 2:
+                    rest_s = et[2:]
+                    if idx + 1 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 1 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et.startswith("--split-string="):
+                    rest_s = et.split("=", 1)[1]
+                    if idx + 1 < len(toks):
+                        rest_s = rest_s + " " + " ".join(shlex.quote(x) for x in toks[idx + 1 :])
+                    return should_preserve_peer_cmd(rest_s)
+                if et in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
                 elif et.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
                     idx += 1
@@ -3681,7 +4420,19 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         if not ws_cfg_path.is_symlink() and ws_cfg_path.is_file() and not args.overwrite_workspace_config:
             actions.append({"file": str(ws_cfg_path), "status": "preserved"})
         else:
-            record(ws_cfg_path, sec23)
+            dep_setup_cmd = infer_dependency_setup_command(target_root)
+            rendered_orca = re.sub(
+                r"<Initializer Agent[^>]*>",
+                lambda _: dep_setup_cmd,
+                sec23,
+            )
+            m_setup = re.search(r"^\s*setup:\s*\|\s*\n((?: {4}.*\n|\s*\n)+)", rendered_orca, flags=re.M)
+            if m_setup:
+                setup_script = "\n".join(
+                    ln[4:] if ln.startswith("    ") else ln for ln in m_setup.group(1).splitlines()
+                )
+                validate_bash_command_syntax(setup_script, "orca.yaml scripts.setup")
+            record(ws_cfg_path, rendered_orca)
 
     # 2.4 scripts/local-peer-review.sh (losslessly preserve existing DEFAULT_VERIFY_CMD & active DEFAULT_PEER_CMD)
     lpr_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 2\.4 ")[0]
@@ -3882,36 +4633,40 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     co_merged = merge_codeowners_idempotent(co_existing, sec41[2], formatted_owners)
     record(co_path, co_merged)
 
-    # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block on hot-upgrade)
+    # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block & adjoining setup steps on hot-upgrade)
     wf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
     wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
     ensure_no_symlink_dir_escape(target_root, wf_path)
-    existing_g5: Optional[str] = None
+    existing_split: Optional[Tuple[str, str, str]] = None
     if not wf_path.is_symlink() and wf_path.is_file():
-        existing_g5 = extract_existing_gate5_block(wf_path.read_text(encoding="utf-8", errors="replace"))
+        existing_split = _split_gate5_tail_parts(wf_path.read_text(encoding="utf-8", errors="replace"))
+
+    def _render_gate5_step(cmd_body: str) -> str:
+        indented_body = format_yaml_run_lines(cmd_body)
+        return (
+            "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
+            "        env:\n"
+            "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
+            "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
+            "        run: |2\n"
+            f"{indented_body}\n"
+        )
 
     if args.gate5_cmd is not None:
-        indented_lines = format_yaml_run_lines(str(args.gate5_cmd))
-        g5_replacement = (
-            "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
-            "        env:\n"
-            "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
-            "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
-            "        run: |\n"
-            f"{indented_lines}\n"
-        )
-    elif existing_g5:
-        g5_replacement = existing_g5
+        g5_step_new = _render_gate5_step(str(args.gate5_cmd))
+        if existing_split is not None:
+            pre_s, _, post_s = existing_split
+            g5_replacement = (pre_s + g5_step_new + post_s).rstrip() + "\n"
+        else:
+            g5_replacement = g5_step_new
+    elif existing_split is not None:
+        pre_s, g5_s, post_s = existing_split
+        if _is_uninitialized_gate5_step(g5_s):
+            g5_replacement = (pre_s + _render_gate5_step(full_verify_cmd) + post_s).rstrip() + "\n"
+        else:
+            g5_replacement = (pre_s + g5_s + post_s).rstrip() + "\n"
     else:
-        indented_default = format_yaml_run_lines(full_verify_cmd)
-        g5_replacement = (
-            "      - name: Gate 5 — Project Build, Lint and Automated Tests\n"
-            "        env:\n"
-            "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
-            "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
-            "        run: |\n"
-            f"{indented_default}\n"
-        )
+        g5_replacement = _render_gate5_step(full_verify_cmd)
 
     wf_rendered = re.sub(
         r"      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
@@ -3921,26 +4676,47 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     )
     record(wf_path, wf_rendered)
 
-    # Preflight all destinations (both dry-run and real apply) before mutating git config or disk
+    # Preflight all destinations and git config target (both dry-run and real apply) before mutating git config or disk
     for dst, _, _ in pending_writes:
         preflight_write_destination(target_root, dst)
+
+    git_cfg_pairs = (
+        ("rerere.enabled", "true"),
+        ("rerere.autoupdate", "false"),
+        ("core.quotepath", "false"),
+    )
+    git_to_apply: List[Tuple[str, str]] = []
+    git_cfg_path: Optional[pathlib.Path] = None
+    git_cfg_existed = False
+    gcfg_m: Optional[int] = None
+    if args.git_config and bool(info["is_git_repo"]):
+        for gk, gv in git_cfg_pairs:
+            grc_all, gout_all = run_git(target_root, ["config", "--local", "--get-all", gk])
+            if grc_all != 0 or gout_all.splitlines() != [gv]:
+                git_to_apply.append((gk, gv))
+        if git_to_apply:
+            rc_gp, gp_out = run_git(target_root, ["rev-parse", "--git-path", "config"])
+            if rc_gp != 0 or not gp_out:
+                raise RuntimeError("Failed to resolve local .git/config path")
+            raw_gp = pathlib.Path(gp_out)
+            git_cfg_path = raw_gp if raw_gp.is_absolute() else (target_root / raw_gp)
+            gcfg_m = _lstat_mode_or_none(git_cfg_path)
+            if gcfg_m is not None and stat.S_ISLNK(gcfg_m):
+                raise ValueError(f"Refusing to modify symlinked git config: {git_cfg_path}")
+            if gcfg_m is not None and not stat.S_ISREG(gcfg_m):
+                raise ValueError(f"Refusing to modify non-regular git config: {git_cfg_path}")
+            git_cfg_existed = gcfg_m is not None
 
     if args.dry_run:
         for dst, text_content, executable in pending_writes:
             write_or_record(target_root, dst, text_content, executable, True, actions)
     else:
-        git_cfg_pairs = (
-            ("rerere.enabled", "true"),
-            ("rerere.autoupdate", "false"),
-            ("core.quotepath", "false"),
-        )
         created_dirs: List[pathlib.Path] = []
         staged_temps: List[pathlib.Path] = []
+        owned_baks: List[pathlib.Path] = []
         swapped_files: List[Tuple[pathlib.Path, Optional[pathlib.Path]]] = []
         chmod_applied: List[Tuple[pathlib.Path, int]] = []
-        git_cfg_path: Optional[pathlib.Path] = None
         git_cfg_bak: Optional[pathlib.Path] = None
-        git_cfg_existed = False
         git_cfg_mutated = False
         tx_id = _new_tx_token()
         try:
@@ -3986,37 +4762,19 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                     os.chmod(tmp_new, cur_m | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                 write_plan.append((dst, "updated" if existed else "created", tmp_new, existed, None))
 
-            git_to_apply: List[Tuple[str, str]] = []
-            if args.git_config and bool(info["is_git_repo"]):
-                for gk, gv in git_cfg_pairs:
-                    grc_all, gout_all = run_git(target_root, ["config", "--local", "--get-all", gk])
-                    if grc_all != 0 or gout_all.splitlines() != [gv]:
-                        git_to_apply.append((gk, gv))
-                if git_to_apply:
-                    rc_gp, gp_out = run_git(target_root, ["rev-parse", "--git-path", "config"])
-                    if rc_gp != 0 or not gp_out:
-                        raise RuntimeError("Failed to resolve local .git/config path")
-                    raw_gp = pathlib.Path(gp_out)
-                    git_cfg_path = raw_gp if raw_gp.is_absolute() else (target_root / raw_gp)
-                    gcfg_m = _lstat_mode_or_none(git_cfg_path)
-                    if gcfg_m is not None and stat.S_ISLNK(gcfg_m):
-                        raise ValueError(f"Refusing to modify symlinked git config: {git_cfg_path}")
-                    if gcfg_m is not None and not stat.S_ISREG(gcfg_m):
-                        raise ValueError(f"Refusing to modify non-regular git config: {git_cfg_path}")
-                    git_cfg_existed = gcfg_m is not None
-                    if git_cfg_existed:
-                        git_cfg_bak = git_cfg_path.parent / f".yh-wf-gitcfg-bak-{tx_id}"
-                        cfg_bytes = git_cfg_path.read_bytes()
-                        cfg_mode = stat.S_IMODE(gcfg_m)  # type: ignore[arg-type]
-                        cfd = os.open(str(git_cfg_bak), os.O_WRONLY | os.O_CREAT | os.O_EXCL, cfg_mode)
-                        try:
-                            os.fchmod(cfd, cfg_mode)
-                            cmv = memoryview(cfg_bytes)
-                            cw = 0
-                            while cw < len(cmv):
-                                cw += os.write(cfd, cmv[cw:])
-                        finally:
-                            os.close(cfd)
+            if git_to_apply and git_cfg_existed and git_cfg_path is not None and gcfg_m is not None:
+                git_cfg_bak = git_cfg_path.parent / f".yh-wf-gitcfg-bak-{tx_id}"
+                cfg_bytes = git_cfg_path.read_bytes()
+                cfg_mode = stat.S_IMODE(gcfg_m)
+                cfd = os.open(str(git_cfg_bak), os.O_WRONLY | os.O_CREAT | os.O_EXCL, cfg_mode)
+                try:
+                    os.fchmod(cfd, cfg_mode)
+                    cmv = memoryview(cfg_bytes)
+                    cw = 0
+                    while cw < len(cmv):
+                        cw += os.write(cfd, cmv[cw:])
+                finally:
+                    os.close(cfd)
 
             for idx, (dst, status_str, tmp_new, existed, chmod_delta) in enumerate(write_plan):
                 if tmp_new is None:
@@ -4028,9 +4786,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 cur_dst_m = _lstat_mode_or_none(dst)
                 if existed and cur_dst_m is not None:
                     bak_p = dst.parent / f".yh-wf-bak-{tx_id}-{idx}-{dst.name}"
+                    if not (stat.S_ISLNK(cur_dst_m) or stat.S_ISREG(cur_dst_m)):
+                        raise ValueError(f"Refusing to overwrite non-regular special file: {dst}")
+                    owned_baks.append(bak_p)
                     if stat.S_ISLNK(cur_dst_m):
                         os.symlink(os.readlink(dst), bak_p)
-                    elif stat.S_ISREG(cur_dst_m):
+                    else:
                         try:
                             os.link(dst, bak_p)
                         except OSError:
@@ -4052,8 +4813,6 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                                         os.unlink(bak_p)
                                     except OSError:
                                         pass
-                    else:
-                        raise ValueError(f"Refusing to overwrite non-regular special file: {dst}")
                     swapped_files.append((dst, bak_p))
                 else:
                     swapped_files.append((dst, None))
@@ -4107,6 +4866,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                         s_dst.unlink()
                 except OSError as rb_err:
                     rollback_errors.append(f"file rollback ({s_dst}): {rb_err}")
+            for b_rem in reversed(owned_baks):
+                try:
+                    if b_rem.is_symlink() or b_rem.exists():
+                        b_rem.unlink()
+                except OSError:
+                    pass
             for t_rem in list(staged_temps):
                 try:
                     if t_rem.is_symlink() or t_rem.exists():
@@ -4131,6 +4896,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                         s_bak.unlink()
                     except OSError:
                         pass
+            for b_rem in owned_baks:
+                try:
+                    if b_rem.is_symlink() or b_rem.exists():
+                        b_rem.unlink()
+                except OSError:
+                    pass
             if git_cfg_bak is not None:
                 try:
                     if git_cfg_bak.exists():
