@@ -1339,6 +1339,322 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             self.assertIn("deadline=poll_deadline", pb_g4c, f"[B5] {pb_p.name} missing deadline propagation!")
 
 
+class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
+    """Wave-3 E2E Suite: Per-client-surface skill deduplication (--skills-mode plugin|repo),
+    [B1] symlink-parent delete guard, [B2] strict Claude installed_plugins.json detection,
+    [B3] non-pruned custom file preservation, [B4] Stage 4 dynamic staging for CLI & Orca,
+    and [B5] behavioral + mutation-verified .github/workflows/verify.yml matrix tiering."""
+
+    @staticmethod
+    def _write_global_skill_pair(skills_dir: pathlib.Path, prefix: str = "global") -> None:
+        for sk in ("ship-stack", "ship-release"):
+            (skills_dir / sk).mkdir(parents=True, exist_ok=True)
+            (skills_dir / sk / "SKILL.md").write_text(f"# {prefix} {sk}\n", encoding="utf-8")
+
+    def test_per_surface_skill_deduplication_and_transactional_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_home = td_p / "fake-home"
+            fake_home.mkdir()
+            outside_dir = td_p / "outside-target"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "SKILL.md"
+            outside_file.write_bytes(b"# outside secret skill bytes\n")
+            repo = td_p / "consumer-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            orig_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(fake_home)
+            parser = YH.build_parser()
+            try:
+                # 1. No global plugin -> --skills-mode plugin fails closed; default repo mode writes all 4 files
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "plugin"]))
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q"]))
+                ag_stack = repo / ".agents" / "skills" / "ship-stack" / "SKILL.md"
+                ag_rel = repo / ".agents" / "skills" / "ship-release" / "SKILL.md"
+                cl_stack = repo / ".claude" / "commands" / "ship-stack.md"
+                cl_rel = repo / ".claude" / "commands" / "ship-release.md"
+                self.assertTrue(ag_stack.is_file() and ag_rel.is_file() and cl_stack.is_file() and cl_rel.is_file())
+                ins_none = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertFalse(ins_none["duplicate_skills_detected"])
+                self.assertEqual(ins_none["recommended_skills_mode"], "repo")
+
+                # Add a user-owned sibling skill under .agents/skills/ that MUST NEVER be deleted!
+                user_skill = repo / ".agents" / "skills" / "my-custom-skill" / "SKILL.md"
+                user_skill.parent.mkdir(parents=True, exist_ok=True)
+                user_skill.write_bytes(b"# custom user skill untouched\n")
+
+                # 2. [B2] Claude marketplace clone + orphan cache MUST NOT trigger false-positive Claude detection!
+                mkt_dir = fake_home / ".claude" / "plugins" / "marketplaces" / "yh-mkt" / "yh-project-workflow" / "skills"
+                self._write_global_skill_pair(mkt_dir, "marketplace-only")
+                orphan_cache = fake_home / ".claude" / "plugins" / "cache" / "yh-mkt" / "yh-project-workflow" / "3.4.0" / "skills"
+                self._write_global_skill_pair(orphan_cache, "orphan-cache")
+                hp_false = YH.detect_host_plugins()
+                self.assertFalse(hp_false["yh_project_workflow_claude"], "[B2] Marketplace/orphan cache falsely detected as installed Claude plugin!")
+                self.assertFalse(hp_false["yh_project_workflow"])
+
+                # 3. [B3] Antigravity-ONLY global plugin + customized .claude/commands/ship-stack.md + missing ship-release.md:
+                #    - Prunes ONLY .agents/skills/ship-{stack,release}
+                #    - PRESERVES customized .claude/commands/ship-stack.md byte-for-byte
+                #    - BACKFILLS missing .claude/commands/ship-release.md!
+                agy_plug = fake_home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills"
+                self._write_global_skill_pair(agy_plug, "agy-global")
+                custom_cl_bytes = b"# my customized claude ship-stack command\n"
+                cl_stack.write_bytes(custom_cl_bytes)
+                cl_rel.unlink()
+                ins_agy = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertTrue(ins_agy["duplicate_skills_detected"])
+                self.assertEqual(ins_agy["duplicate_skill_surfaces"], ["agents"])
+                self.assertEqual(ins_agy["recommended_skills_mode"], "plugin")
+
+                res_agy_dry = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin", "--dry-run"]))
+                cl_stack_dry_st = [a["status"] for a in res_agy_dry["actions"] if pathlib.Path(a["file"]).resolve() == cl_stack.resolve()]
+                self.assertEqual(cl_stack_dry_st, ["preserved"], "[B3] Dry-run must preserve customized non-pruned Claude command!")
+
+                res_agy = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertEqual(res_agy["skills_mode"], "plugin")
+                self.assertFalse(ag_stack.exists() or ag_rel.exists(), "Antigravity duplicate repo skills were not pruned!")
+                self.assertEqual(cl_stack.read_bytes(), custom_cl_bytes, "[B3] Customized .claude/commands/ship-stack.md was overwritten!")
+                self.assertTrue(cl_rel.is_file(), "[B3] Missing .claude/commands/ship-release.md was not backfilled!")
+                self.assertTrue(user_skill.is_file(), "User-owned sibling skill was deleted!")
+
+                # 4. [B1] Reject BOTH in-repo AND out-of-repo symlink parent directories on delete target!
+                in_repo_alias = repo / ".agents" / "skills" / "ship-stack"
+                in_repo_alias.symlink_to(user_skill.parent)
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertEqual(user_skill.read_bytes(), b"# custom user skill untouched\n", "[B1] In-repo symlink parent caused deletion/mutation of my-custom-skill!")
+                in_repo_alias.unlink()
+
+                in_repo_alias.symlink_to(outside_dir)
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertEqual(outside_file.read_bytes(), b"# outside secret skill bytes\n", "[B1] Out-of-repo symlink parent mutated external file!")
+                in_repo_alias.unlink()
+
+                # 5. [B2] Valid Claude installed_plugins.json entry, disabled-plugin check, and [B3] symmetric Claude-only preservation!
+                inst_json = fake_home / ".claude" / "plugins" / "installed_plugins.json"
+                settings_json = fake_home / ".claude" / "settings.json"
+                valid_cl_install = fake_home / ".claude" / "plugins" / "cache" / "yh-mkt" / "yh-project-workflow" / "3.4.0"
+                inst_json.write_text(json.dumps({
+                    "version": 2,
+                    "plugins": {
+                        "yh-project-workflow@yh-mkt": [
+                            {"scope": "user", "installPath": str(valid_cl_install), "version": "3.4.0"}
+                        ]
+                    },
+                }), encoding="utf-8")
+                # Explicitly disabled in settings.json -> MUST evaluate False!
+                settings_json.write_text(json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": False}}), encoding="utf-8")
+                self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B2] Disabled Claude plugin must not be detected as active!")
+                # Enable in settings.json -> active!
+                settings_json.write_text(json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": True}}), encoding="utf-8")
+                self.assertTrue(YH.detect_host_plugins()["yh_project_workflow_claude"])
+
+                # Symmetric [B3] test: Claude-ONLY active (remove Antigravity global plugin temporarily), customized .agents/skills/ship-stack/SKILL.md preserved byte-for-byte + missing ship-release backfilled!
+                shutil.rmtree(fake_home / ".gemini")
+                ag_stack.parent.mkdir(parents=True, exist_ok=True)
+                custom_ag_bytes = b"# my customized agents ship-stack skill\n"
+                ag_stack.write_bytes(custom_ag_bytes)
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertEqual(ag_stack.read_bytes(), custom_ag_bytes, "[B3] Customized .agents/skills/ship-stack/SKILL.md was overwritten in Claude-only plugin mode!")
+                self.assertTrue(ag_rel.is_file(), "[B3] Missing .agents/skills/ship-release/SKILL.md was not backfilled in Claude-only plugin mode!")
+                self.assertFalse(cl_stack.exists() or cl_rel.exists(), "Claude commands were not pruned when Claude plugin is installed!")
+
+                # Default --skills-mode repo MUST overwrite/refresh both surfaces back to canonical Playbook content!
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "repo"]))
+                self.assertNotEqual(ag_stack.read_bytes(), custom_ag_bytes, "[B3] Default --skills-mode repo must still refresh repo-local skills!")
+                self.assertTrue(ag_stack.is_file() and ag_rel.is_file() and cl_stack.is_file() and cl_rel.is_file())
+
+                # 6. Restore Antigravity plugin too (both surfaces active) & test atomic mid-delete rollback!
+                self._write_global_skill_pair(agy_plug, "agy-global")
+                ins_both = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertEqual(ins_both["duplicate_skill_surfaces"], ["agents", "claude"])
+                orig_ag_stack = ag_stack.read_bytes()
+                orig_cl_stack = cl_stack.read_bytes()
+                real_replace = YH.os.replace
+                del_hits = {"n": 0}
+                def _fail_second_del(src: Any, dst: Any) -> None:
+                    if ".yh-wf-delbak-" in str(dst):
+                        del_hits["n"] += 1
+                        if del_hits["n"] >= 2:
+                            raise OSError("Simulated mid-delete failure")
+                    real_replace(src, dst)
+                YH.os.replace = _fail_second_del
+                try:
+                    with self.assertRaises(OSError):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                finally:
+                    YH.os.replace = real_replace
+                self.assertEqual(ag_stack.read_bytes(), orig_ag_stack, "Mid-delete rollback failed to restore .agents/skills/ship-stack/SKILL.md!")
+                self.assertEqual(cl_stack.read_bytes(), orig_cl_stack, "Mid-delete rollback failed to restore .claude/commands/ship-stack.md!")
+
+                # Clean retry prunes both surfaces while keeping user_skill intact!
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertFalse(ag_stack.exists() or ag_rel.exists() or cl_stack.exists() or cl_rel.exists())
+                self.assertTrue(user_skill.is_file())
+
+                # Standalone ~/.claude/commands/ship-{stack,release}.md detection still works without installed_plugins.json!
+                inst_json.unlink()
+                self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"])
+                gl_cl_cmds = fake_home / ".claude" / "commands"
+                gl_cl_cmds.mkdir(parents=True, exist_ok=True)
+                (gl_cl_cmds / "ship-stack.md").write_text("# cmd\n", encoding="utf-8")
+                (gl_cl_cmds / "ship-release.md").write_text("# cmd\n", encoding="utf-8")
+                self.assertTrue(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B2] Standalone global ~/.claude/commands detection regressed!")
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
+
+    def test_stage4_dynamic_staging_fresh_and_hot_upgrade_both_flavors(self) -> None:
+        """[B4] Real Bash execution of Stage 4.3 staging block for BOTH cli and orca flavors under
+        (1) fresh --skills-mode plugin (skipped skill files must not break git add) and
+        (2) hot-upgrade repo -> plugin (deleted tracked skill files MUST be staged for removal)."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_home = td_p / "fake-home"
+            self._write_global_skill_pair(fake_home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills", "agy")
+            orig_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(fake_home)
+            parser = YH.build_parser()
+            try:
+                for flavor, pb_path in (("cli", CLI_PB_PATH), ("orca", ORCA_PB_PATH)):
+                    s4_script = YH.extract_fenced_blocks_in_section(pb_path.read_text(encoding="utf-8"), r"^#### 4\.3 ")[0]
+                    # Extract the complete local staging snippet (Step 2, including non-forced optional files) up to HARNESS_BRANCH
+                    m_stage = re.search(r"^(HARNESS_STAGE_FILES=\(\).*?for _opt_p in docs/PROJECT_CONTEXT\.md \.contract-paths; do.*?^done)", s4_script, re.S | re.M)
+                    self.assertIsNotNone(m_stage, f"[B4/N1] Missing dynamic HARNESS_STAGE_FILES + optional _opt_p staging block in {pb_path.name}")
+                    stage_snippet = "set -euo pipefail\n" + m_stage.group(1) + "\n"
+
+                    # (1) Fresh install with --skills-mode plugin (Antigravity-only -> .agents/skills skipped!)
+                    #     AND [N1] ignored untracked docs/PROJECT_CONTEXT.md + .contract-paths MUST NOT be force-staged!
+                    repo_fresh = td_p / f"fresh-{flavor}"
+                    repo_fresh.mkdir()
+                    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_fresh), check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_fresh), check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_fresh), check=True, capture_output=True)
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_fresh), "--flavor", flavor, "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "plugin"]))
+                    (repo_fresh / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+                    (repo_fresh / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+                    with (repo_fresh / ".gitignore").open("a", encoding="utf-8") as gi_f:
+                        gi_f.write("\ndocs/PROJECT_CONTEXT.md\n.contract-paths\n")
+                    (repo_fresh / "docs").mkdir(exist_ok=True)
+                    (repo_fresh / "docs" / "PROJECT_CONTEXT.md").write_text("# local-only secret context\n", encoding="utf-8")
+                    (repo_fresh / ".contract-paths").write_text("local-secret/\n", encoding="utf-8")
+                    r_fr = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_fresh), text=True, capture_output=True)
+                    self.assertEqual(r_fr.returncode, 0, f"[B4/N1] Fresh {flavor} Stage 4 staging failed: {r_fr.stderr}")
+                    staged_fr = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(repo_fresh), text=True, capture_output=True, check=True).stdout.splitlines()
+                    self.assertIn(".github/workflows/agent-pr-gate.yml", staged_fr)
+                    self.assertIn(".claude/commands/ship-stack.md", staged_fr)
+                    self.assertNotIn(".agents/skills/ship-stack/SKILL.md", staged_fr)
+                    self.assertNotIn("docs/PROJECT_CONTEXT.md", staged_fr, f"[N1] Ignored untracked docs/PROJECT_CONTEXT.md was force-staged in {flavor}!")
+                    self.assertNotIn(".contract-paths", staged_fr, f"[N1] Ignored untracked .contract-paths was force-staged in {flavor}!")
+
+                    # (2) Hot-upgrade repo -> plugin:
+                    #     - previously tracked .agents/skills deleted -> MUST be staged as 'D'!
+                    #     - non-ignored docs/PROJECT_CONTEXT.md + .contract-paths -> staged normally, and tracked deletion MUST stage as 'D'!
+                    repo_up = td_p / f"upgrade-{flavor}"
+                    repo_up.mkdir()
+                    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_up), check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_up), check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_up), check=True, capture_output=True)
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_up), "--flavor", flavor, "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "repo"]))
+                    (repo_up / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+                    (repo_up / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+                    (repo_up / "docs" / "PROJECT_CONTEXT.md").write_text("# tracked context\n", encoding="utf-8")
+                    (repo_up / ".contract-paths").write_text("api/\n", encoding="utf-8")
+                    r_u1 = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_up), text=True, capture_output=True)
+                    self.assertEqual(r_u1.returncode, 0, f"[B4/N1] Upgrade-init {flavor} staging failed: {r_u1.stderr}")
+                    staged_u1 = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(repo_up), text=True, capture_output=True, check=True).stdout.splitlines()
+                    self.assertIn("docs/PROJECT_CONTEXT.md", staged_u1)
+                    self.assertIn(".contract-paths", staged_u1)
+                    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_up), check=True, capture_output=True)
+
+                    (repo_up / "docs" / "PROJECT_CONTEXT.md").unlink()
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_up), "--flavor", flavor, "--owner", "acme", "--skills-mode", "plugin"]))
+                    r_u2 = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_up), text=True, capture_output=True)
+                    self.assertEqual(r_u2.returncode, 0, f"[B4/N1] Hot-upgrade {flavor} Stage 4 staging failed: {r_u2.stderr}")
+                    staged_del = subprocess.run(["git", "diff", "--cached", "--name-status"], cwd=str(repo_up), text=True, capture_output=True, check=True).stdout
+                    self.assertIn("D\t.agents/skills/ship-stack/SKILL.md", staged_del, f"[B4] {flavor} hot-upgrade failed to stage deleted ship-stack!")
+                    self.assertIn("D\t.agents/skills/ship-release/SKILL.md", staged_del, f"[B4] {flavor} hot-upgrade failed to stage deleted ship-release!")
+                    self.assertIn("D\tdocs/PROJECT_CONTEXT.md", staged_del, f"[N1] {flavor} hot-upgrade failed to stage tracked deletion of docs/PROJECT_CONTEXT.md!")
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
+
+    def _assert_verify_yml_contract(self, v_txt: str, av_txt: str) -> None:
+        ok, doc = YH._load_yaml_doc_best_effort(v_txt)
+        self.assertTrue(ok and isinstance(doc, dict))
+        pr_types = doc["on"]["pull_request"]["types"]
+        self.assertEqual(set(pr_types), {"opened", "synchronize", "reopened", "ready_for_review"})
+        self.assertIn("merge_group", doc["on"])
+        self.assertIn("tags", doc["on"]["push"])
+        self.assertIn("main", doc["on"]["push"]["branches"])
+        self.assertIn("!startsWith(github.ref, 'refs/tags/')", str(doc["concurrency"]["cancel-in-progress"]))
+
+        jobs = doc["jobs"]
+        self.assertIn("tier", jobs)
+        self.assertIn("verify-light", jobs)
+        self.assertIn("verify-heavy", jobs)
+
+        # [B5] Verify tier output binding
+        self.assertEqual(str(jobs["tier"].get("outputs", {}).get("tier", "")).strip(), "${{ steps.resolve.outputs.tier }}")
+        tier_resolve_steps = [s for s in jobs["tier"].get("steps", []) if isinstance(s, dict) and s.get("id") == "resolve"]
+        self.assertEqual(len(tier_resolve_steps), 1)
+        self.assertIn('fh.write(f"tier={tier}\\n")', str(tier_resolve_steps[0].get("run", "")))
+
+        # [B5] Verify verify-light routing, Python 3.12, and --fast command
+        vl = jobs["verify-light"]
+        self.assertEqual(vl.get("needs"), "tier")
+        self.assertEqual(str(vl.get("if", "")).strip(), "needs.tier.outputs.tier == 'light'")
+        vl_py = [str(s.get("with", {}).get("python-version", "")) for s in vl.get("steps", []) if isinstance(s, dict) and "setup-python" in str(s.get("uses", ""))]
+        self.assertEqual(vl_py, ["3.12"])
+        vl_runs = [str(s.get("run", "")).strip() for s in vl.get("steps", []) if isinstance(s, dict) and s.get("run")]
+        self.assertTrue(any(r == "python3 scripts/verify-playbooks.py --fast" for r in vl_runs), f"[B5] verify-light must run --fast: {vl_runs}")
+
+        # [B5] Verify verify-heavy routing, exact Py3.9 + Py3.12 matrix, and full (non---fast) command
+        vh = jobs["verify-heavy"]
+        self.assertEqual(vh.get("needs"), "tier")
+        self.assertEqual(str(vh.get("if", "")).strip(), "needs.tier.outputs.tier == 'heavy'")
+        matrix_inc = vh.get("strategy", {}).get("matrix", {}).get("include", [])
+        self.assertEqual(
+            [(str(m.get("os", "")), str(m.get("python-version", ""))) for m in matrix_inc if isinstance(m, dict)],
+            [("ubuntu-24.04", "3.9"), ("ubuntu-latest", "3.12")],
+        )
+        vh_runs = [str(s.get("run", "")).strip() for s in vh.get("steps", []) if isinstance(s, dict) and s.get("run")]
+        self.assertTrue(any(r == "python3 scripts/verify-playbooks.py" for r in vh_runs), f"[B5] verify-heavy must run full suite: {vh_runs}")
+
+        # Exact shared core & env regex parity with agent-pr-verify.yml
+        m1 = re.search(r"# === YH_TIERED_CI_SHARED_CORE_START ===\n(.*?)\n[ \t]*# === YH_TIERED_CI_SHARED_CORE_END ===", v_txt, re.S)
+        m2 = re.search(r"# === YH_TIERED_CI_SHARED_CORE_START ===\n(.*?)\n[ \t]*# === YH_TIERED_CI_SHARED_CORE_END ===", av_txt, re.S)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        self.assertEqual(m1.group(1), m2.group(1), "verify.yml shared tiered-CI core drifted from agent-pr-verify.yml!")
+
+    def test_repo_verify_yml_tiering_and_shared_core_parity(self) -> None:
+        v_txt = (REPO_ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
+        av_txt = (REPO_ROOT / ".github" / "workflows" / "agent-pr-verify.yml").read_text(encoding="utf-8")
+        self._assert_verify_yml_contract(v_txt, av_txt)
+
+        # [B5] Self-verifying mutation guards: each critical mutation MUST fail _assert_verify_yml_contract!
+        with self.assertRaises(AssertionError, msg="[B5] Mutating verify-light condition to heavy was not caught!"):
+            self._assert_verify_yml_contract(v_txt.replace("needs.tier.outputs.tier == 'light'", "needs.tier.outputs.tier == 'heavy'", 1), av_txt)
+        with self.assertRaises(AssertionError, msg="[B5] Removing --fast from verify-light was not caught!"):
+            self._assert_verify_yml_contract(v_txt.replace("python3 scripts/verify-playbooks.py --fast", "python3 scripts/verify-playbooks.py", 1), av_txt)
+        with self.assertRaises(AssertionError, msg="[B5] Replacing Python 3.9 with 3.11 in verify-heavy matrix was not caught!"):
+            self._assert_verify_yml_contract(v_txt.replace("'3.9'", "'3.11'", 1), av_txt)
+
+        al_bin = shutil.which("actionlint")
+        if al_bin:
+            r_al = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(REPO_ROOT / ".github" / "workflows" / "verify.yml")], text=True, capture_output=True)
+            self.assertEqual(r_al.returncode, 0, f"actionlint failed on verify.yml: {r_al.stdout} {r_al.stderr}")
+
+
 def run_all() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     res = unittest.TextTestRunner(verbosity=1).run(suite)

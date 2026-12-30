@@ -6821,6 +6821,58 @@ def detect_host_tools() -> Dict[str, bool]:
     return found
 
 
+def _detect_claude_installed_yh_plugin(
+    home: pathlib.Path,
+    has_both_skills: Callable[[pathlib.Path], bool],
+) -> bool:
+    """Verify Claude Code has an active global yh-project-workflow plugin via
+    ~/.claude/plugins/installed_plugins.json + ~/.claude/settings.json
+    (never treating added marketplace clones or orphan cache folders as installed)."""
+    installed_json = home / ".claude" / "plugins" / "installed_plugins.json"
+    if not installed_json.is_file():
+        return False
+    try:
+        raw_inst = json.loads(installed_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw_inst, dict):
+        return False
+    plugins_map = raw_inst.get("plugins") if isinstance(raw_inst.get("plugins"), dict) else raw_inst
+
+    enabled_map: Dict[str, object] = {}
+    settings_json = home / ".claude" / "settings.json"
+    if settings_json.is_file():
+        try:
+            raw_set = json.loads(settings_json.read_text(encoding="utf-8"))
+            if isinstance(raw_set, dict) and isinstance(raw_set.get("enabledPlugins"), dict):
+                enabled_map = raw_set["enabledPlugins"]
+        except (OSError, ValueError):
+            enabled_map = {}
+
+    for plugin_key, records in plugins_map.items():
+        if not isinstance(plugin_key, str):
+            continue
+        low_key = plugin_key.strip().lower()
+        if low_key != "yh-project-workflow" and not low_key.startswith("yh-project-workflow@"):
+            continue
+        if enabled_map.get(plugin_key) is False:
+            continue
+        rec_list = records if isinstance(records, list) else ([records] if isinstance(records, dict) else [])
+        for rec in rec_list:
+            if not isinstance(rec, dict):
+                continue
+            scope = rec.get("scope")
+            if scope is not None and str(scope).strip().lower() not in ("user", "global"):
+                continue
+            inst_path_raw = rec.get("installPath")
+            if not isinstance(inst_path_raw, str) or not inst_path_raw.strip():
+                continue
+            inst_dir = pathlib.Path(inst_path_raw).expanduser()
+            if inst_dir.is_dir() and has_both_skills(inst_dir / "skills"):
+                return True
+    return False
+
+
 def detect_host_plugins() -> Dict[str, bool]:
     home = pathlib.Path.home()
     sp_paths = [
@@ -6838,16 +6890,35 @@ def detect_host_plugins() -> Dict[str, bool]:
     claude_plugins_dir = home / ".claude" / "plugins"
     has_sp = any(p.exists() for p in sp_paths)
     has_ce = any(p.exists() for p in ce_paths)
+
+    def _has_both_skills(base_dir: pathlib.Path) -> bool:
+        return (base_dir / "ship-stack" / "SKILL.md").is_file() and (base_dir / "ship-release" / "SKILL.md").is_file()
+
+    has_yh_agents = _has_both_skills(home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills") or _has_both_skills(
+        home / ".agents" / "skills"
+    )
+    has_yh_claude = (
+        (home / ".claude" / "commands" / "ship-stack.md").is_file()
+        and (home / ".claude" / "commands" / "ship-release.md").is_file()
+    ) or _detect_claude_installed_yh_plugin(home, _has_both_skills)
     if claude_plugins_dir.is_dir():
         try:
-            entries = " ".join(p.name.lower() for p in claude_plugins_dir.rglob("*") if p.is_dir())
-            has_sp = has_sp or ("superpowers" in entries)
-            has_ce = has_ce or ("compound-engineering" in entries)
+            for d in claude_plugins_dir.rglob("*"):
+                if not d.is_dir():
+                    continue
+                low = d.name.lower()
+                if "superpowers" in low:
+                    has_sp = True
+                if "compound-engineering" in low:
+                    has_ce = True
         except OSError:
             pass
     return {
         "superpowers": has_sp,
         "compound_engineering": has_ce,
+        "yh_project_workflow": has_yh_agents or has_yh_claude,
+        "yh_project_workflow_agents": has_yh_agents,
+        "yh_project_workflow_claude": has_yh_claude,
     }
 
 
@@ -7426,6 +7497,25 @@ def inspect_target(
         eff_pub = "unspecified"
         pub_source = "default_fail_closed"
 
+    host_plugins_d = detect_host_plugins() if include_host_probes else {}
+    agents_repo_copies = [
+        rel
+        for rel in (".agents/skills/ship-stack/SKILL.md", ".agents/skills/ship-release/SKILL.md")
+        if is_safe_repo_file(target_root, target_root / rel)
+    ]
+    claude_repo_copies = [
+        rel
+        for rel in (".claude/commands/ship-stack.md", ".claude/commands/ship-release.md")
+        if is_safe_repo_file(target_root, target_root / rel)
+    ]
+    repo_skill_copies = agents_repo_copies + claude_repo_copies
+    dup_surfaces: List[str] = []
+    if host_plugins_d.get("yh_project_workflow_agents") and agents_repo_copies:
+        dup_surfaces.append("agents")
+    if host_plugins_d.get("yh_project_workflow_claude") and claude_repo_copies:
+        dup_surfaces.append("claude")
+    recommended_skills_mode = "plugin" if host_plugins_d.get("yh_project_workflow") else "repo"
+
     combined_peer_err = existing_peer_cmd_err or rpf_peer_cmd_err
     return {
         "target_root": str(target_root),
@@ -7477,6 +7567,10 @@ def inspect_target(
         "ci_creates_release": ci_creates_rel,
         "ci_release_workflows": ci_release_files,
         "legacy_ci_audit": audit_legacy_ci_workflows(target_root),
+        "repo_skill_copies": repo_skill_copies,
+        "duplicate_skill_surfaces": dup_surfaces,
+        "duplicate_skills_detected": len(dup_surfaces) > 0,
+        "recommended_skills_mode": recommended_skills_mode,
         "release_distribution": {
             "inspected_tag": norm_tag,
             "ci_creates_release": ci_creates_rel,
@@ -7486,7 +7580,7 @@ def inspect_target(
             "local_asset_upload_allowed": (eff_pub == "local-explicit"),
         },
         "host_tools": detect_host_tools() if include_host_probes else {},
-        "host_plugins": detect_host_plugins() if include_host_probes else {},
+        "host_plugins": host_plugins_d,
         "reviewer_config": inspect_reviewer_config(target_root) if include_host_probes else {},
     }
 
@@ -7583,6 +7677,24 @@ def _lstat_mode_or_none(path: pathlib.Path) -> Optional[int]:
         return os.lstat(path).st_mode
     except FileNotFoundError:
         return None
+
+
+def ensure_no_symlink_parents(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    """Reject ANY symlink ancestor inside target_root (in-repo OR out-of-repo),
+    preventing deletion transactions from removing files inside a symlinked user directory."""
+    root_resolved = target_root.resolve()
+    rel = path.relative_to(target_root)
+    cur = target_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        mode = _lstat_mode_or_none(cur)
+        if mode is None:
+            continue
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"Refusing to traverse symlink parent directory during deletion: {cur}")
+    parent_res = path.parent.resolve()
+    if parent_res != root_resolved and root_resolved not in parent_res.parents:
+        raise ValueError(f"Refusing to delete path escaping target repository: {path}")
 
 
 def preflight_write_destination(target_root: pathlib.Path, path: pathlib.Path) -> None:
@@ -8001,6 +8113,10 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
 
     actions: List[Dict[str, str]] = []
     pending_writes: List[Tuple[pathlib.Path, str, bool]] = []
+    pending_deletes: List[pathlib.Path] = []
+    skills_mode = str(getattr(args, "skills_mode", "repo") or "repo")
+    if skills_mode not in ("repo", "plugin"):
+        raise ValueError(f"Invalid --skills-mode {skills_mode!r}: expected 'repo' or 'plugin'")
 
     def record(dst: pathlib.Path, text_content: str, executable: bool = False) -> None:
         pending_writes.append((dst, text_content, executable))
@@ -8203,14 +8319,51 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     # 3.2 /ship-stack & 3.3 /ship-release & 3.4 REVIEW.md
     # When self-dogfooding the yh-project-workflow plugin source repo itself, skip duplicate
     # .agents/skills/ and .claude/commands/ copies because canonical root skills/ already exist.
+    # Under explicit --skills-mode plugin, skip/prune ONLY client surfaces with verified global plugin replacements!
     if not is_source_repo:
         ship_stack_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.2 ")[0]
-        record(target_root / ".agents" / "skills" / "ship-stack" / "SKILL.md", ship_stack_md)
-        record(target_root / ".claude" / "commands" / "ship-stack.md", ship_stack_md)
-
         ship_release_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.3 ")[0]
-        record(target_root / ".agents" / "skills" / "ship-release" / "SKILL.md", ship_release_md)
-        record(target_root / ".claude" / "commands" / "ship-release.md", ship_release_md)
+        prune_agents = False
+        prune_claude = False
+        if skills_mode == "plugin":
+            host_p = detect_host_plugins()
+            prune_agents = bool(host_p.get("yh_project_workflow_agents"))
+            prune_claude = bool(host_p.get("yh_project_workflow_claude"))
+            if not prune_agents and not prune_claude:
+                raise ValueError(
+                    "Refusing --skills-mode plugin: no global yh-project-workflow plugin or skills detected on host "
+                    "(checked ~/.gemini/config/plugins/yh-project-workflow, ~/.agents/skills, ~/.claude/plugins, ~/.claude/commands). "
+                    "Use --skills-mode repo or install the global plugin first."
+                )
+
+        agents_targets = (
+            (target_root / ".agents" / "skills" / "ship-stack" / "SKILL.md", ship_stack_md),
+            (target_root / ".agents" / "skills" / "ship-release" / "SKILL.md", ship_release_md),
+        )
+        claude_targets = (
+            (target_root / ".claude" / "commands" / "ship-stack.md", ship_stack_md),
+            (target_root / ".claude" / "commands" / "ship-release.md", ship_release_md),
+        )
+        for dst_a, content_a in agents_targets:
+            if prune_agents:
+                ensure_no_symlink_parents(target_root, dst_a)
+                if _lstat_mode_or_none(dst_a) is not None:
+                    pending_deletes.append(dst_a)
+            elif skills_mode == "plugin" and _lstat_mode_or_none(dst_a) is not None:
+                preflight_write_destination(target_root, dst_a)
+                actions.append({"file": str(dst_a), "status": "preserved"})
+            else:
+                record(dst_a, content_a)
+        for dst_c, content_c in claude_targets:
+            if prune_claude:
+                ensure_no_symlink_parents(target_root, dst_c)
+                if _lstat_mode_or_none(dst_c) is not None:
+                    pending_deletes.append(dst_c)
+            elif skills_mode == "plugin" and _lstat_mode_or_none(dst_c) is not None:
+                preflight_write_destination(target_root, dst_c)
+                actions.append({"file": str(dst_c), "status": "preserved"})
+            else:
+                record(dst_c, content_c)
 
     review_md = extract_fenced_blocks_in_section(pb_text, r"^#### 3\.4 ")[0]
     record(target_root / "REVIEW.md", review_md)
@@ -8377,9 +8530,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 raise ValueError(f"Rendered agent-pr-verify.yml failed verification gate: {vr_msg}")
         record(verify_wf_path, verify_wf_rendered)
 
-    # Preflight all destinations and git config target (both dry-run and real apply) before mutating git config or disk
+    # Preflight all destinations (writes & deletes) and git config target before mutating git config or disk
     for dst, _, _ in pending_writes:
         preflight_write_destination(target_root, dst)
+    for del_p in pending_deletes:
+        ensure_no_symlink_parents(target_root, del_p)
+        preflight_write_destination(target_root, del_p)
 
     git_cfg_pairs = (
         ("rerere.enabled", "true"),
@@ -8433,11 +8589,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     if args.dry_run:
         for dst, text_content, executable in pending_writes:
             write_or_record(target_root, dst, text_content, executable, True, actions)
+        for del_p in pending_deletes:
+            actions.append({"file": str(del_p), "status": "deleted"})
     else:
         created_dirs: List[pathlib.Path] = []
         staged_temps: List[pathlib.Path] = []
         owned_baks: List[pathlib.Path] = []
         swapped_files: List[Tuple[pathlib.Path, Optional[pathlib.Path]]] = []
+        deleted_files: List[Tuple[pathlib.Path, pathlib.Path]] = []
         chmod_applied: List[Tuple[pathlib.Path, int]] = []
         git_cfg_bak: Optional[pathlib.Path] = None
         git_cfg_mutated = False
@@ -8545,6 +8704,19 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                     staged_temps.remove(tmp_new)
                 actions.append({"file": str(dst), "status": status_str})
 
+            for del_idx, del_p in enumerate(pending_deletes):
+                ensure_no_symlink_parents(target_root, del_p)
+                del_m = _lstat_mode_or_none(del_p)
+                if del_m is None:
+                    continue
+                if not (stat.S_ISLNK(del_m) or stat.S_ISREG(del_m)):
+                    raise ValueError(f"Refusing to delete non-regular special file: {del_p}")
+                del_bak = del_p.parent / f".yh-wf-delbak-{tx_id}-{del_idx}-{del_p.name}"
+                owned_baks.append(del_bak)
+                os.replace(del_p, del_bak)
+                deleted_files.append((del_p, del_bak))
+                actions.append({"file": str(del_p), "status": "deleted"})
+
             if git_to_apply:
                 git_cfg_mutated = True
                 for gk, gv in git_to_apply:
@@ -8579,6 +8751,18 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 except OSError as rb_err:
                     rollback_errors.append(f"chmod rollback ({c_dst}): {rb_err}")
             retained_failed_baks: Set[pathlib.Path] = set()
+            for d_dst, d_bak in reversed(deleted_files):
+                try:
+                    if d_bak.is_symlink() or d_bak.exists():
+                        os.replace(d_bak, d_dst)
+                        if d_bak.is_symlink() or d_bak.exists():
+                            d_bak.unlink()
+                except OSError as rb_err:
+                    if d_bak.is_symlink() or d_bak.exists():
+                        retained_failed_baks.add(d_bak)
+                        rollback_errors.append(f"delete rollback ({d_dst}): {rb_err} (backup retained at {d_bak})")
+                    else:
+                        rollback_errors.append(f"delete rollback ({d_dst}): {rb_err}")
             for s_dst, s_bak in reversed(swapped_files):
                 try:
                     if s_bak is not None:
@@ -8620,6 +8804,25 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 ) from exc
             raise
         else:
+            for _, d_bak in deleted_files:
+                try:
+                    if d_bak.is_symlink() or d_bak.exists():
+                        d_bak.unlink()
+                except OSError:
+                    pass
+            if deleted_files:
+                del_parents: Set[pathlib.Path] = set()
+                for d_dst, _ in deleted_files:
+                    cur_p = d_dst.parent
+                    while cur_p != target_root and target_root in cur_p.parents:
+                        del_parents.add(cur_p)
+                        cur_p = cur_p.parent
+                for empty_cand in sorted(del_parents, key=lambda p: len(p.parts), reverse=True):
+                    try:
+                        if not empty_cand.is_symlink() and empty_cand.is_dir():
+                            empty_cand.rmdir()
+                    except OSError:
+                        pass
             for _, s_bak in swapped_files:
                 if s_bak is not None:
                     try:
@@ -8666,6 +8869,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         "playbook_version": info["target_playbook_version"],
         "mode": info["mode"],
         "self_dogfood": is_source_repo,
+        "skills_mode": skills_mode,
         "owner": owner_display,
         "verify_cmd": verify_cmd,
         "light_verify_cmd": light_verify_cmd,
@@ -9047,6 +9251,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-self-dogfood",
         action="store_true",
         help="Explicitly allow applying governance harness to the yh-project-workflow source repo itself (skipping duplicate .agents/skills & .claude/commands)",
+    )
+    p_app.add_argument(
+        "--skills-mode",
+        choices=["repo", "plugin"],
+        default="repo",
+        help="Skill copy mode: 'repo' (default, write repo-local .agents/skills & .claude/commands) or 'plugin' (skip/prune redundant repo copies ONLY on client surfaces with verified global yh-project-workflow plugin replacements)",
     )
     p_app.add_argument("--dry-run", action="store_true", help="Compute file changes without writing to disk")
 

@@ -36,7 +36,7 @@ python3 "<yh_wf_py_path>" inspect --target "<target_repo_dir>" --flavor auto
 4. Present a concise confirmation summary (8 to 15 lines) to the user and wait for explicit confirmation (`确认` / `yes`):
 
    - **Mode, Flavor, and Source-Repo Guard**: `fresh`, `legacy`, or `hot-upgrade` (showing `installed_version -> target_playbook_version`, e.g. `v3.3 -> v3.4`), plus `Pure-CLI (Worktrunk)` or `Orca Fleet`. If `is_source_repository` is `true` (targeting the `yh-project-workflow` source repository itself), explicitly inform the user in Stage 1: bare `apply` refuses by default to prevent accidental pollution, and requires either pointing `--target` at a consumer repository or explicitly confirming `--allow-self-dogfood` (which installs governance scripts, playbooks, and CI gates while skipping duplicate `.agents/skills/` and `.claude/commands/`).
-   - **Host Dependencies & Auth Boundary**: Missing tools/plugins (`wt`, `gh`, `gh-stack`, `Superpowers`, `Compound Engineering`) that Stage 2.0 will auto-install after confirmation, and whether `gh_authenticated` is true. Strictly honor the install-only boundary: install missing packages automatically after confirmation, but never invoke `gh auth login` or client login flows on the user's behalf.
+   - **Host Dependencies, Auth Boundary & Skill Deduplication**: Missing tools/plugins (`wt`, `gh`, `gh-stack`, `Superpowers`, `Compound Engineering`) that Stage 2.0 will auto-install after confirmation, and whether `gh_authenticated` is true. Strictly honor the install-only boundary: install missing packages automatically after confirmation, but never invoke `gh auth login` or client login flows on the user's behalf. Also report `duplicate_skills_detected`, `duplicate_skill_surfaces`, and `recommended_skills_mode`: when `host_plugins.yh_project_workflow` is `true`, explicitly ask whether to pass `--skills-mode plugin` (skips/prunes redundant repo copies ONLY on client surfaces with a verified global plugin replacement; e.g., deduplicating `.agents/skills/ship-{stack,release}` in Antigravity while keeping `.claude/commands/` intact if Claude Code lacks the plugin) or keep `--skills-mode repo` (for collaborators without global plugins installed).
    - **Reviewer Configuration**: Active review mode (`effective_mode`, defaulting to `self` single-client stateless review; optional `cross` heterogeneous review across `agy`, `claude`, `codex`, `opencode`; never `off`) and 3-tier effort (`FAST` / `STANDARD` / `DEEP`).
    - **Commands, Distribution Policy & Lossless `AGENTS.md` Plan**: `DEFAULT_VERIFY_CMD`, `DEFAULT_RELEASE_BUILD_CMD`, `DEFAULT_RELEASE_ASSET_PUBLISHER` (`external-deploy` / `ci-workflow` / `source-only` / `local-explicit`, defaulting fail-closed with local uploads forbidden), custom `Gate 5` preservation, and how existing business rules in `AGENTS.md` / `CLAUDE.md` will be preserved in `docs/PROJECT_CONTEXT.md` while keeping root `AGENTS.md` under 85 lines.
 
@@ -64,7 +64,7 @@ python3 "<yh_wf_py_path>" configure-reviewer \
 
 3. If the target repository is on `main` or `master` and already has commits, create a clean bootstrap or hot-upgrade branch first (`git checkout -b chore/agent-governance-bootstrap` or `git checkout -b chore/agent-governance-upgrade-v3.4`).
 
-4. Execute `yh-wf.py apply` to deterministically extract and write all scripts, built-in `/ship-stack` and `/ship-release` skills, tactical playbooks (`01..05`), PR/release templates, `CODEOWNERS`, and `agent-pr-gate.yml`:
+4. Execute `yh-wf.py apply` to deterministically extract and write all scripts, built-in `/ship-stack` and `/ship-release` skills (or deduplicated per confirmed `--skills-mode`), tactical playbooks (`01..05`), PR/release templates, `CODEOWNERS`, and tiered CI workflows (`agent-pr-gate.yml` + `agent-pr-verify.yml`):
 
 ```bash
 python3 "<yh_wf_py_path>" apply \
@@ -72,13 +72,14 @@ python3 "<yh_wf_py_path>" apply \
   --flavor auto \
   --git-config \
   --owner "<github_owner>" \
+  --skills-mode "<repo|plugin>" \
   --verify-cmd "<confirmed_fast_verify_cmd>" \
   --full-verify-cmd "<confirmed_full_verify_cmd>" \
   --release-build-cmd "<confirmed_release_build_cmd>" \
   --release-asset-publisher "<external-deploy|ci-workflow|source-only|local-explicit>"
 ```
 
-Note: Omit `--release-asset-publisher` to keep the fail-closed default (local upload disabled) or to preserve an existing repository policy on `hot-upgrade`. During a `hot-upgrade`, omit `--verify-cmd`, `--release-build-cmd`, and `--release-asset-publisher` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `DEFAULT_RELEASE_ASSET_PUBLISHER`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while attaching the non-bottom-stack/draft `run_gate5` guard and clearing any retired legacy `DEFAULT_PEER_CMD`. When explicitly dogfooding the `yh-project-workflow` source repository itself (`is_source_repository: true`), pass `--allow-self-dogfood` after user confirmation.
+Note: Default `--skills-mode repo` writes repo-local `.agents/skills/` and `.claude/commands/` copies for full collaborator compatibility; pass `--skills-mode plugin` only when the user explicitly confirms plugin-mode deduplication (each client surface is skipped/pruned only after verifying its global replacement on host). Omit `--release-asset-publisher` to keep the fail-closed default (local upload disabled) or to preserve an existing repository policy on `hot-upgrade`. During a `hot-upgrade`, omit `--verify-cmd`, `--release-build-cmd`, and `--release-asset-publisher` unless the user asked to change them; `yh-wf.py apply` automatically preserves existing commands, `DEFAULT_RELEASE_ASSET_PUBLISHER`, `.config/wt.toml` / `orca.yaml`, `.github/release.yml`, custom `CODEOWNERS`, and custom `Gate 5` steps while attaching the non-bottom-stack/draft `run_gate5` guard and clearing any retired legacy `DEFAULT_PEER_CMD`. When explicitly dogfooding the `yh-project-workflow` source repository itself (`is_source_repository: true`), pass `--allow-self-dogfood` after user confirmation.
 
 ### Step 3: Losslessly Merge Root `AGENTS.md` and `CLAUDE.md`
 
@@ -108,7 +109,7 @@ python3 "<yh_wf_py_path>" render-stage4-script --target "<target_repo_dir>" --fl
 
 3. Check `gh auth status`:
 
-   - **If authenticated**: create the 10 governance labels idempotently, push the branch, open the `allow-governance-edit` PR with exact `Declared File Bounds`, wait for `governance-and-verify` CI green, merge into trunk, run `wt config approvals add --yes` (when `wt` is installed), and apply the branch + `v*` tag GitHub Rulesets.
+   - **If authenticated**: create the 11 governance labels idempotently (including `full-ci`), push the branch, open the `allow-governance-edit` PR with exact `Declared File Bounds`, wait for BOTH `governance-and-verify` and `tiered-verify` CI green (bound to `HEAD`), merge into trunk with `--match-head-commit`, run `wt config approvals add --yes` (when `wt` is installed), and apply + read back the dual-check branch + `v*` tag GitHub Rulesets (unlocking `--contract-gate5` once active dual enforcement is confirmed).
    - **If not authenticated**: never invoke `gh auth login`. Report that 100% of local governance files are compiled and committed on the branch, and print the single post-login command for the user to run after authenticating `gh` themselves.
 
 ## Gotchas
