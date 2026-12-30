@@ -313,12 +313,13 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
         seen_timeouts: List[float] = []
 
         class _SlowResp(io.BytesIO):
-            def __init__(self, payload: bytes, advance: float) -> None:
+            def __init__(self, payload: bytes, advance: float, clock_box: Dict[str, float]) -> None:
                 super().__init__(payload)
                 self._adv = advance
+                self._clock_box = clock_box
 
             def read(self, *a: Any, **kw: Any) -> bytes:
-                now["t"] += self._adv
+                self._clock_box["t"] += self._adv
                 return super().read(*a, **kw)
 
             def __enter__(self) -> "_SlowResp":
@@ -329,7 +330,7 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
 
         def _slow_40s_opener(req: Any, timeout: float = 10.0) -> Any:
             seen_timeouts.append(timeout)
-            return _SlowResp(json.dumps(valid_pr).encode(), 40.0)
+            return _SlowResp(json.dumps(valid_pr).encode(), 40.0, now)
 
         code_40s, _ = YH.resolve_live_pr_metadata(
             "http://127.0.0.1:1", "acme/app", 42, SHA_HEAD, "tok",
@@ -352,25 +353,32 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
         )
         self.assertEqual(st_ir2, "TRANSIENT_ERROR")
 
-        # 3-page pagination exceeding 35s total budget (21s/page -> fails on page 2!) + IncompleteRead on attempt jobs endpoint
+        # [B6] 3-page pagination exceeding 35s total budget (advancing now_p by 19s per page -> fails on page 2 BEFORE jobs endpoint is ever reached!)
         now_p = {"t": 0.0}
+        pages_hit = {"runs": 0, "jobs": 0}
         run_one = {"id": 1001, "run_attempt": 1, "path": ".github/workflows/agent-pr-verify.yml", "status": "completed", "conclusion": "success", "head_sha": SHA_HEAD}
 
         def _paged_slow_opener(req: Any, timeout: float = 10.0) -> Any:
             url = req.full_url
             if "/actions/runs?" in url:
-                return _SlowResp(json.dumps({"total_count": 250, "workflow_runs": [run_one] * 100}).encode(), 19.0)
-            raise http.client.IncompleteRead(b"partial-jobs")
+                pages_hit["runs"] += 1
+                # Each page takes 9s (<10s per-request) across 3 pages; page 1 (9s) + page 2 (18s) + page 3 (27s) OK vs 19s -> exceeds 35s budget on page 2!
+                return _SlowResp(json.dumps({"total_count": 250, "workflow_runs": [run_one] * 100}).encode(), 19.0, now_p)
+            pages_hit["jobs"] += 1
+            return _SlowResp(json.dumps({"total_count": 0, "jobs": []}).encode(), 0.1, now_p)
 
-        st_pg_slow, _, _ = YH.evaluate_gate4c_runs(
+        st_pg_slow, det_pg, _ = YH.evaluate_gate4c_runs(
             "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", lambda _: None, lambda a, b: True,
             opener=_paged_slow_opener, clock_fn=lambda: now_p["t"], sleep_fn=lambda s: now_p.__setitem__("t", now_p["t"] + s),
+            per_req_timeout=25.0, total_budget=35.0,
         )
         self.assertEqual(st_pg_slow, "TRANSIENT_ERROR")
+        self.assertEqual(det_pg, "runs_api_error")
+        self.assertEqual(pages_hit["jobs"], 0, "[B6] Pagination budget did not abort before hitting jobs endpoint!")
 
         def _jobs_incomplete_opener(req: Any, timeout: float = 10.0) -> Any:
             if "/actions/runs?" in req.full_url:
-                return _SlowResp(json.dumps({"total_count": 1, "workflow_runs": [run_one]}).encode(), 0.1)
+                return _SlowResp(json.dumps({"total_count": 1, "workflow_runs": [run_one]}).encode(), 0.1, now)
             raise http.client.IncompleteRead(b"partial-jobs")
 
         st_ir3, _, _ = YH.evaluate_gate4c_runs(
@@ -532,6 +540,15 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
             {"name": YH.TIER_STEP_NAMES["light"], "status": "in_progress", "conclusion": None},
         ]}]}
         self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ip]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_valid_ip)}, "light")[0], "Satisfied")
+
+        # [B4] run.status=in_progress with terminal failing run.conclusion MUST return Failed (NEVER Satisfied!)
+        for bad_run_conc in ("failure", "cancelled", "timed_out", "action_required"):
+            run_ip_bad = {**run_ip, "conclusion": bad_run_conc}
+            self.assertEqual(
+                _run_eval({"total_count": 1, "workflow_runs": [run_ip_bad]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_valid_ip)}, "light")[0],
+                "Failed",
+                f"[B4] run.status=in_progress with conclusion={bad_run_conc} returned non-Failed!",
+            )
 
         # [C1] Stale merge commit M=merge(P,H) rejected as Insufficient!
         jobs_stale = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
@@ -748,6 +765,41 @@ class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
             YH._strip_run_gate5_guard_closed_form("(github.actor == 'a' || github.actor == 'b') && steps.shas.outputs.run_gate5 == 'true' && success()"),
             "(github.actor == 'a' || github.actor == 'b') && success()",
         )
+
+        # [N1] Non-if attributes (with:/env:) in Setup & Post MUST also remap steps.shas.outputs.run_gate5 == 'true'!
+        n1_tail = (
+            "      - name: Setup Deps\n"
+            "        with:\n"
+            "          install-deps: ${{ steps.shas.outputs.run_gate5 == 'true' }}\n"
+            "        uses: actions/setup-node@v4\n"
+            "      - name: Gate 5 — Suite\n"
+            "        if: steps.shas.outputs.run_gate5 == 'true'\n"
+            "        run: npm test\n"
+            "      - name: Post Notify\n"
+            "        env:\n"
+            "          RAN_VERIFY: ${{ steps.shas.outputs.run_gate5 == 'true' }}\n"
+            "        run: ./notify.sh\n"
+        )
+        ok_n1, mig_n1, r_n1 = YH.migrate_gate5_buckets_to_verify_steps(
+            YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + n1_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        )
+        self.assertTrue(ok_n1, f"[N1] Migration failed: {r_n1}")
+        self.assertNotIn("steps.shas.outputs.run_gate5", mig_n1["user_setup"] + mig_n1["user_post"])
+        self.assertIn("(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", mig_n1["user_setup"])
+        self.assertIn("(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", mig_n1["user_post"])
+
+        # [B7] Multiline folded YAML if: MUST fail closed (preserving original workflow verbatim, NEVER duplicating continuation lines!)
+        folded_tail = (
+            "      - name: Gate 5 — Folded If\n"
+            "        if: (steps.shas.outputs.run_gate5 == 'true' &&\n"
+            "          success())\n"
+            "        run: go test ./...\n"
+        )
+        ok_fold, _, r_fold = YH.migrate_gate5_buckets_to_verify_steps(
+            YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + folded_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        )
+        self.assertFalse(ok_fold, "[B7] Multiline folded if: must fail closed instead of duplicating continuation lines!")
+        self.assertEqual(r_fold, "unmergeable_gate5_if")
 
         # [B7] Unmergeable || with run_gate5 MUST fail closed!
         or_tail = user_tail.replace(

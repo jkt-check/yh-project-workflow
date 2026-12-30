@@ -5369,9 +5369,21 @@ def github_api_get_json(
         })
         try:
             with fetch(req, timeout=min(connect_timeout, req_deadline - req_t0)) as resp:  # type: ignore[operator]
-                raw_body = resp.read()
-            if clock_fn() > req_deadline or clock_fn() > op_deadline:
-                raise TimeoutError("request or operation deadline exceeded")
+                chunks: List[bytes] = []
+                while True:
+                    rem_req = min(req_deadline, op_deadline) - clock_fn()
+                    if rem_req <= 0:
+                        raise TimeoutError("request or operation deadline exceeded")
+                    sock_obj = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                    if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                        sock_obj.settimeout(min(connect_timeout, rem_req))
+                    chunk = resp.read(16384)
+                    if clock_fn() > req_deadline or clock_fn() > op_deadline:
+                        raise TimeoutError("request or operation deadline exceeded")
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
             data = json.loads(raw_body.decode("utf-8", errors="strict"))
             return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -5554,6 +5566,8 @@ def evaluate_gate4c_runs(
                 continue
         if any(s["name"].startswith("Tier: ") and s["name"] not in TIER_STEP_NAMES.values() for s in steps):
             return "Failed", "unknown_tier_step", r
+        if r["conclusion"] is not None and r["conclusion"] != "success":
+            return "Failed", f"run_conclusion_{r['conclusion']}", r
         if tv["conclusion"] is not None and tv["conclusion"] != "success":
             return "Failed", f"job_conclusion_{tv['conclusion']}", r
         if any(s["conclusion"] in ("failure", "cancelled", "timed_out", "action_required") for s in steps):
@@ -5850,14 +5864,23 @@ def _strip_run_gate5_guard_closed_form(raw_expr: str) -> Optional[str]:
 
 
 def _patch_step_condition_closed_form(
-    step_txt: str, step_map: object, target_fence: str, *, require_fence: bool, rename_to: Optional[str] = None
-) -> Optional[str]:
+    step_txt: str, step_map: object, target_fence: str, *, require_fence: bool, rename_to: Optional[str] = None, remap_non_if_run_gate5: bool = False
+) -> Tuple[Optional[str], Optional[str]]:
     if not isinstance(step_map, dict):
-        return None
+        return None, None
     _, s_body = _split_leading_step_comments(step_txt)
     if re.match(r"^      -[ \t]+\{", s_body):
-        return None
+        return None, None
     out = _remap_shas_to_tier_exprs(step_txt)
+    if remap_non_if_run_gate5:
+        out = "".join(
+            ln if re.match(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:", ln) else re.sub(
+                r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]",
+                "(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')",
+                ln,
+            )
+            for ln in out.splitlines(True)
+        )
     if rename_to is not None:
         out, n_cnt = re.subn(
             r"^((?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*).*$",
@@ -5865,22 +5888,27 @@ def _patch_step_condition_closed_form(
             out, count=1, flags=re.M,
         )
         if n_cnt != 1:
-            return None
+            return None, None
     raw_if = step_map.get("if")
     if raw_if is None:
         if not require_fence:
-            return out
+            return out, None
         if re.match(r"^      -[^\n]*:[ \t]*[|>]", s_body):
-            return None
-        return re.sub(r"^(      -[^\n]*\n)", lambda m: m.group(1) + "        if: " + _format_gate5_if_yaml_scalar(target_fence, False) + "\n", out, count=1, flags=re.M)
-    if re.search(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*[|>]", out, flags=re.M):
-        return None
+            return None, None
+        patched_no_if = re.sub(r"^(      -[^\n]*\n)", lambda m: m.group(1) + "        if: " + _format_gate5_if_yaml_scalar(target_fence, False) + "\n", out, count=1, flags=re.M)
+        return patched_no_if, target_fence
+    m_if = re.search(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*([^\n]*)(?:\n|$)", out, flags=re.M)
+    if m_if is None or not m_if.group(1).strip() or re.match(r"^[|>]", m_if.group(1).strip()):
+        return None, None
+    rest_after_if = out[m_if.end() :]
+    if rest_after_if and re.match(r"^[ \t]{9,}\S", rest_after_if) and not re.match(r"^[ \t]+#", rest_after_if):
+        return None, None
     if_s = ("true" if raw_if else "false") if isinstance(raw_if, bool) else str(raw_if).strip()
     if not require_fence and "steps.shas.outputs.run_gate5" not in if_s:
-        return out
+        return out, None
     cleaned = _strip_run_gate5_guard_closed_form(if_s)
     if cleaned is None:
-        return None
+        return None, None
     fenced = f"({target_fence})" if ("||" in target_fence and cleaned) else target_fence
     new_if = f"{fenced} && ({cleaned})" if cleaned else target_fence
     patched, cnt = re.subn(
@@ -5888,7 +5916,7 @@ def _patch_step_condition_closed_form(
         lambda m: m.group(1) + _format_gate5_if_yaml_scalar(new_if, False),
         out, count=1, flags=re.M,
     )
-    return patched if cnt == 1 else None
+    return (patched, new_if) if cnt == 1 else (None, None)
 
 
 def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[bool, Dict[str, str], str]:
@@ -5900,7 +5928,7 @@ def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[b
     _, g5_body = _split_leading_step_comments(g5_raw)
     if re.match(r"^      -[ \t]+\{", g5_body):
         return False, {}, "flow_style_gate5_unsupported"
-    heavy_step = _patch_step_condition_closed_form(g5_raw, g5_map, "steps.tier.outputs.tier == 'heavy'", require_fence=True, rename_to=TIER_STEP_NAMES["heavy"])
+    heavy_step, exp_heavy_if = _patch_step_condition_closed_form(g5_raw, g5_map, "steps.tier.outputs.tier == 'heavy'", require_fence=True, rename_to=TIER_STEP_NAMES["heavy"])
     if heavy_step is None:
         return False, {}, "unmergeable_gate5_if"
     setup_fence = "steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy'"
@@ -5909,25 +5937,35 @@ def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[b
     if len(setup_chunks) != len(setup_parsed):
         return False, {}, "unparseable_setup_steps"
     mig_setup_parts: List[str] = []
+    exp_ifs: List[Optional[str]] = []
     for ch, mp in zip(setup_chunks, setup_parsed):
-        ps = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=True)
+        ps, e_if = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=True, remap_non_if_run_gate5=True)
         if ps is None:
             return False, {}, "unmergeable_setup_if"
         mig_setup_parts.append(ps)
+        exp_ifs.append(e_if)
+    exp_ifs.append(exp_heavy_if)
     post_chunks = _split_step_chunks_raw(str(buckets.get("user_post") or ""))
     post_parsed = buckets.get("post_parsed") if isinstance(buckets.get("post_parsed"), list) else []
     if len(post_chunks) != len(post_parsed):
         return False, {}, "unparseable_post_steps"
     mig_post_parts: List[str] = []
     for ch, mp in zip(post_chunks, post_parsed):
-        pp = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=False)
+        pp, e_if = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=False, remap_non_if_run_gate5=True)
         if pp is None:
             return False, {}, "unmergeable_post_if"
         mig_post_parts.append(pp)
+        exp_ifs.append(e_if)
     mig_setup, mig_post = "".join(mig_setup_parts), "".join(mig_post_parts)
-    ok_post, _ = _load_yaml_doc_best_effort("steps:\n" + mig_setup + heavy_step + mig_post)
-    if not ok_post:
+    combined = mig_setup + heavy_step + mig_post
+    if "steps.shas.outputs.run_gate5" in combined:
+        return False, {}, "residual_run_gate5_ref"
+    ok_post, post_doc = _load_yaml_doc_best_effort("steps:\n" + combined)
+    if not ok_post or not isinstance(post_doc, dict) or not isinstance(post_doc.get("steps"), list) or len(post_doc["steps"]) != len(exp_ifs):
         return False, {}, "post_migration_yaml_invalid"
+    for st_obj, e_if in zip(post_doc["steps"], exp_ifs):
+        if e_if is not None and (not isinstance(st_obj, dict) or st_obj.get("if") != e_if):
+            return False, {}, "post_migration_if_mismatch"
     return True, {"user_setup": mig_setup, "heavy_step": heavy_step, "user_post": mig_post, "sibling_jobs": str(buckets.get("sibling_jobs") or "")}, ""
 
 
