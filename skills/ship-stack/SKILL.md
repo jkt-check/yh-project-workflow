@@ -76,8 +76,8 @@ done
 
 ### Step 3: Submit Open PRs with Declared File Bounds (Tiered CI Avalanche Prevention)
 
-- **Single-layer**: `git push -u origin HEAD` and `gh pr create` (never `--draft`), populating `### Declared File Bounds` (including `docs/solutions/` if generated) and the approved `HEAD` SHA at creation time; attach `--label "contract-spine"` whenever shared contracts or `Gate 4b` paths are touched.
-- **Streaming mini-stack (`2-5` layers)**: run `gh stack submit --auto --open`, inspect PR numbers via `gh stack view --json`, and populate `### Declared File Bounds` on each PR via `gh pr edit` (adding `--add-label "contract-spine"` on contract layers). Keep upstack layers Open (not Draft): `agent-pr-gate.yml` automatically skips Gate 5 build/tests on non-bottom PRs (`base_ref != default_branch`) and Draft PRs, avoiding heavy CI avalanches without stalling `ce-babysit-pr`.
+- **Single-layer**: `git push -u origin HEAD` and `gh pr create` (never `--draft`), populating `### Declared File Bounds` (including `docs/solutions/` if generated) and the approved `HEAD` SHA at creation time; attach `--label "contract-spine"` whenever shared contracts or `Gate 4b` paths are touched, or `--label "full-ci"` to force full Heavy verification in `agent-pr-verify.yml`.
+- **Streaming mini-stack (`2-5` layers)**: run `gh stack submit --auto --open`, inspect PR numbers via `gh stack view --json`, and populate `### Declared File Bounds` on each PR via `gh pr edit` (adding `--add-label "contract-spine"` on contract layers or `--add-label "full-ci"` when Heavy CI is desired). Keep upstack layers Open (not Draft): `agent-pr-gate.yml` (`governance-and-verify` with `Gate 4c`) decouples fast metadata gates from `agent-pr-verify.yml` (`tiered-verify`, zero `edited`/`labeled`/`unlabeled` triggers), so `gh pr edit` never re-runs tests and non-bottom / Draft PRs route to `tier=skip` while normal bottom PRs default to fast `tier=light` and high-risk / `full-ci` / `push: main` runs route to `tier=heavy`.
 
 ### Step 4: Dual-Gear CI Green Landing (P0/P1-Only Cloud Review Override)
 

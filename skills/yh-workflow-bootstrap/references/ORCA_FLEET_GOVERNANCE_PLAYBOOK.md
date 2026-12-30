@@ -17092,7 +17092,9 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 4. **Gate 3 · 防雪崩急停**：遇 CI 门禁红灯无法自愈或并行冲突时服务端物理拒止合入，挂起 `escalate:human` 标签通知人类。
 
 ## 二、 堆叠 PR 的三级 CI 分层与防雪崩规范（并非每层都要跑全量重型 CI）
-1. **非栈底 PR 零重型 CI（无需手动切 Draft 即可兼容 `ce-babysit-pr`）**：`agent-pr-gate.yml` 已内置 `steps.shas.outputs.run_gate5` 判断——当 PR 为非栈底（`base_ref != default_branch`）或 Draft 时，仅运行秒级 `Gate 0–4b` 元数据/边界/行数门禁，自动跳过 `Gate 5` 构建测试；待底层合入后该 PR 自动成为栈底（`base_ref == default_branch`）再跑完整构建测试。因此上层保持 **Open** 状态既不会引发整栈重型 CI 雪崩，也不会触发 `ce-babysit-pr` 遇 Draft 自动停机。
+1. **双工作流解耦（元数据零重测 + 三级验证分流）**：
+   - **`.github/workflows/agent-pr-gate.yml`（`governance-and-verify`，秒级 Tier-0 元数据门禁）**：监听 `pull_request: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]` 与 `merge_group`，执行 `Gate 0–4b` 与 `Gate 4c` 防绕过校验；Expand 过渡期临时保留 `Gate 5` 并在远端 Ruleset 回读确认双检查生效后通过 `yh-wf.py apply --contract-gate5` 剥离。修改 PR 描述或加减标签（`gh pr edit`）仅重跑秒级元数据门禁，不触发重型构建测试！
+   - **`.github/workflows/agent-pr-verify.yml`（`tiered-verify`，轻重分层验证引擎）**：仅监听 `pull_request: [opened, synchronize, reopened, ready_for_review]`、`merge_group` 与 `push: [main]`（**零** `edited`/`labeled`/`unlabeled` 触发），内置 `concurrency: cancel-in-progress: true`，严格执行单源 4 档分流：`skip`（非栈底或 Draft PR 延迟构建测试，保持 Open 兼容 `ce-babysit-pr`）< `docs-skip`（纯 Markdown/许可证文档，自动排除 `CMakeLists.txt` / `requirements.txt` / `docs/*.sh`）< `light`（常规栈底 Ready PR 默认跑快速 lint/typecheck/受影响单测）< `heavy`（触碰 `Gate 4b` 契约/CI/治理路径、携带 `full-ci` / `contract-spine` / `breaking-change` / `release-train` 标签、`merge_group` 或 `push: main` 跑全量重型套件）。
 2. **项目自有重型 CI（如 `.github/workflows/ci.yml` 的全量 Rust / Playwright / Vitest）标准改造三原则**：
    - **仅响应代码与就绪事件**：`on: pull_request: types: [opened, synchronize, reopened, ready_for_review]` + `merge_group:`（**严禁**监听 `edited` / `labeled` / `unlabeled`，防止修改 PR 描述或加标签反复重跑重型 CI 或用 `skipped` 覆盖红灯）；
    - **栈底门控 + 路径分流**：重型测试 job 统一加 `if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft)`，并按改动目录拆分 `rust` / `frontend` / `contracts` 分流（纯后端改动跳过前端 E2E/Vitest/tsc，纯前端改动跳过后端全量编译单测，跨界契约全跑），末置单一 `ci-gate` 汇总 job；
@@ -17276,6 +17278,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 jobs:
   governance-and-verify:
@@ -17604,6 +17607,449 @@ jobs:
             printf '%s' "$HIT_CONTRACTS"
           fi
 
+      - name: Gate 4c — Tiered Verify Freshness and Escalation Anti-Bypass Guard
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GATE_RUN_ID: ${{ github.run_id }}
+          HEAVY_PATH_REGEX: ""
+          DOCS_SKIP_EXCLUDE_REGEX: ""
+        run: |
+          python3 - <<'PY'
+          # === YH_TIERED_CI_SHARED_CORE_START ===
+          import http.client
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          TIER_RANKS = {"skip": 0, "docs-skip": 1, "light": 2, "heavy": 3}
+          TIER_STEP_NAMES = {
+              "skip": "Tier: skip — Non-bottom Stack or Draft PR (Deferred)",
+              "docs-skip": "Tier: docs-skip — Pure Documentation Change",
+              "light": "Tier: light — Fast Lint, Typecheck and Affected Unit Tests",
+              "heavy": "Tier: heavy — Full Build, Integration and E2E Suite",
+          }
+          _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+          _HEAVY_LABEL_RE = re.compile(r"^(?:contract-spine|breaking-change|release-train|full-ci)$")
+          _PROTECTED_EXEC_PATH_RE = re.compile(
+              r"^(?:\.github/|scripts/local-peer-review\.sh$|scripts/release-preflight\.sh$|\.contract-paths$|"
+              r"\.agents/skills/ship-(?:stack|release)/|\.claude/commands/ship-(?:stack|release)\.md$)"
+          )
+          _GATE4B_EXCLUDED_RE = re.compile(
+              r"(?:^|/)docs/|\.md$|(?:^|/)(?:tests?|__tests__|e2e|testdata)/|"
+              r"(?:^|/)test_[^/]+\.py$|_test\.(?:go|py|rs)$|\.(?:test|spec)\.[A-Za-z0-9]+$|Tests?\.(?:java|kt|cs)$"
+          )
+          _GATE4B_CONTRACT_RE = re.compile(
+              r"(?:^|/)migrations/|(?:^|/)alembic/versions/|(?:^|/)schema\.prisma$|(?:^|/)schema\.sql$|"
+              r"(?:^|/)drizzle/.*schema\.(?:ts|js)$|(?:^|/)(?:db|database|sql)/schema\.(?:sql|rb|ts|go|rs)$|"
+              r"\.proto$|(?:^|/)proto/|\.(?:graphql|gql)$|(?:^|/)(?:openapi|swagger)\.(?:ya?ml|json)$|"
+              r"(?:^|/)openapi/|(?:^|/)(?:contracts|api-contracts|shared-types|ipc-contracts)/|"
+              r"(?:^|/)src-tauri/(?:capabilities|permissions)/"
+          )
+          _PURE_DOCS_FILE_RE = re.compile(
+              r"(?:^|/)(?:LICENSE|COPYING|NOTICE)(?:\.(?:md|rst|txt))?$|\.(?:md|mdx|rst)$|^\.(?:gitignore|editorconfig|gitattributes)$"
+          )
+          _ATTEST_KEYS = frozenset({"repo", "pr", "head", "base", "basesha", "tested", "mode", "p1", "p2", "wf", "run", "attempt", "tier"})
+
+          def install_cancellation_handlers():
+              signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+              signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+
+          def tier_rank(tier):
+              if not isinstance(tier, str) or tier not in TIER_RANKS:
+                  raise ValueError(f"Unknown verification tier: {tier!r}")
+              return TIER_RANKS[tier]
+
+          def _compile_optional_tier_regex(pattern, env_name):
+              if not pattern:
+                  return None
+              if any(c in pattern for c in ("\x00", "\r", "\n")):
+                  raise ValueError(f"Control character not allowed in {env_name}")
+              try:
+                  return re.compile(pattern)
+              except re.error as exc:
+                  raise ValueError(f"Invalid regex for {env_name}: {exc}") from exc
+
+          def normalize_contract_bounds(raw_bounds):
+              out = []
+              for raw in raw_bounds:
+                  s = re.sub(r"^[-*][ \t]+", "", re.sub(r"[ \t]*#.*$", "", str(raw).rstrip("\r\n")).strip()).strip("`").strip().replace("\\", "/")
+                  s = re.sub(r"/\*\*?$", "/", re.sub(r"^(?:\./|/)+", "", s))
+                  if s and s != "." and not re.fullmatch(r"\*+/?", s):
+                      out.append(s)
+              return out
+
+          def read_custom_contract_bounds():
+              if os.path.isfile(".contract-paths") and not os.path.islink(".contract-paths"):
+                  with open(".contract-paths", "r", encoding="utf-8", errors="replace") as fh:
+                      return normalize_contract_bounds(fh.read().splitlines())
+              return []
+
+          def classify_pr_tier(event_name, default_branch, base_ref, draft, labels, changed_files, custom_contract_bounds=(), heavy_path_regex="", docs_skip_exclude_regex=""):
+              if event_name in ("push", "merge_group"):
+                  return "heavy"
+              if base_ref != default_branch or bool(draft):
+                  return "skip"
+              heavy_re = _compile_optional_tier_regex(heavy_path_regex, "HEAVY_PATH_REGEX")
+              excl_re = _compile_optional_tier_regex(docs_skip_exclude_regex, "DOCS_SKIP_EXCLUDE_REGEX")
+              if any(_HEAVY_LABEL_RE.match(str(lb)) for lb in labels):
+                  return "heavy"
+              files = [re.sub(r"^(?:\./)+", "", str(f).replace("\\", "/")) for f in changed_files if str(f).strip()]
+              bounds = normalize_contract_bounds(custom_contract_bounds)
+              for p in files:
+                  if _PROTECTED_EXEC_PATH_RE.match(p) or (heavy_re and heavy_re.search(p)):
+                      return "heavy"
+                  if not _GATE4B_EXCLUDED_RE.search(p) and (
+                      _GATE4B_CONTRACT_RE.search(p) or any(p == cb or p.startswith(cb.rstrip("/") + "/") for cb in bounds)
+                  ):
+                      return "heavy"
+              if files and all(_PURE_DOCS_FILE_RE.search(p) for p in files) and (not excl_re or not any(excl_re.search(p) for p in files)):
+                  return "docs-skip"
+              return "light"
+
+          def github_api_get_json(url, token, max_attempts=3, total_budget=35.0, connect_timeout=5.0, per_req_timeout=10.0, deadline=None):
+              if not isinstance(token, str) or not token.strip():
+                  return "AUTH_FORBIDDEN", None, {"status": 0, "reason": "missing_token"}
+              op_deadline = deadline if deadline is not None else (time.monotonic() + total_budget)
+              last_code, last_meta = "TRANSIENT_ERROR", {"status": 0}
+              for attempt in range(1, max_attempts + 1):
+                  req_t0 = time.monotonic()
+                  if op_deadline - req_t0 <= 0:
+                      return last_code, None, last_meta
+                  req_deadline = min(req_t0 + per_req_timeout, op_deadline)
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": f"Bearer {token.strip()}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "yh-project-workflow",
+                  })
+                  try:
+                      with urllib.request.urlopen(req, timeout=min(connect_timeout, req_deadline - req_t0)) as resp:
+                          chunks = []
+                          while True:
+                              rem_req = min(req_deadline, op_deadline) - time.monotonic()
+                              if rem_req <= 0:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              sock_obj = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                              if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                                  sock_obj.settimeout(min(connect_timeout, rem_req))
+                              chunk = resp.read(16384)
+                              if time.monotonic() > req_deadline or time.monotonic() > op_deadline:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              if not chunk:
+                                  break
+                              chunks.append(chunk)
+                          raw_body = b"".join(chunks)
+                      data = json.loads(raw_body.decode("utf-8", errors="strict"))
+                      return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
+                  except (UnicodeDecodeError, json.JSONDecodeError):
+                      return "MALFORMED_RESPONSE", None, {"status": 200}
+                  except urllib.error.HTTPError as exc:
+                      st = int(exc.code)
+                      hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+                      if st == 401 or (st == 403 and hdrs.get("x-ratelimit-remaining") != "0"):
+                          return "AUTH_FORBIDDEN", None, {"status": st}
+                      if st == 404:
+                          return "NOT_FOUND", None, {"status": 404}
+                      is_rl = st == 429 or (st == 403 and hdrs.get("x-ratelimit-remaining") == "0")
+                      last_code, last_meta = ("RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"), {"status": st}
+                      raw_ra = hdrs.get("retry-after", "")
+                      wait_s = float(raw_ra) if (is_rl and raw_ra.isdigit()) else float(2 * attempt)
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError):
+                      last_code, last_meta, wait_s = "TRANSIENT_ERROR", {"status": 0}, float(2 * attempt)
+                  if attempt >= max_attempts or wait_s < 0 or wait_s >= (op_deadline - time.monotonic()):
+                      return last_code, None, last_meta
+                  if wait_s > 0:
+                      time.sleep(wait_s)
+              return last_code, None, last_meta
+
+          def resolve_live_pr_metadata(api_base, repo, pr_number, expected_head_sha, token):
+              code, data, _ = github_api_get_json(f"{api_base.rstrip('/')}/repos/{repo}/pulls/{pr_number}", token)
+              if code != "OK_DATA" or not isinstance(data, dict):
+                  return ("TRANSIENT_ERROR" if code == "NOT_FOUND" else code), None
+              if not {"head", "base", "draft", "labels"} <= set(data.keys()):
+                  return "MALFORMED_RESPONSE", None
+              head, base, draft, labels = data["head"], data["base"], data["draft"], data["labels"]
+              if (
+                  not isinstance(head, dict) or "sha" not in head or not isinstance(head["sha"], str) or not _HEX40_RE.match(head["sha"])
+                  or not isinstance(base, dict) or "ref" not in base or "sha" not in base
+                  or not isinstance(base["ref"], str) or not base["ref"].strip()
+                  or not isinstance(base["sha"], str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
+                  or not isinstance(labels, list) or any(not isinstance(x, dict) or "name" not in x or not isinstance(x["name"], str) or not x["name"].strip() for x in labels)
+              ):
+                  return "MALFORMED_RESPONSE", None
+              meta = {"pr": int(pr_number), "head_sha": head["sha"], "base_ref": base["ref"], "base_sha": base["sha"], "draft": draft, "labels": [x["name"] for x in labels]}
+              return ("SUPERSEDED" if head["sha"] != expected_head_sha else "OK_LIVE"), meta
+
+          def verify_tested_tree_identity(tested_sha, mode, p1, p2, live_base_sha, live_head_sha, git_parents_fn, git_is_ancestor_fn):
+              if mode == "merge":
+                  return p1 == live_base_sha and p2 == live_head_sha and git_parents_fn(tested_sha) == (live_base_sha, live_head_sha)
+              return mode == "head" and tested_sha == live_head_sha and p1 == "none" and p2 == "none" and git_is_ancestor_fn(live_base_sha, live_head_sha)
+
+          def git_run(*args):
+              r = subprocess.run(["git", *args], text=True, capture_output=True, check=False)
+              return r.returncode, r.stdout.strip()
+
+          def ensure_commit_present(sha, fallback_ref=""):
+              if sha and git_run("cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
+                  rc_f, _ = git_run("fetch", "origin", sha, "--quiet")
+                  if rc_f != 0 and fallback_ref:
+                      git_run("fetch", "origin", fallback_ref, "--quiet")
+          # === YH_TIERED_CI_SHARED_CORE_END ===
+
+          def parse_verify_attestation_step(step_name):
+              m = re.fullmatch(r"Verify Attestation \[([^\]]+)\]", str(step_name).strip())
+              if not m:
+                  return None
+              kv = {}
+              for tok in m.group(1).split():
+                  if "=" not in tok:
+                      return None
+                  k, v = tok.split("=", 1)
+                  if k in kv or not v:
+                      return None
+                  kv[k] = v
+              if set(kv.keys()) != _ATTEST_KEYS or not all(_HEX40_RE.match(kv[k]) for k in ("head", "basesha", "tested")):
+                  return None
+              if kv["tier"] not in TIER_RANKS or not all(kv[k].isdigit() and int(kv[k]) >= 1 for k in ("pr", "run", "attempt")):
+                  return None
+              if kv["mode"] == "merge":
+                  return kv if (_HEX40_RE.match(kv["p1"]) and _HEX40_RE.match(kv["p2"])) else None
+              return kv if (kv["mode"] == "head" and kv["p1"] == "none" and kv["p2"] == "none") else None
+
+          def fetch_paginated_github_items(url_base, item_key, token, deadline=None):
+              op_deadline = deadline if deadline is not None else (time.monotonic() + 35.0)
+              items = []
+              truncated = False
+              for page in range(1, 4):
+                  sep = "&" if "?" in url_base else "?"
+                  code, data, _ = github_api_get_json(f"{url_base}{sep}per_page=100&page={page}", token, deadline=op_deadline)
+                  if code != "OK_DATA" or not isinstance(data, dict):
+                      return code, [], False
+                  if "total_count" not in data or item_key not in data:
+                      return "MALFORMED_RESPONSE", [], False
+                  tc, arr = data["total_count"], data[item_key]
+                  if type(tc) is not int or tc < 0 or not isinstance(arr, list) or any(not isinstance(x, dict) for x in arr):
+                      return "MALFORMED_RESPONSE", [], False
+                  if not arr:
+                      if len(items) < tc:
+                          return "MALFORMED_RESPONSE", [], False
+                      break
+                  items.extend(arr)
+                  if len(items) >= tc:
+                      break
+                  truncated = page == 3 and len(items) < tc
+              return "OK_DATA", items, truncated
+
+          def evaluate_gate4c_runs(api_base, repo, pr_number, live_meta, required_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=None):
+              req_rank = tier_rank(required_tier)
+              if required_tier == "skip":
+                  return "Satisfied", "skip", None
+              expected_wf = ".github/workflows/agent-pr-verify.yml"
+              base_url = api_base.rstrip("/")
+              now_r = time.monotonic()
+              runs_deadline = min(deadline, now_r + 35.0) if deadline is not None else (now_r + 35.0)
+              r_code, raw_runs, runs_trunc = fetch_paginated_github_items(
+                  f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, deadline=runs_deadline
+              )
+              if r_code != "OK_DATA":
+                  return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
+              cands = []
+              req_run_keys = {"id", "run_attempt", "path", "status", "conclusion", "head_sha"}
+              for r in raw_runs:
+                  if (
+                      not req_run_keys <= set(r.keys())
+                      or type(r["id"]) is not int or type(r["run_attempt"]) is not int or r["run_attempt"] < 1
+                      or not isinstance(r["path"], str) or not isinstance(r["status"], str) or not r["status"]
+                      or (r["conclusion"] is not None and not isinstance(r["conclusion"], str)) or not isinstance(r["head_sha"], str)
+                  ):
+                      return "MALFORMED_RESPONSE", "invalid_run_schema", None
+                  if r["path"] == expected_wf and r["head_sha"] == live_meta["head_sha"]:
+                      cands.append(r)
+              cands.sort(key=lambda x: x["id"], reverse=True)
+              req_job_keys = {"name", "status", "conclusion", "steps"}
+              req_step_keys = {"name", "status", "conclusion"}
+              for r in cands[:10]:
+                  j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
+                  now_j = time.monotonic()
+                  jobs_deadline = min(deadline, now_j + 35.0) if deadline is not None else (now_j + 35.0)
+                  j_code, jobs, j_trunc = fetch_paginated_github_items(j_url, "jobs", token, deadline=jobs_deadline)
+                  if j_code == "NOT_FOUND" and r["status"] != "completed":
+                      if jobs_deadline - time.monotonic() > 2.0:
+                          time.sleep(2.0)
+                          j_code, jobs, j_trunc = fetch_paginated_github_items(j_url, "jobs", token, deadline=jobs_deadline)
+                  if j_code != "OK_DATA":
+                      return ("ATTEMPT_JOBS_MISSING" if j_code == "NOT_FOUND" else j_code), "attempt_jobs_error", r
+                  if j_trunc:
+                      return "PAGINATION_TRUNCATED", "jobs_truncated", r
+                  for j in jobs:
+                      if (
+                          not req_job_keys <= set(j.keys())
+                          or not isinstance(j["name"], str) or not isinstance(j["status"], str) or not j["status"]
+                          or (j["conclusion"] is not None and not isinstance(j["conclusion"], str)) or not isinstance(j["steps"], list)
+                      ):
+                          return "MALFORMED_RESPONSE", "invalid_job_schema", r
+                      for s in j["steps"]:
+                          if (
+                              not isinstance(s, dict) or not req_step_keys <= set(s.keys())
+                              or not isinstance(s["name"], str) or not isinstance(s["status"], str) or not s["status"]
+                              or (s["conclusion"] is not None and not isinstance(s["conclusion"], str))
+                          ):
+                              return "MALFORMED_RESPONSE", "invalid_steps_schema", r
+                  tv_jobs = [j for j in jobs if j["name"] == "tiered-verify"]
+                  if len(tv_jobs) > 1:
+                      return "MALFORMED_RESPONSE", "duplicate_tiered_verify_job", r
+                  if not tv_jobs:
+                      return ("ATTEMPT_JOBS_MISSING" if r["status"] == "completed" else "Pending"), "missing_tiered_verify_job", r
+                  tv = tv_jobs[0]
+                  steps = tv["steps"]
+                  att_hits = [(s, parse_verify_attestation_step(s["name"])) for s in steps if s["name"].startswith("Verify Attestation [")]
+                  if len(att_hits) == 1 and att_hits[0][0]["status"] == "completed" and att_hits[0][0]["conclusion"] == "success" and att_hits[0][1] is not None:
+                      cand_att = att_hits[0][1]
+                      if (
+                          cand_att["repo"] == repo and cand_att["head"] == live_meta["head_sha"] and cand_att["wf"] == expected_wf
+                          and cand_att["run"] == str(r["id"]) and cand_att["attempt"] == str(r["run_attempt"]) and cand_att["pr"] != str(pr_number)
+                      ):
+                          continue
+                  if any(s["name"].startswith("Tier: ") and s["name"] not in TIER_STEP_NAMES.values() for s in steps):
+                      return "Failed", "unknown_tier_step", r
+                  if r["conclusion"] is not None and r["conclusion"] != "success":
+                      return "Failed", f"run_conclusion_{r['conclusion']}", r
+                  if tv["conclusion"] is not None and tv["conclusion"] != "success":
+                      return "Failed", f"job_conclusion_{tv['conclusion']}", r
+                  if any(s["conclusion"] in ("failure", "cancelled", "timed_out", "action_required") for s in steps):
+                      return "Failed", "step_failed_or_cancelled", r
+                  if r["status"] == "completed":
+                      if r["conclusion"] != "success" or tv["status"] != "completed" or tv["conclusion"] != "success":
+                          return "Failed", f"completed_bad_conclusion:{r['conclusion']}", r
+                      if len(att_hits) != 1 or att_hits[0][0]["status"] != "completed" or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                          return "Failed", "completed_missing_or_bad_attestation", r
+                  elif r["status"] != "in_progress":
+                      return "Pending", f"run_{r['status']}", r
+                  else:
+                      if not att_hits or att_hits[0][0]["status"] != "completed":
+                          return "Pending", "awaiting_attestation", r
+                      if len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                          return "Failed", "attestation_step_failed", r
+                  att = att_hits[0][1]
+                  if any(att[k] != v for k, v in (("repo", repo), ("pr", str(pr_number)), ("head", live_meta["head_sha"]), ("wf", expected_wf), ("run", str(r["id"])), ("attempt", str(r["run_attempt"])))):
+                      return "Failed", "attestation_identity_mismatch", r
+                  tree_ok = verify_tested_tree_identity(att["tested"], att["mode"], att["p1"], att["p2"], live_meta["base_sha"], live_meta["head_sha"], git_parents_fn, git_is_ancestor_fn)
+                  if att["base"] != live_meta["base_ref"] or att["basesha"] != live_meta["base_sha"] or not tree_ok or tier_rank(att["tier"]) < req_rank:
+                      return "Insufficient", f"tier={att['tier']}<{required_tier}_or_tree_mismatch", r
+                  exp_step = TIER_STEP_NAMES[att["tier"]]
+                  other_active = any(s["name"] in TIER_STEP_NAMES.values() and s["name"] != exp_step and (s["status"] == "in_progress" or s["conclusion"] == "success") for s in steps)
+                  matching_steps = [s for s in steps if s["name"] == exp_step]
+                  if other_active or len(matching_steps) != 1:
+                      return "Failed", "tier_step_duplicate_or_inconsistent", r
+                  t_step = matching_steps[0]
+                  if r["status"] == "completed":
+                      return ("Satisfied", f"completed:{att['tier']}", r) if (t_step["status"] == "completed" and t_step["conclusion"] == "success") else ("Failed", "tier_step_not_success", r)
+                  if t_step["conclusion"] is not None and t_step["conclusion"] != "success":
+                      return "Failed", f"tier_step_{t_step['conclusion']}", r
+                  if t_step["status"] == "queued":
+                      return "Pending", "attested_setup_in_progress", r
+                  if tv["status"] == "in_progress" and t_step["status"] == "in_progress":
+                      return "Satisfied", f"in_progress:{att['tier']}", r
+                  return "Pending", f"awaiting_job_completion:{t_step['status']}", r
+              return ("PAGINATION_TRUNCATED" if runs_trunc else "Pending"), "no_matching_verify_run", None
+
+          def main():
+              install_cancellation_handlers()
+              token = os.environ.get("GITHUB_TOKEN", "")
+              api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              action = os.environ.get("EVENT_ACTION", "")
+              pr_raw = os.environ.get("PR_NUMBER", "")
+              expected_head = os.environ.get("EVENT_HEAD_SHA", "")
+              default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+              gate_run_id = os.environ.get("GATE_RUN_ID", "")
+              heavy_re = os.environ.get("HEAVY_PATH_REGEX", "")
+              docs_excl_re = os.environ.get("DOCS_SKIP_EXCLUDE_REGEX", "")
+              if not pr_raw.isdigit():
+                  print(f"::error::Gate 4c invalid PR_NUMBER={pr_raw!r}", file=sys.stderr)
+                  sys.exit(1)
+              pr_num = int(pr_raw)
+              code, meta = resolve_live_pr_metadata(api_url, repo, pr_num, expected_head, token)
+              if code != "OK_LIVE" or meta is None:
+                  print(f"::error::Gate 4c failed live PR metadata resolution (code={code}); refusing stale webhook fallback.", file=sys.stderr)
+                  sys.exit(1)
+              ensure_commit_present(meta["base_sha"], meta["base_ref"])
+              ensure_commit_present(meta["head_sha"])
+              rc_mb, mbase = git_run("merge-base", meta["base_sha"], meta["head_sha"])
+              base_for_diff = mbase if (rc_mb == 0 and mbase) else meta["base_sha"]
+              _, diff_out = git_run("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", base_for_diff, meta["head_sha"])
+              changed = [ln for ln in diff_out.splitlines() if ln.strip()]
+              req_tier = classify_pr_tier(
+                  "pull_request", default_branch, meta["base_ref"], meta["draft"], meta["labels"], changed,
+                  custom_contract_bounds=read_custom_contract_bounds(),
+                  heavy_path_regex=heavy_re,
+                  docs_skip_exclude_regex=docs_excl_re,
+              )
+              if req_tier == "skip":
+                  print("::notice::Gate 4c Satisfied (tier=skip — Draft 或非栈底 Stack PR).")
+                  sys.exit(0)
+              fetched_pr_merge = {"done": False}
+              def git_parents_fn(sha):
+                  if git_run("cat-file", "-e", f"{sha}^{{commit}}")[0] != 0 and not fetched_pr_merge["done"]:
+                      fetched_pr_merge["done"] = True
+                      git_run("fetch", "origin", f"+refs/pull/{pr_num}/merge:refs/remotes/origin/pr-merge", "--quiet")
+                  rc_p, out_p = git_run("rev-list", "--parents", "-n", "1", sha)
+                  if rc_p != 0 or not out_p:
+                      return None
+                  parts = out_p.split()
+                  return tuple(parts[1:]) if len(parts) >= 2 else ()
+              def git_is_ancestor_fn(a, b):
+                  return git_run("merge-base", "--is-ancestor", a, b)[0] == 0
+              is_verify_trigger = action in ("opened", "synchronize", "reopened", "ready_for_review")
+              t0 = time.monotonic()
+              poll_budget = 90.0 if is_verify_trigger else 30.0
+              poll_deadline = t0 + poll_budget
+              while True:
+                  state, detail, run_obj = evaluate_gate4c_runs(api_url, repo, pr_num, meta, req_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=poll_deadline)
+                  run_id = str(run_obj["id"]) if isinstance(run_obj, dict) and "id" in run_obj else ""
+                  if state == "Satisfied":
+                      print(f"::notice::Gate 4c Satisfied ({detail}, required={req_tier}, verify_run={run_id or 'n/a'}).")
+                      sys.exit(0)
+                  if state == "Pending":
+                      if is_verify_trigger:
+                          eff_deadline = t0 + 90.0
+                      elif detail == "attested_setup_in_progress" or detail.startswith("awaiting_job_completion:"):
+                          eff_deadline = t0 + 30.0
+                      else:
+                          eff_deadline = t0
+                      rem = eff_deadline - time.monotonic()
+                      if rem > 0.0:
+                          wait_step = min(5.0, rem)
+                          print(f"Gate 4c Pending ({detail}, remaining={int(rem)}s/{int(eff_deadline - t0)}s); polling again in {wait_step:.1f}s...")
+                          time.sleep(wait_step)
+                          if time.monotonic() < eff_deadline:
+                              continue
+                      print(f"::error::Gate 4c failed closed on Pending state (detail={detail}, action={action}, required={req_tier}). Re-sync PR via 'gh pr update-branch' or rerun verify workflow.", file=sys.stderr)
+                      sys.exit(1)
+                  if state == "Insufficient":
+                      rerun_hint = f" Or (only if base SHA unchanged): gh run rerun {run_id} && gh run rerun {gate_run_id}" if (run_id and gate_run_id) else ""
+                      print(f"::error::Gate 4c Insufficient verification ({detail}, required={req_tier}). Run 'gh pr update-branch' (or push an empty commit) to trigger fresh tiered-verify.{rerun_hint}", file=sys.stderr)
+                      sys.exit(1)
+                  print(f"::error::Gate 4c failed closed (state={state}, detail={detail}, verify_run={run_id or 'n/a'}).", file=sys.stderr)
+                  sys.exit(1)
+
+          main()
+          PY
+
       - name: Gate 5 — Project Build, Lint and Automated Tests
         if: steps.shas.outputs.run_gate5 == 'true'
         env:
@@ -17613,9 +18059,374 @@ jobs:
           echo "<Initializer Agent 替换为阶段 1 实测通过的构建、检查与测试脚本；存量老项目对增量文件执行棘轮检查>"
 ```
 
+#### 4.2b 生成 `.github/workflows/agent-pr-verify.yml`（分层验证引擎：轻重分流、零元数据编辑重跑、自动取消旧运行）
+
+```yaml
+name: Agent PR Tiered Verify
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+  push:
+    branches: [main]
+
+concurrency:
+  group: agent-pr-verify-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  tiered-verify:
+    name: tiered-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history for merge-base diffing
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Verification Tier
+        id: tier
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+          HEAVY_PATH_REGEX: ""
+          DOCS_SKIP_EXCLUDE_REGEX: ""
+        run: |
+          python3 - <<'PY'
+          # === YH_TIERED_CI_SHARED_CORE_START ===
+          import http.client
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          TIER_RANKS = {"skip": 0, "docs-skip": 1, "light": 2, "heavy": 3}
+          TIER_STEP_NAMES = {
+              "skip": "Tier: skip — Non-bottom Stack or Draft PR (Deferred)",
+              "docs-skip": "Tier: docs-skip — Pure Documentation Change",
+              "light": "Tier: light — Fast Lint, Typecheck and Affected Unit Tests",
+              "heavy": "Tier: heavy — Full Build, Integration and E2E Suite",
+          }
+          _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+          _HEAVY_LABEL_RE = re.compile(r"^(?:contract-spine|breaking-change|release-train|full-ci)$")
+          _PROTECTED_EXEC_PATH_RE = re.compile(
+              r"^(?:\.github/|scripts/local-peer-review\.sh$|scripts/release-preflight\.sh$|\.contract-paths$|"
+              r"\.agents/skills/ship-(?:stack|release)/|\.claude/commands/ship-(?:stack|release)\.md$)"
+          )
+          _GATE4B_EXCLUDED_RE = re.compile(
+              r"(?:^|/)docs/|\.md$|(?:^|/)(?:tests?|__tests__|e2e|testdata)/|"
+              r"(?:^|/)test_[^/]+\.py$|_test\.(?:go|py|rs)$|\.(?:test|spec)\.[A-Za-z0-9]+$|Tests?\.(?:java|kt|cs)$"
+          )
+          _GATE4B_CONTRACT_RE = re.compile(
+              r"(?:^|/)migrations/|(?:^|/)alembic/versions/|(?:^|/)schema\.prisma$|(?:^|/)schema\.sql$|"
+              r"(?:^|/)drizzle/.*schema\.(?:ts|js)$|(?:^|/)(?:db|database|sql)/schema\.(?:sql|rb|ts|go|rs)$|"
+              r"\.proto$|(?:^|/)proto/|\.(?:graphql|gql)$|(?:^|/)(?:openapi|swagger)\.(?:ya?ml|json)$|"
+              r"(?:^|/)openapi/|(?:^|/)(?:contracts|api-contracts|shared-types|ipc-contracts)/|"
+              r"(?:^|/)src-tauri/(?:capabilities|permissions)/"
+          )
+          _PURE_DOCS_FILE_RE = re.compile(
+              r"(?:^|/)(?:LICENSE|COPYING|NOTICE)(?:\.(?:md|rst|txt))?$|\.(?:md|mdx|rst)$|^\.(?:gitignore|editorconfig|gitattributes)$"
+          )
+          _ATTEST_KEYS = frozenset({"repo", "pr", "head", "base", "basesha", "tested", "mode", "p1", "p2", "wf", "run", "attempt", "tier"})
+
+          def install_cancellation_handlers():
+              signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+              signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+
+          def tier_rank(tier):
+              if not isinstance(tier, str) or tier not in TIER_RANKS:
+                  raise ValueError(f"Unknown verification tier: {tier!r}")
+              return TIER_RANKS[tier]
+
+          def _compile_optional_tier_regex(pattern, env_name):
+              if not pattern:
+                  return None
+              if any(c in pattern for c in ("\x00", "\r", "\n")):
+                  raise ValueError(f"Control character not allowed in {env_name}")
+              try:
+                  return re.compile(pattern)
+              except re.error as exc:
+                  raise ValueError(f"Invalid regex for {env_name}: {exc}") from exc
+
+          def normalize_contract_bounds(raw_bounds):
+              out = []
+              for raw in raw_bounds:
+                  s = re.sub(r"^[-*][ \t]+", "", re.sub(r"[ \t]*#.*$", "", str(raw).rstrip("\r\n")).strip()).strip("`").strip().replace("\\", "/")
+                  s = re.sub(r"/\*\*?$", "/", re.sub(r"^(?:\./|/)+", "", s))
+                  if s and s != "." and not re.fullmatch(r"\*+/?", s):
+                      out.append(s)
+              return out
+
+          def read_custom_contract_bounds():
+              if os.path.isfile(".contract-paths") and not os.path.islink(".contract-paths"):
+                  with open(".contract-paths", "r", encoding="utf-8", errors="replace") as fh:
+                      return normalize_contract_bounds(fh.read().splitlines())
+              return []
+
+          def classify_pr_tier(event_name, default_branch, base_ref, draft, labels, changed_files, custom_contract_bounds=(), heavy_path_regex="", docs_skip_exclude_regex=""):
+              if event_name in ("push", "merge_group"):
+                  return "heavy"
+              if base_ref != default_branch or bool(draft):
+                  return "skip"
+              heavy_re = _compile_optional_tier_regex(heavy_path_regex, "HEAVY_PATH_REGEX")
+              excl_re = _compile_optional_tier_regex(docs_skip_exclude_regex, "DOCS_SKIP_EXCLUDE_REGEX")
+              if any(_HEAVY_LABEL_RE.match(str(lb)) for lb in labels):
+                  return "heavy"
+              files = [re.sub(r"^(?:\./)+", "", str(f).replace("\\", "/")) for f in changed_files if str(f).strip()]
+              bounds = normalize_contract_bounds(custom_contract_bounds)
+              for p in files:
+                  if _PROTECTED_EXEC_PATH_RE.match(p) or (heavy_re and heavy_re.search(p)):
+                      return "heavy"
+                  if not _GATE4B_EXCLUDED_RE.search(p) and (
+                      _GATE4B_CONTRACT_RE.search(p) or any(p == cb or p.startswith(cb.rstrip("/") + "/") for cb in bounds)
+                  ):
+                      return "heavy"
+              if files and all(_PURE_DOCS_FILE_RE.search(p) for p in files) and (not excl_re or not any(excl_re.search(p) for p in files)):
+                  return "docs-skip"
+              return "light"
+
+          def github_api_get_json(url, token, max_attempts=3, total_budget=35.0, connect_timeout=5.0, per_req_timeout=10.0, deadline=None):
+              if not isinstance(token, str) or not token.strip():
+                  return "AUTH_FORBIDDEN", None, {"status": 0, "reason": "missing_token"}
+              op_deadline = deadline if deadline is not None else (time.monotonic() + total_budget)
+              last_code, last_meta = "TRANSIENT_ERROR", {"status": 0}
+              for attempt in range(1, max_attempts + 1):
+                  req_t0 = time.monotonic()
+                  if op_deadline - req_t0 <= 0:
+                      return last_code, None, last_meta
+                  req_deadline = min(req_t0 + per_req_timeout, op_deadline)
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": f"Bearer {token.strip()}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "yh-project-workflow",
+                  })
+                  try:
+                      with urllib.request.urlopen(req, timeout=min(connect_timeout, req_deadline - req_t0)) as resp:
+                          chunks = []
+                          while True:
+                              rem_req = min(req_deadline, op_deadline) - time.monotonic()
+                              if rem_req <= 0:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              sock_obj = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                              if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                                  sock_obj.settimeout(min(connect_timeout, rem_req))
+                              chunk = resp.read(16384)
+                              if time.monotonic() > req_deadline or time.monotonic() > op_deadline:
+                                  raise TimeoutError("request or operation deadline exceeded")
+                              if not chunk:
+                                  break
+                              chunks.append(chunk)
+                          raw_body = b"".join(chunks)
+                      data = json.loads(raw_body.decode("utf-8", errors="strict"))
+                      return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
+                  except (UnicodeDecodeError, json.JSONDecodeError):
+                      return "MALFORMED_RESPONSE", None, {"status": 200}
+                  except urllib.error.HTTPError as exc:
+                      st = int(exc.code)
+                      hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+                      if st == 401 or (st == 403 and hdrs.get("x-ratelimit-remaining") != "0"):
+                          return "AUTH_FORBIDDEN", None, {"status": st}
+                      if st == 404:
+                          return "NOT_FOUND", None, {"status": 404}
+                      is_rl = st == 429 or (st == 403 and hdrs.get("x-ratelimit-remaining") == "0")
+                      last_code, last_meta = ("RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"), {"status": st}
+                      raw_ra = hdrs.get("retry-after", "")
+                      wait_s = float(raw_ra) if (is_rl and raw_ra.isdigit()) else float(2 * attempt)
+                  except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError):
+                      last_code, last_meta, wait_s = "TRANSIENT_ERROR", {"status": 0}, float(2 * attempt)
+                  if attempt >= max_attempts or wait_s < 0 or wait_s >= (op_deadline - time.monotonic()):
+                      return last_code, None, last_meta
+                  if wait_s > 0:
+                      time.sleep(wait_s)
+              return last_code, None, last_meta
+
+          def resolve_live_pr_metadata(api_base, repo, pr_number, expected_head_sha, token):
+              code, data, _ = github_api_get_json(f"{api_base.rstrip('/')}/repos/{repo}/pulls/{pr_number}", token)
+              if code != "OK_DATA" or not isinstance(data, dict):
+                  return ("TRANSIENT_ERROR" if code == "NOT_FOUND" else code), None
+              if not {"head", "base", "draft", "labels"} <= set(data.keys()):
+                  return "MALFORMED_RESPONSE", None
+              head, base, draft, labels = data["head"], data["base"], data["draft"], data["labels"]
+              if (
+                  not isinstance(head, dict) or "sha" not in head or not isinstance(head["sha"], str) or not _HEX40_RE.match(head["sha"])
+                  or not isinstance(base, dict) or "ref" not in base or "sha" not in base
+                  or not isinstance(base["ref"], str) or not base["ref"].strip()
+                  or not isinstance(base["sha"], str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
+                  or not isinstance(labels, list) or any(not isinstance(x, dict) or "name" not in x or not isinstance(x["name"], str) or not x["name"].strip() for x in labels)
+              ):
+                  return "MALFORMED_RESPONSE", None
+              meta = {"pr": int(pr_number), "head_sha": head["sha"], "base_ref": base["ref"], "base_sha": base["sha"], "draft": draft, "labels": [x["name"] for x in labels]}
+              return ("SUPERSEDED" if head["sha"] != expected_head_sha else "OK_LIVE"), meta
+
+          def verify_tested_tree_identity(tested_sha, mode, p1, p2, live_base_sha, live_head_sha, git_parents_fn, git_is_ancestor_fn):
+              if mode == "merge":
+                  return p1 == live_base_sha and p2 == live_head_sha and git_parents_fn(tested_sha) == (live_base_sha, live_head_sha)
+              return mode == "head" and tested_sha == live_head_sha and p1 == "none" and p2 == "none" and git_is_ancestor_fn(live_base_sha, live_head_sha)
+
+          def git_run(*args):
+              r = subprocess.run(["git", *args], text=True, capture_output=True, check=False)
+              return r.returncode, r.stdout.strip()
+
+          def ensure_commit_present(sha, fallback_ref=""):
+              if sha and git_run("cat-file", "-e", f"{sha}^{{commit}}")[0] != 0:
+                  rc_f, _ = git_run("fetch", "origin", sha, "--quiet")
+                  if rc_f != 0 and fallback_ref:
+                      git_run("fetch", "origin", fallback_ref, "--quiet")
+          # === YH_TIERED_CI_SHARED_CORE_END ===
+
+          def emit_outputs(kv):
+              gh_out = os.environ.get("GITHUB_OUTPUT", "")
+              if not gh_out:
+                  return
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  for k, v in kv.items():
+                      s = str(v)
+                      if "\n" in s or "\r" in s:
+                          raise ValueError(f"Newline not allowed in GITHUB_OUTPUT value for {k}")
+                      fh.write(f"{k}={s}\n")
+
+          def main():
+              install_cancellation_handlers()
+              event_name = os.environ.get("EVENT_NAME", "")
+              default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+              if event_name in ("push", "merge_group"):
+                  if event_name == "merge_group":
+                      base_sha = os.environ.get("MG_BASE", "")
+                      head_sha = os.environ.get("MG_HEAD", "")
+                      ensure_commit_present(base_sha)
+                      ensure_commit_present(head_sha)
+                  else:
+                      head_sha = os.environ.get("PUSH_HEAD", "") or git_run("rev-parse", "HEAD")[1]
+                      before_sha = os.environ.get("PUSH_BEFORE", "")
+                      if before_sha and before_sha != "0" * 40:
+                          ensure_commit_present(before_sha)
+                          base_sha = before_sha
+                      else:
+                          rc_p, prev_sha = git_run("rev-parse", "HEAD~1")
+                          base_sha = prev_sha if (rc_p == 0 and prev_sha) else head_sha
+                  emit_outputs({
+                      "base": base_sha, "head": head_sha, "tier": "heavy", "pr_number": "0",
+                      "base_ref": default_branch, "base_sha": base_sha, "head_sha": head_sha,
+                      "tested_sha": head_sha, "tested_mode": "head", "p1": "none", "p2": "none",
+                  })
+                  print(f"::notice::Tiered Verify resolved tier=heavy for event={event_name} ({base_sha[:12]}..{head_sha[:12]}).")
+                  sys.exit(0)
+              token = os.environ.get("GITHUB_TOKEN", "")
+              api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              pr_raw = os.environ.get("PR_NUMBER", "")
+              expected_head = os.environ.get("EVENT_HEAD_SHA", "")
+              heavy_re = os.environ.get("HEAVY_PATH_REGEX", "")
+              docs_excl_re = os.environ.get("DOCS_SKIP_EXCLUDE_REGEX", "")
+              if not pr_raw.isdigit():
+                  print(f"::error::Resolve Verification Tier invalid PR_NUMBER={pr_raw!r}", file=sys.stderr)
+                  sys.exit(1)
+              pr_num = int(pr_raw)
+              code, meta = resolve_live_pr_metadata(api_url, repo, pr_num, expected_head, token)
+              if code != "OK_LIVE" or meta is None:
+                  print(f"::error::Resolve Verification Tier failed live PR metadata resolution (code={code}); refusing stale webhook fallback.", file=sys.stderr)
+                  sys.exit(1)
+              live_head = meta["head_sha"]
+              live_base_ref = meta["base_ref"]
+              live_base_sha = meta["base_sha"]
+              ensure_commit_present(live_base_sha, live_base_ref)
+              ensure_commit_present(live_head)
+              rc_mb, mbase = git_run("merge-base", live_base_sha, live_head)
+              base_for_diff = mbase if (rc_mb == 0 and mbase) else live_base_sha
+              _, diff_out = git_run("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", base_for_diff, live_head)
+              changed = [ln for ln in diff_out.splitlines() if ln.strip()]
+              tier = classify_pr_tier(
+                  "pull_request", default_branch, live_base_ref, meta["draft"], meta["labels"], changed,
+                  custom_contract_bounds=read_custom_contract_bounds(),
+                  heavy_path_regex=heavy_re,
+                  docs_skip_exclude_regex=docs_excl_re,
+              )
+              _, tested_sha = git_run("rev-parse", "HEAD")
+              _, parents_line = git_run("rev-list", "--parents", "-n", "1", "HEAD")
+              parents = tuple(parents_line.split()[1:]) if parents_line else ()
+              if len(parents) == 2:
+                  tested_mode, p1, p2 = "merge", parents[0], parents[1]
+              else:
+                  tested_mode, p1, p2 = "head", "none", "none"
+              if tier != "skip":
+                  tree_ok = verify_tested_tree_identity(
+                      tested_sha, tested_mode, p1, p2, live_base_sha, live_head,
+                      lambda sha: parents if sha == tested_sha else None,
+                      lambda a, b: git_run("merge-base", "--is-ancestor", a, b)[0] == 0,
+                  )
+                  if not tree_ok:
+                      print(
+                          f"::error::Strict tested-tree identity mismatch (mode={tested_mode} tested={tested_sha} p1={p1} p2={p2} "
+                          f"expected base={live_base_sha} head={live_head}). Sync branch via 'gh pr update-branch' or 'gh stack sync'.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              emit_outputs({
+                  "base": base_for_diff, "head": live_head, "tier": tier, "pr_number": str(pr_num),
+                  "base_ref": live_base_ref, "base_sha": live_base_sha, "head_sha": live_head,
+                  "tested_sha": tested_sha, "tested_mode": tested_mode, "p1": p1, "p2": p2,
+              })
+              print(f"::notice::Tiered Verify resolved tier={tier} for PR #{pr_num} (base={live_base_ref}@{live_base_sha[:12]}, head={live_head[:12]}, mode={tested_mode}, files={len(changed)}).")
+
+          main()
+          PY
+
+      - name: "Verify Attestation [repo=${{ github.repository }} pr=${{ steps.tier.outputs.pr_number }} head=${{ steps.tier.outputs.head_sha }} base=${{ steps.tier.outputs.base_ref }} basesha=${{ steps.tier.outputs.base_sha }} tested=${{ steps.tier.outputs.tested_sha }} mode=${{ steps.tier.outputs.tested_mode }} p1=${{ steps.tier.outputs.p1 }} p2=${{ steps.tier.outputs.p2 }} wf=.github/workflows/agent-pr-verify.yml run=${{ github.run_id }} attempt=${{ github.run_attempt }} tier=${{ steps.tier.outputs.tier }}]"
+        if: github.event_name == 'pull_request' && steps.tier.outputs.tier != ''
+        run: |
+          echo "Attested tier=${{ steps.tier.outputs.tier }} head=${{ steps.tier.outputs.head_sha }} base=${{ steps.tier.outputs.base_ref }}@${{ steps.tier.outputs.base_sha }} mode=${{ steps.tier.outputs.tested_mode }}"
+
+      - name: "Tier: skip — Non-bottom Stack or Draft PR (Deferred)"
+        if: steps.tier.outputs.tier == 'skip'
+        run: |
+          echo "::notice::Tier=skip: 非栈底 PR 或 Draft PR 仅运行秒级元数据门禁，延迟构建测试直至成为栈底 Ready PR。"
+
+      - name: "Tier: docs-skip — Pure Documentation Change"
+        if: steps.tier.outputs.tier == 'docs-skip'
+        run: |
+          echo "::notice::Tier=docs-skip: 纯文档变更（不含可执行脚本或构建清单），跳过构建测试。"
+
+      - name: "Tier: light — Fast Lint, Typecheck and Affected Unit Tests"
+        if: steps.tier.outputs.tier == 'light'
+        env:
+          BASE_SHA: ${{ steps.tier.outputs.base }}
+          HEAD_SHA: ${{ steps.tier.outputs.head }}
+        run: |
+          echo "<Initializer Agent 替换为阶段 1 实测通过的快速验证脚本（Light CI）>"
+
+      - name: "Tier: heavy — Full Build, Integration and E2E Suite"
+        if: steps.tier.outputs.tier == 'heavy'
+        env:
+          BASE_SHA: ${{ steps.tier.outputs.base }}
+          HEAD_SHA: ${{ steps.tier.outputs.head }}
+        run: |
+          echo "<Initializer Agent 替换为阶段 1 实测通过的全量构建与测试脚本（Heavy CI）>"
+```
+
 #### 4.3 由 Initializer Agent 直接在终端自动执行标签初始化、精确暂存、验绿合入与分支/Tag 双 Ruleset 锁仓
 
-**Initializer Agent 必须亲自调用 Bash 工具依次跑完以下自动化交付脚本**（仅当 `governance-and-verify` 门禁真实跑绿时才允许合入主干）：
+**Initializer Agent 必须亲自调用 Bash 工具依次跑完以下自动化交付脚本**（仅当 `governance-and-verify` 与 `tiered-verify` 双门禁均在当前 `HEAD` 真实跑绿时才允许合入主干）：
 
 ```bash
 # 1. 本地双核心引擎语法与字面量配置冒烟校验
@@ -17624,7 +18435,7 @@ bash -n scripts/local-peer-review.sh
 bash -n scripts/release-preflight.sh
 scripts/local-peer-review.sh status
 
-# 2. 先在本地精确暂存并提交生成的 22 个治理与发版文件（绝不粗暴 git add docs/ 误吞未跟踪草稿，亦不因 gh 未登录阻塞本地建制闭环）
+# 2. 先在本地精确暂存并提交生成的 23 个治理与发版文件（绝不粗暴 git add docs/ 误吞未跟踪草稿，亦不因 gh 未登录阻塞本地建制闭环）
 git add -f .worktreeinclude .gitignore orca.yaml \
   scripts/local-peer-review.sh scripts/release-preflight.sh \
   AGENTS.md CLAUDE.md REVIEW.md \
@@ -17635,7 +18446,8 @@ git add -f .worktreeinclude .gitignore orca.yaml \
   docs/agent-playbooks/03-large-refactoring.md \
   docs/agent-playbooks/04-pr-governance-and-rework.md \
   docs/agent-playbooks/05-release-and-versioning.md \
-  .github/PULL_REQUEST_TEMPLATE.md .github/release.yml .github/CODEOWNERS .github/workflows/agent-pr-gate.yml
+  .github/PULL_REQUEST_TEMPLATE.md .github/release.yml .github/CODEOWNERS \
+  .github/workflows/agent-pr-gate.yml .github/workflows/agent-pr-verify.yml
 [[ -f docs/solutions/.gitkeep ]] && git add -f docs/solutions/.gitkeep
 [[ -f docs/PROJECT_CONTEXT.md ]] && git add docs/PROJECT_CONTEXT.md
 [[ -f .contract-paths ]] && git add .contract-paths
@@ -17649,7 +18461,7 @@ git diff --cached --quiet || git commit -m "chore: bootstrap v2.4 orca fleet rol
 
 # 3. 远端 GitHub 标签、基建 PR 验绿合入与双 Ruleset 锁仓（严格遵守零登录介入边界：未登录 gh 时绝不调用 gh auth login）
 if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
-  echo "[本地建制已完成] 22 项治理与发版基建已提交至本地分支 ${HARNESS_BRANCH}。"
+  echo "[本地建制已完成] 23 项治理与发版基建已提交至本地分支 ${HARNESS_BRANCH}。"
   echo "提示: 检测到 gh CLI 尚未登录（遵循零登录介入原则，未自动触发登录）。请您自行完成 gh auth login（并按需执行 gh extension install github/gh-stack）后，重跑本阶段脚本即可完成远端标签创建、PR 验绿合入与双 Ruleset 锁仓。"
   exit 0
 fi
@@ -17665,6 +18477,7 @@ for item in \
   "mechanical-codemod|0052cc|AST或Codemod纯机械批量替换" \
   "contract-spine|b60205|跨模块脊柱契约或共享Schema/IPC变更（强制六维深审与人工拍板）" \
   "breaking-change|e11d21|不兼容的破坏性契约或架构变更" \
+  "full-ci|d93f0b|强制本PR升级执行重型CI全量验证" \
   "release-train|0e8a16|发版硬化与主干回流专用通道" \
   "skip-release-notes|cfd3d7|发版回流或基建PR免入ReleaseNotes" \
   "escalate:human|d93f0b|熔断或回流冲突需人工裁决"; do
@@ -17673,6 +18486,7 @@ for item in \
 done
 
 git push -u origin "$HARNESS_BRANCH"
+EXPECTED_HEAD_SHA="$(git rev-parse HEAD)"
 EXISTING_PR="$(gh pr list --head "$HARNESS_BRANCH" --state open --json url -q '.[0].url' 2>/dev/null || true)"
 if [[ -n "$EXISTING_PR" ]]; then
   PR_URL="$EXISTING_PR"
@@ -17680,45 +18494,53 @@ if [[ -n "$EXISTING_PR" ]]; then
 else
   PR_URL="$(gh pr create \
     --title "chore: bootstrap v2.4 orca fleet stack and verified release harness" \
-    --body "Initialize Orca workspace isolation, lossless AGENTS.md governance, /ship-stack and /ship-release built-in skills, 4D real-env release verification, and PR/Tag gates." \
+    --body "Initialize Orca workspace isolation, lossless AGENTS.md governance, /ship-stack and /ship-release built-in skills, 4D real-env release verification, and tiered PR/Tag gates." \
     --label "allow-governance-edit" \
     --label "skip-release-notes")"
 fi
-echo "基建 PR 就绪: $PR_URL"
+echo "基建 PR 就绪: $PR_URL (HEAD=${EXPECTED_HEAD_SHA})"
 
-# 仅定向轮询 statusCheckRollup 中 governance-and-verify（优先等待任何 QUEUED/IN_PROGRESS 运行完成）
+# 严格绑定 EXPECTED_HEAD_SHA 定向轮询 governance-and-verify 与 tiered-verify 双必过检查
 GATE_CONCL="MISSING"
 POLL_INTERVAL="${GATE_POLL_INTERVAL:-5}"
 sleep "${GATE_INITIAL_DELAY:-3}"
-for attempt in $(seq 1 36); do
-  ROLLUP_LINE="$(gh pr view "$PR_URL" --json statusCheckRollup -q '
-    [.statusCheckRollup[]? | select(.name=="governance-and-verify")] as $runs
-    | if ($runs | length) == 0 then "WAIT|UNREGISTERED"
-      elif any($runs[]; .status != "COMPLETED") then
-        ("WAIT|" + ([ $runs[] | select(.status != "COMPLETED") | .status ][0] // "IN_PROGRESS"))
-      else
-        ($runs | sort_by(.completedAt // "", .startedAt // "") | last) as $r
-        | if $r.conclusion == "CANCELLED" then "WAIT|CANCELLED_SUPERSEDED"
-          else ("DONE|" + ($r.conclusion // "UNKNOWN"))
-          end
-      end
-  ' 2>/dev/null || echo "WAIT|API_RETRY")"
-  STATE_TAG="${ROLLUP_LINE%%|*}"
-  STATE_VAL="${ROLLUP_LINE#*|}"
-  if [[ "$STATE_TAG" == "DONE" ]]; then
-    GATE_CONCL="$STATE_VAL"
+for attempt in $(seq 1 60); do
+  ROLLUP_LINE="$(gh pr view "$PR_URL" --json headRefOid,statusCheckRollup -q '
+    def latest($n):
+      [.statusCheckRollup[]? | select(.name == $n)] as $runs
+      | if ($runs | length) == 0 then "WAIT:UNREGISTERED"
+        elif any($runs[]; .status != "COMPLETED") then "WAIT:IN_PROGRESS"
+        else
+          ($runs | sort_by(.completedAt // "", .startedAt // "") | last) as $r
+          | if $r.conclusion == "CANCELLED" then "WAIT:CANCELLED_SUPERSEDED"
+            else ("DONE:" + ($r.conclusion // "UNKNOWN"))
+            end
+        end;
+    (.headRefOid // "") + "|" + latest("governance-and-verify") + "|" + latest("tiered-verify")
+  ' 2>/dev/null || echo "API_RETRY|WAIT:API_RETRY|WAIT:API_RETRY")"
+  IFS='|' read -r PR_HEAD_OID G_ST V_ST <<< "$ROLLUP_LINE"
+  if [[ "$PR_HEAD_OID" != "API_RETRY" && "$PR_HEAD_OID" != "$EXPECTED_HEAD_SHA" ]]; then
+    GATE_CONCL="HEAD_MISMATCH(${PR_HEAD_OID})"
     break
   fi
-  printf '[%02d/36] 等待 governance-and-verify 完成 (当前状态: %s)...\n' "$attempt" "$STATE_VAL"
+  if [[ "$G_ST" == DONE:* && "$V_ST" == DONE:* ]]; then
+    if [[ "$G_ST" == "DONE:SUCCESS" && "$V_ST" == "DONE:SUCCESS" ]]; then
+      GATE_CONCL="SUCCESS"
+    else
+      GATE_CONCL="gate=${G_ST#DONE:},verify=${V_ST#DONE:}"
+    fi
+    break
+  fi
+  printf '[%02d/60] 等待双门禁完成 (gate=%s, verify=%s)...\n' "$attempt" "$G_ST" "$V_ST"
   sleep "$POLL_INTERVAL"
 done
 if [[ "$GATE_CONCL" != "SUCCESS" ]]; then
-  echo "ERROR: 基建 PR 的 governance-and-verify 检查未通过 (状态: ${GATE_CONCL})！请先检查并修复 Gate 5 测试命令后再合入主干。" >&2
+  echo "ERROR: 基建 PR 的双门禁检查未通过 (状态: ${GATE_CONCL})！请先检查并修复验证命令后再合入主干。" >&2
   exit 1
 fi
 
 TRUNK="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || echo main)"
-if gh pr merge "$PR_URL" --squash; then
+if gh pr merge "$PR_URL" --squash --match-head-commit "$EXPECTED_HEAD_SHA"; then
   git push origin --delete "$HARNESS_BRANCH" >/dev/null 2>&1 || true
   WT_PORCELAIN="$(git worktree list --porcelain 2>/dev/null || true)"
   if ! grep -Fq "branch refs/heads/${TRUNK}" <<< "$WT_PORCELAIN"; then
@@ -17729,7 +18551,7 @@ else
   echo "提示: 当前仓库已有分支保护审批要求，请人工在浏览器批准合并基建 PR ($PR_URL) 后在主目录执行 git checkout $TRUNK && git pull --ff-only。"
 fi
 
-# 4. 自动配置 Solo 主干 Branch Ruleset 与正式版本 v* Tag 防篡改 Ruleset
+# 4. 自动配置 Solo 主干 Branch Ruleset（要求 governance-and-verify + tiered-verify 双检查）与正式版本 v* Tag 防篡改 Ruleset，并回读确认生效状态
 REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 gh api -X PATCH "repos/${REPO_NWO}" -F delete_branch_on_merge=true >/dev/null || true
 
@@ -17737,7 +18559,7 @@ RULESET_NAME="main-solo-orca-rolling-stack-protection"
 EXISTING_ID="$(gh api "repos/${REPO_NWO}/rulesets" --jq ".[] | select(.name==\"${RULESET_NAME}\") | .id" 2>/dev/null | head -n1 || true)"
 if [[ -n "$EXISTING_ID" ]]; then API_METHOD="PUT"; API_PATH="repos/${REPO_NWO}/rulesets/${EXISTING_ID}"; else API_METHOD="POST"; API_PATH="repos/${REPO_NWO}/rulesets"; fi
 
-gh api -X "$API_METHOD" "$API_PATH" --input - <<'JSON' || echo "提示: GitHub Free 私有仓不支持远端 Rulesets (HTTP 403)，直接依靠仓库内 agent-pr-gate.yml 与 ce-babysit-pr 即可闭环。"
+gh api -X "$API_METHOD" "$API_PATH" --input - <<'JSON' || echo "提示: GitHub Free 私有仓不支持远端 Rulesets (HTTP 403)，仓库将继续保持 Expanded 模式（agent-pr-gate.yml 保留 Gate 5）以确保零降级。"
 {
   "name": "main-solo-orca-rolling-stack-protection",
   "target": "branch",
@@ -17760,12 +18582,26 @@ gh api -X "$API_METHOD" "$API_PATH" --input - <<'JSON' || echo "提示: GitHub F
       "type": "required_status_checks",
       "parameters": {
         "strict_required_status_checks_policy": true,
-        "required_status_checks": [{ "context": "governance-and-verify" }]
+        "required_status_checks": [
+          { "context": "governance-and-verify" },
+          { "context": "tiered-verify" }
+        ]
       }
     }
   ]
 }
 JSON
+
+# 回读验证远端双检查 Ruleset 是否已真实处于 active 状态（决定是否可安全执行 --contract-gate5 剥离旧 Gate 5）
+VERIFIED_ID="$(gh api "repos/${REPO_NWO}/rulesets" --jq ".[] | select(.name==\"${RULESET_NAME}\" and .enforcement==\"active\") | .id" 2>/dev/null | head -n1 || true)"
+if [[ -n "$VERIFIED_ID" ]]; then
+  ENFORCED_CTXS="$(gh api "repos/${REPO_NWO}/rulesets/${VERIFIED_ID}" --jq '[.rules[]? | select(.type=="required_status_checks") | .parameters.required_status_checks[]?.context] | sort | join(",")' 2>/dev/null || true)"
+  if [[ "$ENFORCED_CTXS" == *"governance-and-verify"* && "$ENFORCED_CTXS" == *"tiered-verify"* ]]; then
+    echo "[DualEnforced 已回读确认] Ruleset #${VERIFIED_ID} 已强制要求 governance-and-verify + tiered-verify；现可安全运行 yh-wf.py apply --contract-gate5 剥离旧 Gate 5。"
+  else
+    echo "提示: 回读 Ruleset #${VERIFIED_ID} 未确认双检查 (${ENFORCED_CTXS})，保持 Expanded 模式。"
+  fi
+fi
 
 TAG_RULESET_NAME="v-semver-release-tag-protection"
 EXISTING_TAG_ID="$(gh api "repos/${REPO_NWO}/rulesets" --jq ".[] | select(.name==\"${TAG_RULESET_NAME}\") | .id" 2>/dev/null | head -n1 || true)"
@@ -17798,7 +18634,7 @@ JSON
 > `/yh-workflow-bootstrap --flavor orca 初始化当前项目`
 > （或：`读取 <yh-project-workflow路径>/ORCA_FLEET_GOVERNANCE_PLAYBOOK.md 初始化当前项目`）
 
-看一眼 15 行体检单（含原项目 `AGENTS.md`/`CLAUDE.md` 无损抽离方案及发版打包命令识别），回复 **`确认`**，Agent 即自动办妥双核心引擎、`/ship-stack` 与 `/ship-release` 双技能、10 个标签、基建 PR 验绿合入主干及分支/Tag 双 Ruleset 全套动作。
+看一眼 15 行体检单（含原项目 `AGENTS.md`/`CLAUDE.md` 无损抽离方案及发版打包命令识别），回复 **`确认`**，Agent 即自动办妥双核心引擎、`/ship-stack` 与 `/ship-release` 双技能、11 个标签、基建 PR 验绿合入主干及分支/Tag 双 Ruleset 全套动作。
 
 ### 2. 日常并行功能开发（一句话 `/ship-stack`）
 1. 在 Orca 左上角点击 **`New Workspace`**（长耗时多栈任务可勾选 **SSH Remote Host** 跑在远程 Linux 开发机，合上笔记本后台照常运行）。
