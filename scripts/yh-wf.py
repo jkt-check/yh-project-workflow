@@ -9,6 +9,7 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 import argparse
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -5173,7 +5174,7 @@ def _split_trailing_non_step_tail(step_txt: str) -> Tuple[str, str]:
     return step_txt, ""
 
 
-def _split_gate5_tail_parts_checked(wf_text: str) -> Tuple[Optional[Tuple[str, str, str]], bool]:
+def _split_gate5_tail_parts_checked(wf_text: str, *, include_gate4c: bool = False) -> Tuple[Optional[Tuple[str, str, str]], bool]:
     lines = wf_text.splitlines(True)
     step_starts: List[int] = []
     n = len(lines)
@@ -5209,9 +5210,10 @@ def _split_gate5_tail_parts_checked(wf_text: str) -> Tuple[Optional[Tuple[str, s
         end_line = step_starts[idx_s + 1] if idx_s + 1 < len(step_starts) else n
         parts.append("".join(lines[st_line:end_line]))
 
+    gov_pat = r"^Gate (?:0|1|2|3|4|4b|4c)\b" if include_gate4c else r"^Gate (?:0|1|2|3|4|4b)\b"
     last_gov_idx = -1
     for idx, part in enumerate(parts):
-        gov_st = _step_gate_name_status(part, r"^Gate (?:0|1|2|3|4|4b|4c)\b")
+        gov_st = _step_gate_name_status(part, gov_pat)
         if gov_st is None:
             return None, True
         if gov_st:
@@ -5347,23 +5349,31 @@ def install_cancellation_handlers() -> None:
 
 def github_api_get_json(
     url: str, token: str, *, opener: Optional[Callable[..., object]] = None, sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic, max_attempts: int = 3, total_budget: float = 35.0, per_req_timeout: float = 10.0,
+    clock_fn: Callable[[], float] = time.monotonic, max_attempts: int = 3, total_budget: float = 35.0,
+    connect_timeout: float = 5.0, per_req_timeout: float = 10.0, deadline: Optional[float] = None,
 ) -> Tuple[str, Optional[dict], dict]:
     if not isinstance(token, str) or not token.strip():
         return "AUTH_FORBIDDEN", None, {"status": 0, "reason": "missing_token"}
-    fetch, t0, last_code, last_meta = (opener or urllib.request.urlopen), clock_fn(), "TRANSIENT_ERROR", {"status": 0}
+    fetch = opener or urllib.request.urlopen
+    op_deadline = deadline if deadline is not None else (clock_fn() + total_budget)
+    last_code, last_meta = "TRANSIENT_ERROR", {"status": 0}
     for attempt in range(1, max_attempts + 1):
-        rem = total_budget - (clock_fn() - t0)
+        req_t0 = clock_fn()
+        rem = op_deadline - req_t0
         if rem <= 0:
             return last_code, None, last_meta
+        req_deadline = min(req_t0 + per_req_timeout, op_deadline)
         req = urllib.request.Request(url, headers={
             "Authorization": f"Bearer {token.strip()}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "yh-project-workflow",
         })
         try:
-            with fetch(req, timeout=min(per_req_timeout, rem)) as resp:  # type: ignore[operator]
-                data = json.loads(resp.read().decode("utf-8", errors="strict"))
-                return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
+            with fetch(req, timeout=min(connect_timeout, req_deadline - req_t0)) as resp:  # type: ignore[operator]
+                raw_body = resp.read()
+            if clock_fn() > req_deadline or clock_fn() > op_deadline:
+                raise TimeoutError("request or operation deadline exceeded")
+            data = json.loads(raw_body.decode("utf-8", errors="strict"))
+            return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
         except (UnicodeDecodeError, json.JSONDecodeError):
             return "MALFORMED_RESPONSE", None, {"status": 200}
         except urllib.error.HTTPError as exc:
@@ -5377,9 +5387,9 @@ def github_api_get_json(
             last_code, last_meta = ("RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"), {"status": st}
             raw_ra = hdrs.get("retry-after", "")
             wait_s = float(raw_ra) if (is_rl and raw_ra.isdigit()) else float(2 * attempt)
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError):
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError):
             last_code, last_meta, wait_s = "TRANSIENT_ERROR", {"status": 0}, float(2 * attempt)
-        if attempt >= max_attempts or wait_s < 0 or wait_s >= (total_budget - (clock_fn() - t0)):
+        if attempt >= max_attempts or wait_s < 0 or wait_s >= (op_deadline - clock_fn()):
             return last_code, None, last_meta
         if wait_s > 0:
             sleep_fn(wait_s)
@@ -5390,12 +5400,15 @@ def resolve_live_pr_metadata(api_base: str, repo: str, pr_number: int, expected_
     code, data, _ = github_api_get_json(f"{api_base.rstrip('/')}/repos/{repo}/pulls/{pr_number}", token, **http_kw)  # type: ignore[arg-type]
     if code != "OK_DATA" or not isinstance(data, dict):
         return ("TRANSIENT_ERROR" if code == "NOT_FOUND" else code), None
-    head, base, draft, labels = data.get("head"), data.get("base"), data.get("draft"), data.get("labels")
+    if not {"head", "base", "draft", "labels"} <= set(data.keys()):
+        return "MALFORMED_RESPONSE", None
+    head, base, draft, labels = data["head"], data["base"], data["draft"], data["labels"]
     if (
-        not isinstance(head, dict) or not isinstance(head.get("sha"), str) or not _HEX40_RE.match(head["sha"])
-        or not isinstance(base, dict) or not isinstance(base.get("ref"), str) or not base["ref"].strip()
-        or not isinstance(base.get("sha"), str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
-        or not isinstance(labels, list) or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) or not x["name"].strip() for x in labels)
+        not isinstance(head, dict) or "sha" not in head or not isinstance(head["sha"], str) or not _HEX40_RE.match(head["sha"])
+        or not isinstance(base, dict) or "ref" not in base or "sha" not in base
+        or not isinstance(base["ref"], str) or not base["ref"].strip()
+        or not isinstance(base["sha"], str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
+        or not isinstance(labels, list) or any(not isinstance(x, dict) or "name" not in x or not isinstance(x["name"], str) or not x["name"].strip() for x in labels)
     ):
         return "MALFORMED_RESPONSE", None
     meta = {"pr": int(pr_number), "head_sha": head["sha"], "base_ref": base["ref"], "base_sha": base["sha"], "draft": draft, "labels": [x["name"] for x in labels]}
@@ -5433,18 +5446,30 @@ def verify_tested_tree_identity(
 
 
 def _fetch_paginated_github_items(url_base: str, item_key: str, token: str, **http_kw: object) -> Tuple[str, List[dict], bool]:
+    clock_fn = http_kw.get("clock_fn", time.monotonic)
+    total_budget = float(http_kw.get("total_budget", 35.0))  # type: ignore[arg-type]
+    op_deadline = http_kw.get("deadline")
+    if op_deadline is None:
+        op_deadline = clock_fn() + total_budget  # type: ignore[operator]
+    page_kw = {**http_kw, "deadline": op_deadline}
     items: List[dict] = []
     truncated = False
     for page in range(1, 4):
         sep = "&" if "?" in url_base else "?"
-        code, data, _ = github_api_get_json(f"{url_base}{sep}per_page=100&page={page}", token, **http_kw)  # type: ignore[arg-type]
+        code, data, _ = github_api_get_json(f"{url_base}{sep}per_page=100&page={page}", token, **page_kw)  # type: ignore[arg-type]
         if code != "OK_DATA" or not isinstance(data, dict):
             return code, [], False
-        tc, arr = data.get("total_count"), data.get(item_key)
+        if "total_count" not in data or item_key not in data:
+            return "MALFORMED_RESPONSE", [], False
+        tc, arr = data["total_count"], data[item_key]
         if type(tc) is not int or tc < 0 or not isinstance(arr, list) or any(not isinstance(x, dict) for x in arr):
             return "MALFORMED_RESPONSE", [], False
+        if not arr:
+            if len(items) < tc:
+                return "MALFORMED_RESPONSE", [], False
+            break
         items.extend(arr)
-        if len(items) >= tc or not arr:
+        if len(items) >= tc:
             break
         truncated = page == 3 and len(items) < tc
     return "OK_DATA", items, truncated
@@ -5459,58 +5484,92 @@ def evaluate_gate4c_runs(
     if required_tier == "skip":
         return "Satisfied", "skip", None
     base_url = api_base.rstrip("/")
+    clock_fn = http_kw.get("clock_fn", time.monotonic)
+    sleep_fn = http_kw.get("sleep_fn", time.sleep)
+    total_budget = float(http_kw.get("total_budget", 35.0))  # type: ignore[arg-type]
     r_code, raw_runs, runs_trunc = _fetch_paginated_github_items(
         f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, **http_kw
     )
     if r_code != "OK_DATA":
         return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
     cands: List[dict] = []
+    req_run_keys = {"id", "run_attempt", "path", "status", "conclusion", "head_sha"}
     for r in raw_runs:
         if (
-            type(r.get("id")) is not int or type(r.get("run_attempt")) is not int or r["run_attempt"] < 1
-            or not isinstance(r.get("path"), str) or not isinstance(r.get("status"), str)
-            or (r.get("conclusion") is not None and not isinstance(r.get("conclusion"), str)) or not isinstance(r.get("head_sha"), str)
+            not req_run_keys <= set(r.keys())
+            or type(r["id"]) is not int or type(r["run_attempt"]) is not int or r["run_attempt"] < 1
+            or not isinstance(r["path"], str) or not isinstance(r["status"], str) or not r["status"]
+            or (r["conclusion"] is not None and not isinstance(r["conclusion"], str)) or not isinstance(r["head_sha"], str)
         ):
             return "MALFORMED_RESPONSE", "invalid_run_schema", None
         if r["path"] == expected_wf and r["head_sha"] == live_meta["head_sha"]:
             cands.append(r)
     cands.sort(key=lambda x: x["id"], reverse=True)
-    sleep_fn = http_kw.get("sleep_fn", time.sleep)
-    inspected = 0
-    for r in cands:
-        prs = r.get("pull_requests")
-        nums = [p.get("number") for p in prs if isinstance(p, dict) and type(p.get("number")) is int] if isinstance(prs, list) else []
-        if nums and pr_number not in nums:
-            continue
-        if inspected >= 10:
-            break
-        inspected += 1
+    req_job_keys = {"name", "status", "conclusion", "steps"}
+    req_step_keys = {"name", "status", "conclusion"}
+    for r in cands[:10]:
         j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
-        j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **http_kw)
+        jobs_deadline = http_kw.get("deadline")
+        if jobs_deadline is None:
+            jobs_deadline = clock_fn() + total_budget  # type: ignore[operator]
+        jobs_kw = {**http_kw, "deadline": jobs_deadline}
+        j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **jobs_kw)
         if j_code == "NOT_FOUND" and r["status"] != "completed":
-            sleep_fn(2.0)  # type: ignore[operator]
-            j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **http_kw)
+            if jobs_deadline - clock_fn() > 2.0:  # type: ignore[operator]
+                sleep_fn(2.0)  # type: ignore[operator]
+                j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **jobs_kw)
         if j_code != "OK_DATA":
             return ("ATTEMPT_JOBS_MISSING" if j_code == "NOT_FOUND" else j_code), "attempt_jobs_error", r
-        tv = next((j for j in jobs if j.get("name") == "tiered-verify"), None)
-        if tv is None:
-            return ("PAGINATION_TRUNCATED", "jobs_truncated", r) if j_trunc else (("ATTEMPT_JOBS_MISSING" if r["status"] == "completed" else "Pending"), "missing_tiered_verify_job", r)
-        steps = tv.get("steps")
-        if not isinstance(steps, list) or any(
-            not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("status"), str)
-            or (s.get("conclusion") is not None and not isinstance(s.get("conclusion"), str)) for s in steps
-        ):
-            return "MALFORMED_RESPONSE", "invalid_steps_schema", r
+        if j_trunc:
+            return "PAGINATION_TRUNCATED", "jobs_truncated", r
+        for j in jobs:
+            if (
+                not req_job_keys <= set(j.keys())
+                or not isinstance(j["name"], str) or not isinstance(j["status"], str) or not j["status"]
+                or (j["conclusion"] is not None and not isinstance(j["conclusion"], str)) or not isinstance(j["steps"], list)
+            ):
+                return "MALFORMED_RESPONSE", "invalid_job_schema", r
+            for s in j["steps"]:
+                if (
+                    not isinstance(s, dict) or not req_step_keys <= set(s.keys())
+                    or not isinstance(s["name"], str) or not isinstance(s["status"], str) or not s["status"]
+                    or (s["conclusion"] is not None and not isinstance(s["conclusion"], str))
+                ):
+                    return "MALFORMED_RESPONSE", "invalid_steps_schema", r
+        tv_jobs = [j for j in jobs if j["name"] == "tiered-verify"]
+        if len(tv_jobs) > 1:
+            return "MALFORMED_RESPONSE", "duplicate_tiered_verify_job", r
+        if not tv_jobs:
+            return ("ATTEMPT_JOBS_MISSING" if r["status"] == "completed" else "Pending"), "missing_tiered_verify_job", r
+        tv = tv_jobs[0]
+        steps = tv["steps"]
         att_hits = [(s, parse_verify_attestation_step(s["name"])) for s in steps if s["name"].startswith("Verify Attestation [")]
-        if not (nums and pr_number in nums) and len(att_hits) == 1 and att_hits[0][1] is not None and att_hits[0][1]["pr"] != str(pr_number):
-            continue
+        # [B3] Exclude candidate run ONLY on completed+successful+identity-bound attestation explicitly proving a different PR!
+        if len(att_hits) == 1 and att_hits[0][0]["status"] == "completed" and att_hits[0][0]["conclusion"] == "success" and att_hits[0][1] is not None:
+            cand_att = att_hits[0][1]
+            if (
+                cand_att["repo"] == repo and cand_att["head"] == live_meta["head_sha"] and cand_att["wf"] == expected_wf
+                and cand_att["run"] == str(r["id"]) and cand_att["attempt"] == str(r["run_attempt"]) and cand_att["pr"] != str(pr_number)
+            ):
+                continue
+        if any(s["name"].startswith("Tier: ") and s["name"] not in TIER_STEP_NAMES.values() for s in steps):
+            return "Failed", "unknown_tier_step", r
+        if tv["conclusion"] is not None and tv["conclusion"] != "success":
+            return "Failed", f"job_conclusion_{tv['conclusion']}", r
+        if any(s["conclusion"] in ("failure", "cancelled", "timed_out", "action_required") for s in steps):
+            return "Failed", "step_failed_or_cancelled", r
         if r["status"] == "completed":
-            if r["conclusion"] != "success" or len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
-                return "Failed", f"completed_bad_conclusion_or_attestation:{r['conclusion']}", r
-        elif not att_hits or att_hits[0][0]["status"] != "completed":
-            return "Pending", "awaiting_attestation", r
-        elif len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
-            return "Failed", "attestation_step_failed", r
+            if r["conclusion"] != "success" or tv["status"] != "completed" or tv["conclusion"] != "success":
+                return "Failed", f"completed_bad_conclusion:{r['conclusion']}", r
+            if len(att_hits) != 1 or att_hits[0][0]["status"] != "completed" or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                return "Failed", "completed_missing_or_bad_attestation", r
+        elif r["status"] != "in_progress":
+            return "Pending", f"run_{r['status']}", r
+        else:
+            if not att_hits or att_hits[0][0]["status"] != "completed":
+                return "Pending", "awaiting_attestation", r
+            if len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                return "Failed", "attestation_step_failed", r
         att = att_hits[0][1]
         if any(att[k] != v for k, v in (("repo", repo), ("pr", str(pr_number)), ("head", live_meta["head_sha"]), ("wf", expected_wf), ("run", str(r["id"])), ("attempt", str(r["run_attempt"])))):
             return "Failed", "attestation_identity_mismatch", r
@@ -5519,42 +5578,57 @@ def evaluate_gate4c_runs(
             return "Insufficient", f"tier={att['tier']}<{required_tier}_or_tree_mismatch", r
         exp_step = TIER_STEP_NAMES[att["tier"]]
         other_active = any(s["name"] in TIER_STEP_NAMES.values() and s["name"] != exp_step and (s["status"] == "in_progress" or s["conclusion"] == "success") for s in steps)
-        t_step = next((s for s in steps if s["name"] == exp_step), None)
-        if other_active or t_step is None:
-            return "Failed", "tier_step_inconsistent", r
+        matching_steps = [s for s in steps if s["name"] == exp_step]
+        if other_active or len(matching_steps) != 1:
+            return "Failed", "tier_step_duplicate_or_inconsistent", r
+        t_step = matching_steps[0]
         if r["status"] == "completed":
-            return ("Satisfied", f"completed:{att['tier']}", r) if t_step["conclusion"] == "success" else ("Failed", "tier_step_not_success", r)
+            return ("Satisfied", f"completed:{att['tier']}", r) if (t_step["status"] == "completed" and t_step["conclusion"] == "success") else ("Failed", "tier_step_not_success", r)
         if t_step["conclusion"] is not None and t_step["conclusion"] != "success":
             return "Failed", f"tier_step_{t_step['conclusion']}", r
         if t_step["status"] == "queued":
             return "Pending", "attested_setup_in_progress", r
-        if t_step["status"] == "in_progress" or t_step["conclusion"] == "success":
+        if tv["status"] == "in_progress" and t_step["status"] == "in_progress":
             return "Satisfied", f"in_progress:{att['tier']}", r
-        return "Pending", f"tier_step_{t_step['status']}", r
+        return "Pending", f"awaiting_job_completion:{t_step['status']}", r
     return ("PAGINATION_TRUNCATED" if runs_trunc else "Pending"), "no_matching_verify_run", None
 
 
-def _load_yaml_doc_best_effort(txt: str) -> Tuple[bool, Optional[object]]:
-    try:
-        import yaml as _yaml  # type: ignore
+def _normalize_workflow_yaml_root(doc: object) -> object:
+    if isinstance(doc, dict) and True in doc and "on" not in doc:
+        doc["on"] = doc.pop(True)
+    return doc
 
+
+def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None) -> Tuple[bool, Optional[object]]:
+    if force_backend in (None, "pyyaml"):
         try:
-            return True, _yaml.safe_load(txt)
-        except Exception:
-            return False, None
-    except ImportError:
-        pass
-    ruby_bin = shutil.which("ruby")
-    if ruby_bin:
-        try:
-            r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, permitted_classes: [Symbol], aliases: true))"], input=txt, text=True, capture_output=True, timeout=10)
-            return (True, json.loads(r.stdout)) if (r.returncode == 0 and r.stdout.strip()) else (False, None)
-        except Exception:
-            return False, None
+            import yaml as _yaml  # type: ignore
+
+            try:
+                return True, _normalize_workflow_yaml_root(_yaml.safe_load(txt))
+            except Exception:
+                return False, None
+        except ImportError:
+            if force_backend == "pyyaml":
+                return False, None
+    if force_backend in (None, "ruby"):
+        ruby_bin = shutil.which("ruby")
+        if ruby_bin:
+            try:
+                rb_code = (
+                    "doc = YAML.safe_load(STDIN.read, permitted_classes: [Symbol], aliases: true); "
+                    "if doc.is_a?(Hash) && doc.key?(true) && !doc.key?('on'); doc['on'] = doc.delete(true); end; "
+                    "puts JSON.generate(doc)"
+                )
+                r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", rb_code], input=txt, text=True, capture_output=True, timeout=10)
+                return (True, _normalize_workflow_yaml_root(json.loads(r.stdout))) if (r.returncode == 0 and r.stdout.strip()) else (False, None)
+            except Exception:
+                return False, None
     return False, None
 
 
-def audit_legacy_ci_workflows(target_root: pathlib.Path) -> Dict[str, object]:
+def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optional[str] = None) -> Dict[str, object]:
     wf_dir, entries = target_root / ".github" / "workflows", []
     if is_safe_repo_dir(target_root, wf_dir):
         try:
@@ -5568,11 +5642,11 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path) -> Dict[str, object]:
             if not is_safe_repo_file(target_root, wf):
                 continue
             rel = f".github/workflows/{fn}"
-            ok, doc = _load_yaml_doc_best_effort(wf.read_text(encoding="utf-8", errors="replace"))
+            ok, doc = _load_yaml_doc_best_effort(wf.read_text(encoding="utf-8", errors="replace"), force_backend=force_backend)
             if not ok or not isinstance(doc, dict):
                 entries.append({"file": rel, "triggers_pull_request": False, "has_paths_filter": False, "has_cancel_in_progress": False, "parse_status": "error", "risk_flag": "parse_error"})
                 continue
-            on_val = doc.get("on") if "on" in doc else doc.get(True)
+            on_val = doc.get("on")
             trig_pr = (on_val == "pull_request") if isinstance(on_val, str) else (("pull_request" in on_val) if isinstance(on_val, (list, dict)) else False)
             pr_cfg = on_val.get("pull_request") if isinstance(on_val, dict) else None
             has_paths = isinstance(pr_cfg, dict) and bool(pr_cfg.get("paths") or pr_cfg.get("paths-ignore"))
@@ -5608,9 +5682,31 @@ def _collect_yaml_anchors_and_aliases(txt: str) -> Tuple[Set[str], Set[str]]:
         return set(re.findall(r"(?:^|[\s:\[{,])&([A-Za-z0-9_-]+)\b", txt)), set(re.findall(r"(?:^|[\s:\[{,])\*([A-Za-z0-9_-]+)\b", txt))
 
 
-def classify_gate_workflow_buckets(wf_text: str) -> Dict[str, object]:
-    split_res, ambig = _split_gate5_tail_parts_checked(wf_text)
-    res: Dict[str, object] = {"managed_prefix": wf_text, "user_setup": "", "gate5_step": "", "user_post": "", "sibling_jobs": "", "ambiguous": ambig, "migration_safe": False, "migration_block_reason": "", "gate5_parsed": None}
+def _split_step_chunks_raw(steps_txt: str) -> List[str]:
+    if not steps_txt.strip():
+        return []
+    lines = steps_txt.splitlines(True)
+    starts: List[int] = []
+    for i, ln in enumerate(lines):
+        if re.match(r"^      -(?:[ \t]+(?:\?(?:[ \t]|$)|\{|['\"]?(?:name|uses|run|id|if|env|with|working-directory|shell|timeout-minutes|continue-on-error)['\"]?:)|[ \t]*$)", ln.rstrip("\r\n")):
+            si = i
+            while si > 0 and re.match(r"^      #.*$", lines[si - 1].rstrip("\r\n")):
+                si -= 1
+            if starts and si < starts[-1]:
+                si = i
+            starts.append(si)
+    if not starts:
+        return [steps_txt]
+    out: List[str] = []
+    for idx_s, s_i in enumerate(starts):
+        e_i = starts[idx_s + 1] if idx_s + 1 < len(starts) else len(lines)
+        out.append("".join(lines[s_i:e_i]))
+    return out
+
+
+def classify_gate_workflow_buckets(wf_text: str, *, include_gate4c: bool = True) -> Dict[str, object]:
+    split_res, ambig = _split_gate5_tail_parts_checked(wf_text, include_gate4c=include_gate4c)
+    res: Dict[str, object] = {"managed_prefix": wf_text, "user_setup": "", "gate5_step": "", "user_post": "", "sibling_jobs": "", "ambiguous": ambig, "migration_safe": False, "migration_block_reason": "", "gate5_parsed": None, "setup_parsed": [], "post_parsed": []}
     if ambig:
         res["migration_block_reason"] = "unparseable_yaml"
         return res
@@ -5623,15 +5719,27 @@ def classify_gate_workflow_buckets(wf_text: str) -> Dict[str, object]:
     managed_prefix = wf_text[:prefix_end] if prefix_end != -1 else ""
     res.update({"managed_prefix": managed_prefix, "user_setup": pre_s, "gate5_step": g5_s, "user_post": post_steps, "sibling_jobs": sibling_jobs})
     ok, doc = _load_yaml_doc_best_effort(wf_text)
-    g5_map = None
+    g5_idx, all_steps = -1, []
     if ok and isinstance(doc, dict) and isinstance(doc.get("jobs"), dict) and isinstance(doc["jobs"].get("governance-and-verify"), dict):
-        steps = doc["jobs"]["governance-and-verify"].get("steps")
-        if isinstance(steps, list):
-            g5_map = next((s for s in steps if isinstance(s, dict) and isinstance(s.get("name"), str) and re.match(r"^Gate 5\b", s["name"].strip())), None)
-    if g5_map is None:
+        st_list = doc["jobs"]["governance-and-verify"].get("steps")
+        if isinstance(st_list, list):
+            all_steps = st_list
+            for idx_st, s in enumerate(st_list):
+                if isinstance(s, dict) and isinstance(s.get("name"), str) and re.match(r"^Gate 5\b", s["name"].strip()):
+                    g5_idx = idx_st
+                    break
+    if g5_idx == -1:
+        res.update({"ambiguous": True, "migration_block_reason": "unparseable_yaml"})
+        return res
+    g5_map = all_steps[g5_idx]
+    n_setup = len(_split_step_chunks_raw(pre_s))
+    n_post = len(_split_step_chunks_raw(post_steps))
+    if g5_idx < n_setup or g5_idx + 1 + n_post > len(all_steps):
         res.update({"ambiguous": True, "migration_block_reason": "unparseable_yaml"})
         return res
     res["gate5_parsed"] = g5_map
+    res["setup_parsed"] = all_steps[g5_idx - n_setup : g5_idx]
+    res["post_parsed"] = all_steps[g5_idx + 1 : g5_idx + 1 + n_post]
     if "continue-on-error" in g5_map and g5_map["continue-on-error"] is not False:
         res["migration_block_reason"] = "gate5_continue_on_error"
         return res
@@ -5644,9 +5752,143 @@ def classify_gate_workflow_buckets(wf_text: str) -> Dict[str, object]:
     return res
 
 
-def _remap_shas_to_tier_exprs(txt: str, *, for_setup_or_post: bool) -> str:
-    out = txt.replace("steps.shas.outputs.base", "steps.tier.outputs.base").replace("steps.shas.outputs.head", "steps.tier.outputs.head")
-    return re.sub(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", "(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", out) if for_setup_or_post else out
+def _remap_shas_to_tier_exprs(txt: str) -> str:
+    return txt.replace("steps.shas.outputs.base", "steps.tier.outputs.base").replace("steps.shas.outputs.head", "steps.tier.outputs.head")
+
+
+def _unwrap_balanced_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth, q, matched_end = 0, "", -1
+        for i, ch in enumerate(s):
+            if q:
+                if ch == q and (q == "'" or (i == 0 or s[i - 1] != "\\")):
+                    q = ""
+                continue
+            if ch in ("'", '"'):
+                q = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    matched_end = i
+                    break
+        if matched_end == len(s) - 1:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _flatten_top_level_and(expr: str) -> Optional[List[str]]:
+    s = _unwrap_balanced_parens(expr)
+    parts: List[str] = []
+    buf: List[str] = []
+    depth, q, i, n = 0, "", 0, len(s)
+    has_top_or = False
+    while i < n:
+        ch = s[i]
+        if q:
+            buf.append(ch)
+            if ch == q and (q == "'" or (i == 0 or s[i - 1] != "\\")):
+                q = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif depth == 0 and s[i : i + 2] == "||":
+            has_top_or = True
+        elif depth == 0 and s[i : i + 2] == "&&":
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if depth != 0 or q:
+        return None
+    parts.append("".join(buf).strip())
+    if has_top_or:
+        return None if "steps.shas.outputs.run_gate5" in s else [s]
+    if len(parts) == 1:
+        return [s]
+    out: List[str] = []
+    for p in parts:
+        sub = _flatten_top_level_and(p)
+        if sub is None:
+            return None
+        out.extend(sub)
+    return out
+
+
+def _strip_run_gate5_guard_closed_form(raw_expr: str) -> Optional[str]:
+    s = _remap_shas_to_tier_exprs(raw_expr).strip()
+    m_w = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s, flags=re.S)
+    conjuncts = _flatten_top_level_and(m_w.group(1) if m_w else s)
+    if conjuncts is None:
+        return None
+    kept: List[str] = []
+    for p in conjuncts:
+        u = _unwrap_balanced_parens(p)
+        if re.fullmatch(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", u):
+            continue
+        if "steps.shas.outputs.run_gate5" in u:
+            return None
+        if u:
+            kept.append(u)
+    return " && ".join(f"({u})" if ("||" in u and len(kept) > 1) else u for u in kept)
+
+
+def _patch_step_condition_closed_form(
+    step_txt: str, step_map: object, target_fence: str, *, require_fence: bool, rename_to: Optional[str] = None
+) -> Optional[str]:
+    if not isinstance(step_map, dict):
+        return None
+    _, s_body = _split_leading_step_comments(step_txt)
+    if re.match(r"^      -[ \t]+\{", s_body):
+        return None
+    out = _remap_shas_to_tier_exprs(step_txt)
+    if rename_to is not None:
+        out, n_cnt = re.subn(
+            r"^((?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*).*$",
+            lambda m: m.group(1) + json.dumps(rename_to, ensure_ascii=False),
+            out, count=1, flags=re.M,
+        )
+        if n_cnt != 1:
+            return None
+    raw_if = step_map.get("if")
+    if raw_if is None:
+        if not require_fence:
+            return out
+        if re.match(r"^      -[^\n]*:[ \t]*[|>]", s_body):
+            return None
+        return re.sub(r"^(      -[^\n]*\n)", lambda m: m.group(1) + "        if: " + _format_gate5_if_yaml_scalar(target_fence, False) + "\n", out, count=1, flags=re.M)
+    if re.search(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*[|>]", out, flags=re.M):
+        return None
+    if_s = ("true" if raw_if else "false") if isinstance(raw_if, bool) else str(raw_if).strip()
+    if not require_fence and "steps.shas.outputs.run_gate5" not in if_s:
+        return out
+    cleaned = _strip_run_gate5_guard_closed_form(if_s)
+    if cleaned is None:
+        return None
+    fenced = f"({target_fence})" if ("||" in target_fence and cleaned) else target_fence
+    new_if = f"{fenced} && ({cleaned})" if cleaned else target_fence
+    patched, cnt = re.subn(
+        r"^((?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*).*$",
+        lambda m: m.group(1) + _format_gate5_if_yaml_scalar(new_if, False),
+        out, count=1, flags=re.M,
+    )
+    return patched if cnt == 1 else None
 
 
 def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[bool, Dict[str, str], str]:
@@ -5658,27 +5900,31 @@ def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[b
     _, g5_body = _split_leading_step_comments(g5_raw)
     if re.match(r"^      -[ \t]+\{", g5_body):
         return False, {}, "flow_style_gate5_unsupported"
-    heavy_step = re.sub(r"^((?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*).*$", lambda m: m.group(1) + json.dumps(TIER_STEP_NAMES["heavy"], ensure_ascii=False), _remap_shas_to_tier_exprs(g5_raw, for_setup_or_post=False), count=1, flags=re.M)
-    raw_if = g5_map.get("if")
-    if raw_if is None:
-        if re.match(r"^      -[^\n]*:[ \t]*[|>]", g5_body):
-            return False, {}, "unmergeable_gate5_if"
-        heavy_step = re.sub(r"^(      -[^\n]*\n)", r"\1        if: steps.tier.outputs.tier == 'heavy'\n", heavy_step, count=1, flags=re.M)
-    else:
-        if re.search(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*[|>]", heavy_step, flags=re.M):
-            return False, {}, "unmergeable_gate5_if"
-        if_s = ("true" if raw_if else "false") if isinstance(raw_if, bool) else str(raw_if).strip()
-        m_w = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", if_s, flags=re.S)
-        if_s = m_w.group(1).strip() if m_w else if_s
-        stripped = re.sub(r"\s*&&\s*\(?steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]\)?$", "", re.sub(r"^\(?steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]\)?\s*(?:&&\s*)?", "", if_s).strip()).strip()
-        if "steps.shas.outputs.run_gate5" in stripped:
-            return False, {}, "unmergeable_gate5_if"
-        new_if = f"steps.tier.outputs.tier == 'heavy' && ({stripped})" if stripped else "steps.tier.outputs.tier == 'heavy'"
-        heavy_step, cnt = re.subn(r"^((?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*).*$", lambda m: m.group(1) + _format_gate5_if_yaml_scalar(new_if, False), heavy_step, count=1, flags=re.M)
-        if cnt != 1:
-            return False, {}, "unmergeable_gate5_if"
-    mig_setup = _remap_shas_to_tier_exprs(str(buckets.get("user_setup") or ""), for_setup_or_post=True)
-    mig_post = _remap_shas_to_tier_exprs(str(buckets.get("user_post") or ""), for_setup_or_post=True)
+    heavy_step = _patch_step_condition_closed_form(g5_raw, g5_map, "steps.tier.outputs.tier == 'heavy'", require_fence=True, rename_to=TIER_STEP_NAMES["heavy"])
+    if heavy_step is None:
+        return False, {}, "unmergeable_gate5_if"
+    setup_fence = "steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy'"
+    setup_chunks = _split_step_chunks_raw(str(buckets.get("user_setup") or ""))
+    setup_parsed = buckets.get("setup_parsed") if isinstance(buckets.get("setup_parsed"), list) else []
+    if len(setup_chunks) != len(setup_parsed):
+        return False, {}, "unparseable_setup_steps"
+    mig_setup_parts: List[str] = []
+    for ch, mp in zip(setup_chunks, setup_parsed):
+        ps = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=True)
+        if ps is None:
+            return False, {}, "unmergeable_setup_if"
+        mig_setup_parts.append(ps)
+    post_chunks = _split_step_chunks_raw(str(buckets.get("user_post") or ""))
+    post_parsed = buckets.get("post_parsed") if isinstance(buckets.get("post_parsed"), list) else []
+    if len(post_chunks) != len(post_parsed):
+        return False, {}, "unparseable_post_steps"
+    mig_post_parts: List[str] = []
+    for ch, mp in zip(post_chunks, post_parsed):
+        pp = _patch_step_condition_closed_form(ch, mp, setup_fence, require_fence=False)
+        if pp is None:
+            return False, {}, "unmergeable_post_if"
+        mig_post_parts.append(pp)
+    mig_setup, mig_post = "".join(mig_setup_parts), "".join(mig_post_parts)
     ok_post, _ = _load_yaml_doc_best_effort("steps:\n" + mig_setup + heavy_step + mig_post)
     if not ok_post:
         return False, {}, "post_migration_yaml_invalid"
