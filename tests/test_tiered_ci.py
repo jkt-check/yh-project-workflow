@@ -1449,6 +1449,29 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                 # Explicitly disabled in settings.json -> MUST evaluate False!
                 settings_json.write_text(json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": False}}), encoding="utf-8")
                 self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B2] Disabled Claude plugin must not be detected as active!")
+                # [Q1] Corrupt JSON, non-dict JSON, wrong-type enabledPlugins, or non-boolean value MUST fail closed and NEVER delete .claude/commands!
+                for bad_label, bad_payload in (
+                    ("corrupt_json", "{invalid-json"),
+                    ("non_dict_root", '["not-a-dict"]'),
+                    ("wrong_enabled_type", json.dumps({"enabledPlugins": ["yh-project-workflow@yh-mkt"]})),
+                    ("non_true_entry_val", json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": "false"}})),
+                ):
+                    settings_json.write_text(bad_payload, encoding="utf-8")
+                    self.assertFalse(
+                        YH.detect_host_plugins()["yh_project_workflow_claude"],
+                        f"[Q1] Malformed settings.json ({bad_label}) must fail closed for Claude plugin detection!",
+                    )
+                    # Temporarily remove Antigravity plugin to verify --skills-mode plugin refuses deletion cleanly
+                    agy_root_tmp = fake_home / ".gemini"
+                    agy_backup_tmp = td_p / f"gemini-bak-{bad_label}"
+                    agy_root_tmp.rename(agy_backup_tmp)
+                    try:
+                        with self.assertRaises(ValueError, msg=f"[Q1] Malformed settings.json ({bad_label}) allowed --skills-mode plugin!"):
+                            YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin", "--dry-run"]))
+                        self.assertEqual(cl_stack.read_bytes(), custom_cl_bytes, f"[Q1] {bad_label} mutated .claude/commands/ship-stack.md!")
+                        self.assertTrue(cl_rel.is_file(), f"[Q1] {bad_label} deleted .claude/commands/ship-release.md!")
+                    finally:
+                        agy_backup_tmp.rename(agy_root_tmp)
                 # Enable in settings.json -> active!
                 settings_json.write_text(json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": True}}), encoding="utf-8")
                 self.assertTrue(YH.detect_host_plugins()["yh_project_workflow_claude"])

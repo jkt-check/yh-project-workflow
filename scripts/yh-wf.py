@@ -6841,13 +6841,19 @@ def _detect_claude_installed_yh_plugin(
 
     enabled_map: Dict[str, object] = {}
     settings_json = home / ".claude" / "settings.json"
-    if settings_json.is_file():
+    if settings_json.exists() or settings_json.is_symlink():
+        if not settings_json.is_file():
+            return False
         try:
             raw_set = json.loads(settings_json.read_text(encoding="utf-8"))
-            if isinstance(raw_set, dict) and isinstance(raw_set.get("enabledPlugins"), dict):
-                enabled_map = raw_set["enabledPlugins"]
         except (OSError, ValueError):
-            enabled_map = {}
+            return False
+        if not isinstance(raw_set, dict):
+            return False
+        if "enabledPlugins" in raw_set:
+            if not isinstance(raw_set["enabledPlugins"], dict):
+                return False
+            enabled_map = raw_set["enabledPlugins"]
 
     for plugin_key, records in plugins_map.items():
         if not isinstance(plugin_key, str):
@@ -6855,7 +6861,7 @@ def _detect_claude_installed_yh_plugin(
         low_key = plugin_key.strip().lower()
         if low_key != "yh-project-workflow" and not low_key.startswith("yh-project-workflow@"):
             continue
-        if enabled_map.get(plugin_key) is False:
+        if plugin_key in enabled_map and enabled_map.get(plugin_key) is not True:
             continue
         rec_list = records if isinstance(records, list) else ([records] if isinstance(records, dict) else [])
         for rec in rec_list:
