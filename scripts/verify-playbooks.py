@@ -8222,6 +8222,9 @@ def main() -> None:
 
     verify_privacy_and_no_mcp()
     verify_plugin_and_skills()
+    r_tci = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / "test_tiered_ci.py")], cwd=str(REPO_ROOT), text=True, capture_output=True)
+    check(r_tci.returncode == 0, f"Wave-1 Tiered CI golden tests failed:\n{r_tci.stdout}\n{r_tci.stderr}")
+    print("[OK] Tiered CI contract & golden tests passed (tests/test_tiered_ci.py)")
     if args.fast:
         print(f"ALL {CHECKS} FAST PLAYBOOK, PRIVACY, SKILL & PLUGIN CHECKS PASSED!")
         return

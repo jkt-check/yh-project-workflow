@@ -15,11 +15,15 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+import urllib.error
+import urllib.request
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 CLI_PLAYBOOK_NAME = "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
 ORCA_PLAYBOOK_NAME = "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
@@ -5025,19 +5029,46 @@ def _parse_step_top_name_real_yaml(step_only: str) -> Tuple[bool, bool, Optional
         import yaml as _yaml  # type: ignore
 
         try:
-            root = _yaml.compose("steps:\n" + step_only)
-            if (
-                isinstance(root, _yaml.MappingNode)
-                and len(root.value) == 1
-                and isinstance(root.value[0][1], _yaml.SequenceNode)
-                and len(root.value[0][1].value) == 1
-                and isinstance(root.value[0][1].value[0], _yaml.MappingNode)
-            ):
-                for kn, vn in root.value[0][1].value[0].value:
-                    if isinstance(kn, _yaml.ScalarNode) and kn.value == "name" and isinstance(vn, _yaml.ScalarNode):
-                        return True, True, str(vn.value).strip()
-                return True, True, None
-            return True, False, None
+            evs = list(_yaml.parse("steps:\n" + step_only))
+            depth = 0
+            step_maps = 0
+            at_key = True
+            expect_name = False
+            name_val: Optional[str] = None
+            seen_steps_key = False
+            for ev in evs:
+                if isinstance(ev, (_yaml.MappingStartEvent, _yaml.SequenceStartEvent)):
+                    depth += 1
+                    if depth == 3:
+                        if not isinstance(ev, _yaml.MappingStartEvent):
+                            return True, False, None
+                        step_maps += 1
+                        at_key = True
+                    elif depth == 4 and expect_name:
+                        return True, False, None
+                elif isinstance(ev, (_yaml.MappingEndEvent, _yaml.SequenceEndEvent)):
+                    if depth == 4 and step_maps == 1:
+                        at_key = not at_key
+                    depth -= 1
+                elif depth == 1 and isinstance(ev, _yaml.ScalarEvent):
+                    if ev.value == "steps" and not seen_steps_key:
+                        seen_steps_key = True
+                    else:
+                        return True, False, None
+                elif depth == 2 and not isinstance(ev, (_yaml.MappingEndEvent, _yaml.SequenceEndEvent)):
+                    return True, False, None
+                elif depth == 3 and step_maps == 1:
+                    if at_key:
+                        expect_name = isinstance(ev, _yaml.ScalarEvent) and ev.value == "name"
+                        at_key = False
+                    else:
+                        if expect_name:
+                            if not isinstance(ev, _yaml.ScalarEvent):
+                                return True, False, None
+                            name_val = str(ev.value).strip()
+                            expect_name = False
+                        at_key = True
+            return (True, True, name_val) if (seen_steps_key and step_maps == 1) else (True, False, None)
         except Exception:
             return True, False, None
     except ImportError:
@@ -5180,7 +5211,7 @@ def _split_gate5_tail_parts_checked(wf_text: str) -> Tuple[Optional[Tuple[str, s
 
     last_gov_idx = -1
     for idx, part in enumerate(parts):
-        gov_st = _step_gate_name_status(part, r"^Gate (?:0|1|2|3|4|4b)\b")
+        gov_st = _step_gate_name_status(part, r"^Gate (?:0|1|2|3|4|4b|4c)\b")
         if gov_st is None:
             return None, True
         if gov_st:
@@ -5218,6 +5249,440 @@ def extract_existing_gate5_block(wf_text: str) -> Optional[str]:
     if _is_uninitialized_gate5_step(g5_s):
         return None
     return (pre_s + g5_s + post_s).rstrip() + "\n"
+
+
+TIER_RANKS: Dict[str, int] = {"skip": 0, "docs-skip": 1, "light": 2, "heavy": 3}
+TIER_STEP_NAMES: Dict[str, str] = {
+    "skip": "Tier: skip — Non-bottom Stack or Draft PR (Deferred)",
+    "docs-skip": "Tier: docs-skip — Pure Documentation Change",
+    "light": "Tier: light — Fast Lint, Typecheck and Affected Unit Tests",
+    "heavy": "Tier: heavy — Full Build, Integration and E2E Suite",
+}
+SOURCE_REPO_HEAVY_PATH_REGEX = (
+    r"^(MULTI_AGENT_BOOTSTRAP_PLAYBOOK\.md|ORCA_FLEET_GOVERNANCE_PLAYBOOK\.md|"
+    r"skills/yh-workflow-bootstrap/references/(MULTI_AGENT_BOOTSTRAP|ORCA_FLEET_GOVERNANCE)_PLAYBOOK\.md|"
+    r"scripts/(yh-wf|verify-playbooks)\.py|skills/yh-workflow-bootstrap/scripts/yh-wf\.py)$"
+)
+SOURCE_REPO_DOCS_SKIP_EXCLUDE_REGEX = r"^(skills/.*\.md|\.claude-plugin/|plugins/)"
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEAVY_LABEL_RE = re.compile(r"^(?:contract-spine|breaking-change|release-train|full-ci)$")
+_PROTECTED_EXEC_PATH_RE = re.compile(
+    r"^(?:\.github/|scripts/local-peer-review\.sh$|scripts/release-preflight\.sh$|\.contract-paths$|"
+    r"\.agents/skills/ship-(?:stack|release)/|\.claude/commands/ship-(?:stack|release)\.md$)"
+)
+_GATE4B_EXCLUDED_RE = re.compile(
+    r"(?:^|/)docs/|\.md$|(?:^|/)(?:tests?|__tests__|e2e|testdata)/|"
+    r"(?:^|/)test_[^/]+\.py$|_test\.(?:go|py|rs)$|\.(?:test|spec)\.[A-Za-z0-9]+$|Tests?\.(?:java|kt|cs)$"
+)
+_GATE4B_CONTRACT_RE = re.compile(
+    r"(?:^|/)migrations/|(?:^|/)alembic/versions/|(?:^|/)schema\.prisma$|(?:^|/)schema\.sql$|"
+    r"(?:^|/)drizzle/.*schema\.(?:ts|js)$|(?:^|/)(?:db|database|sql)/schema\.(?:sql|rb|ts|go|rs)$|"
+    r"\.proto$|(?:^|/)proto/|\.(?:graphql|gql)$|(?:^|/)(?:openapi|swagger)\.(?:ya?ml|json)$|"
+    r"(?:^|/)openapi/|(?:^|/)(?:contracts|api-contracts|shared-types|ipc-contracts)/|"
+    r"(?:^|/)src-tauri/(?:capabilities|permissions)/"
+)
+_PURE_DOCS_FILE_RE = re.compile(
+    r"(?:^|/)(?:LICENSE|COPYING|NOTICE)(?:\.(?:md|rst|txt))?$|\.(?:md|mdx|rst)$|^\.(?:gitignore|editorconfig|gitattributes)$"
+)
+_ATTEST_KEYS = frozenset({"repo", "pr", "head", "base", "basesha", "tested", "mode", "p1", "p2", "wf", "run", "attempt", "tier"})
+
+
+def tier_rank(tier: str) -> int:
+    if not isinstance(tier, str) or tier not in TIER_RANKS:
+        raise ValueError(f"Unknown verification tier: {tier!r}")
+    return TIER_RANKS[tier]
+
+
+def _compile_optional_tier_regex(pattern: str, label: str) -> Optional[re.Pattern]:
+    if not pattern:
+        return None
+    if any(c in pattern for c in ("\x00", "\r", "\n")):
+        raise ValueError(f"Control character not allowed in {label}")
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex for {label}: {exc}") from exc
+
+
+def normalize_contract_bounds(raw_bounds: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    for raw in raw_bounds:
+        s = re.sub(r"^[-*][ \t]+", "", re.sub(r"[ \t]*#.*$", "", str(raw).rstrip("\r\n")).strip()).strip("`").strip().replace("\\", "/")
+        s = re.sub(r"/\*\*?$", "/", re.sub(r"^(?:\./|/)+", "", s))
+        if s and s != "." and not re.fullmatch(r"\*+/?", s):
+            out.append(s)
+    return out
+
+
+def classify_pr_tier(
+    event_name: str, default_branch: str, base_ref: str, draft: bool, labels: Sequence[str], changed_files: Sequence[str],
+    *, custom_contract_bounds: Sequence[str] = (), heavy_path_regex: str = "", docs_skip_exclude_regex: str = "",
+) -> str:
+    if event_name in ("push", "merge_group"):
+        return "heavy"
+    if base_ref != default_branch or bool(draft):
+        return "skip"
+    heavy_re = _compile_optional_tier_regex(heavy_path_regex, "HEAVY_PATH_REGEX")
+    excl_re = _compile_optional_tier_regex(docs_skip_exclude_regex, "DOCS_SKIP_EXCLUDE_REGEX")
+    if any(_HEAVY_LABEL_RE.match(str(lb)) for lb in labels):
+        return "heavy"
+    files = [re.sub(r"^(?:\./)+", "", str(f).replace("\\", "/")) for f in changed_files if str(f).strip()]
+    bounds = normalize_contract_bounds(custom_contract_bounds)
+    for p in files:
+        if _PROTECTED_EXEC_PATH_RE.match(p) or (heavy_re and heavy_re.search(p)):
+            return "heavy"
+        if not _GATE4B_EXCLUDED_RE.search(p) and (
+            _GATE4B_CONTRACT_RE.search(p) or any(p == cb or p.startswith(cb.rstrip("/") + "/") for cb in bounds)
+        ):
+            return "heavy"
+    if files and all(_PURE_DOCS_FILE_RE.search(p) for p in files) and (not excl_re or not any(excl_re.search(p) for p in files)):
+        return "docs-skip"
+    return "light"
+
+
+def install_cancellation_handlers() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+
+
+def github_api_get_json(
+    url: str, token: str, *, opener: Optional[Callable[..., object]] = None, sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic, max_attempts: int = 3, total_budget: float = 35.0, per_req_timeout: float = 10.0,
+) -> Tuple[str, Optional[dict], dict]:
+    if not isinstance(token, str) or not token.strip():
+        return "AUTH_FORBIDDEN", None, {"status": 0, "reason": "missing_token"}
+    fetch, t0, last_code, last_meta = (opener or urllib.request.urlopen), clock_fn(), "TRANSIENT_ERROR", {"status": 0}
+    for attempt in range(1, max_attempts + 1):
+        rem = total_budget - (clock_fn() - t0)
+        if rem <= 0:
+            return last_code, None, last_meta
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {token.strip()}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "yh-project-workflow",
+        })
+        try:
+            with fetch(req, timeout=min(per_req_timeout, rem)) as resp:  # type: ignore[operator]
+                data = json.loads(resp.read().decode("utf-8", errors="strict"))
+                return ("OK_DATA", data, {"status": 200}) if isinstance(data, dict) else ("MALFORMED_RESPONSE", None, {"status": 200})
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return "MALFORMED_RESPONSE", None, {"status": 200}
+        except urllib.error.HTTPError as exc:
+            st = int(exc.code)
+            hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            if st == 401 or (st == 403 and hdrs.get("x-ratelimit-remaining") != "0"):
+                return "AUTH_FORBIDDEN", None, {"status": st}
+            if st == 404:
+                return "NOT_FOUND", None, {"status": 404}
+            is_rl = st == 429 or (st == 403 and hdrs.get("x-ratelimit-remaining") == "0")
+            last_code, last_meta = ("RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"), {"status": st}
+            raw_ra = hdrs.get("retry-after", "")
+            wait_s = float(raw_ra) if (is_rl and raw_ra.isdigit()) else float(2 * attempt)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError):
+            last_code, last_meta, wait_s = "TRANSIENT_ERROR", {"status": 0}, float(2 * attempt)
+        if attempt >= max_attempts or wait_s < 0 or wait_s >= (total_budget - (clock_fn() - t0)):
+            return last_code, None, last_meta
+        if wait_s > 0:
+            sleep_fn(wait_s)
+    return last_code, None, last_meta
+
+
+def resolve_live_pr_metadata(api_base: str, repo: str, pr_number: int, expected_head_sha: str, token: str, **http_kw: object) -> Tuple[str, Optional[dict]]:
+    code, data, _ = github_api_get_json(f"{api_base.rstrip('/')}/repos/{repo}/pulls/{pr_number}", token, **http_kw)  # type: ignore[arg-type]
+    if code != "OK_DATA" or not isinstance(data, dict):
+        return ("TRANSIENT_ERROR" if code == "NOT_FOUND" else code), None
+    head, base, draft, labels = data.get("head"), data.get("base"), data.get("draft"), data.get("labels")
+    if (
+        not isinstance(head, dict) or not isinstance(head.get("sha"), str) or not _HEX40_RE.match(head["sha"])
+        or not isinstance(base, dict) or not isinstance(base.get("ref"), str) or not base["ref"].strip()
+        or not isinstance(base.get("sha"), str) or not _HEX40_RE.match(base["sha"]) or type(draft) is not bool
+        or not isinstance(labels, list) or any(not isinstance(x, dict) or not isinstance(x.get("name"), str) or not x["name"].strip() for x in labels)
+    ):
+        return "MALFORMED_RESPONSE", None
+    meta = {"pr": int(pr_number), "head_sha": head["sha"], "base_ref": base["ref"], "base_sha": base["sha"], "draft": draft, "labels": [x["name"] for x in labels]}
+    return ("SUPERSEDED" if head["sha"] != expected_head_sha else "OK_LIVE"), meta
+
+
+def parse_verify_attestation_step(step_name: str) -> Optional[Dict[str, str]]:
+    m = re.fullmatch(r"Verify Attestation \[([^\]]+)\]", str(step_name).strip())
+    if not m:
+        return None
+    kv: Dict[str, str] = {}
+    for tok in m.group(1).split():
+        if "=" not in tok:
+            return None
+        k, v = tok.split("=", 1)
+        if k in kv or not v:
+            return None
+        kv[k] = v
+    if set(kv.keys()) != _ATTEST_KEYS or not all(_HEX40_RE.match(kv[k]) for k in ("head", "basesha", "tested")):
+        return None
+    if kv["tier"] not in TIER_RANKS or not all(kv[k].isdigit() and int(kv[k]) >= 1 for k in ("pr", "run", "attempt")):
+        return None
+    if kv["mode"] == "merge":
+        return kv if (_HEX40_RE.match(kv["p1"]) and _HEX40_RE.match(kv["p2"])) else None
+    return kv if (kv["mode"] == "head" and kv["p1"] == "none" and kv["p2"] == "none") else None
+
+
+def verify_tested_tree_identity(
+    tested_sha: str, mode: str, p1: str, p2: str, live_base_sha: str, live_head_sha: str,
+    git_parents_fn: Callable[[str], Optional[Tuple[str, ...]]], git_is_ancestor_fn: Callable[[str, str], bool],
+) -> bool:
+    if mode == "merge":
+        return p1 == live_base_sha and p2 == live_head_sha and git_parents_fn(tested_sha) == (live_base_sha, live_head_sha)
+    return mode == "head" and tested_sha == live_head_sha and p1 == "none" and p2 == "none" and git_is_ancestor_fn(live_base_sha, live_head_sha)
+
+
+def _fetch_paginated_github_items(url_base: str, item_key: str, token: str, **http_kw: object) -> Tuple[str, List[dict], bool]:
+    items: List[dict] = []
+    truncated = False
+    for page in range(1, 4):
+        sep = "&" if "?" in url_base else "?"
+        code, data, _ = github_api_get_json(f"{url_base}{sep}per_page=100&page={page}", token, **http_kw)  # type: ignore[arg-type]
+        if code != "OK_DATA" or not isinstance(data, dict):
+            return code, [], False
+        tc, arr = data.get("total_count"), data.get(item_key)
+        if type(tc) is not int or tc < 0 or not isinstance(arr, list) or any(not isinstance(x, dict) for x in arr):
+            return "MALFORMED_RESPONSE", [], False
+        items.extend(arr)
+        if len(items) >= tc or not arr:
+            break
+        truncated = page == 3 and len(items) < tc
+    return "OK_DATA", items, truncated
+
+
+def evaluate_gate4c_runs(
+    api_base: str, repo: str, pr_number: int, live_meta: dict, required_tier: str, token: str,
+    git_parents_fn: Callable[[str], Optional[Tuple[str, ...]]], git_is_ancestor_fn: Callable[[str, str], bool],
+    *, expected_wf: str = ".github/workflows/agent-pr-verify.yml", **http_kw: object,
+) -> Tuple[str, str, Optional[dict]]:
+    req_rank = tier_rank(required_tier)
+    if required_tier == "skip":
+        return "Satisfied", "skip", None
+    base_url = api_base.rstrip("/")
+    r_code, raw_runs, runs_trunc = _fetch_paginated_github_items(
+        f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, **http_kw
+    )
+    if r_code != "OK_DATA":
+        return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
+    cands: List[dict] = []
+    for r in raw_runs:
+        if (
+            type(r.get("id")) is not int or type(r.get("run_attempt")) is not int or r["run_attempt"] < 1
+            or not isinstance(r.get("path"), str) or not isinstance(r.get("status"), str)
+            or (r.get("conclusion") is not None and not isinstance(r.get("conclusion"), str)) or not isinstance(r.get("head_sha"), str)
+        ):
+            return "MALFORMED_RESPONSE", "invalid_run_schema", None
+        if r["path"] == expected_wf and r["head_sha"] == live_meta["head_sha"]:
+            cands.append(r)
+    cands.sort(key=lambda x: x["id"], reverse=True)
+    sleep_fn = http_kw.get("sleep_fn", time.sleep)
+    inspected = 0
+    for r in cands:
+        prs = r.get("pull_requests")
+        nums = [p.get("number") for p in prs if isinstance(p, dict) and type(p.get("number")) is int] if isinstance(prs, list) else []
+        if nums and pr_number not in nums:
+            continue
+        if inspected >= 10:
+            break
+        inspected += 1
+        j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
+        j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **http_kw)
+        if j_code == "NOT_FOUND" and r["status"] != "completed":
+            sleep_fn(2.0)  # type: ignore[operator]
+            j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **http_kw)
+        if j_code != "OK_DATA":
+            return ("ATTEMPT_JOBS_MISSING" if j_code == "NOT_FOUND" else j_code), "attempt_jobs_error", r
+        tv = next((j for j in jobs if j.get("name") == "tiered-verify"), None)
+        if tv is None:
+            return ("PAGINATION_TRUNCATED", "jobs_truncated", r) if j_trunc else (("ATTEMPT_JOBS_MISSING" if r["status"] == "completed" else "Pending"), "missing_tiered_verify_job", r)
+        steps = tv.get("steps")
+        if not isinstance(steps, list) or any(
+            not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("status"), str)
+            or (s.get("conclusion") is not None and not isinstance(s.get("conclusion"), str)) for s in steps
+        ):
+            return "MALFORMED_RESPONSE", "invalid_steps_schema", r
+        att_hits = [(s, parse_verify_attestation_step(s["name"])) for s in steps if s["name"].startswith("Verify Attestation [")]
+        if not (nums and pr_number in nums) and len(att_hits) == 1 and att_hits[0][1] is not None and att_hits[0][1]["pr"] != str(pr_number):
+            continue
+        if r["status"] == "completed":
+            if r["conclusion"] != "success" or len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+                return "Failed", f"completed_bad_conclusion_or_attestation:{r['conclusion']}", r
+        elif not att_hits or att_hits[0][0]["status"] != "completed":
+            return "Pending", "awaiting_attestation", r
+        elif len(att_hits) != 1 or att_hits[0][0]["conclusion"] != "success" or att_hits[0][1] is None:
+            return "Failed", "attestation_step_failed", r
+        att = att_hits[0][1]
+        if any(att[k] != v for k, v in (("repo", repo), ("pr", str(pr_number)), ("head", live_meta["head_sha"]), ("wf", expected_wf), ("run", str(r["id"])), ("attempt", str(r["run_attempt"])))):
+            return "Failed", "attestation_identity_mismatch", r
+        tree_ok = verify_tested_tree_identity(att["tested"], att["mode"], att["p1"], att["p2"], live_meta["base_sha"], live_meta["head_sha"], git_parents_fn, git_is_ancestor_fn)
+        if att["base"] != live_meta["base_ref"] or att["basesha"] != live_meta["base_sha"] or not tree_ok or tier_rank(att["tier"]) < req_rank:
+            return "Insufficient", f"tier={att['tier']}<{required_tier}_or_tree_mismatch", r
+        exp_step = TIER_STEP_NAMES[att["tier"]]
+        other_active = any(s["name"] in TIER_STEP_NAMES.values() and s["name"] != exp_step and (s["status"] == "in_progress" or s["conclusion"] == "success") for s in steps)
+        t_step = next((s for s in steps if s["name"] == exp_step), None)
+        if other_active or t_step is None:
+            return "Failed", "tier_step_inconsistent", r
+        if r["status"] == "completed":
+            return ("Satisfied", f"completed:{att['tier']}", r) if t_step["conclusion"] == "success" else ("Failed", "tier_step_not_success", r)
+        if t_step["conclusion"] is not None and t_step["conclusion"] != "success":
+            return "Failed", f"tier_step_{t_step['conclusion']}", r
+        if t_step["status"] == "queued":
+            return "Pending", "attested_setup_in_progress", r
+        if t_step["status"] == "in_progress" or t_step["conclusion"] == "success":
+            return "Satisfied", f"in_progress:{att['tier']}", r
+        return "Pending", f"tier_step_{t_step['status']}", r
+    return ("PAGINATION_TRUNCATED" if runs_trunc else "Pending"), "no_matching_verify_run", None
+
+
+def _load_yaml_doc_best_effort(txt: str) -> Tuple[bool, Optional[object]]:
+    try:
+        import yaml as _yaml  # type: ignore
+
+        try:
+            return True, _yaml.safe_load(txt)
+        except Exception:
+            return False, None
+    except ImportError:
+        pass
+    ruby_bin = shutil.which("ruby")
+    if ruby_bin:
+        try:
+            r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, permitted_classes: [Symbol], aliases: true))"], input=txt, text=True, capture_output=True, timeout=10)
+            return (True, json.loads(r.stdout)) if (r.returncode == 0 and r.stdout.strip()) else (False, None)
+        except Exception:
+            return False, None
+    return False, None
+
+
+def audit_legacy_ci_workflows(target_root: pathlib.Path) -> Dict[str, object]:
+    wf_dir, entries = target_root / ".github" / "workflows", []
+    if is_safe_repo_dir(target_root, wf_dir):
+        try:
+            wf_names = sorted(os.listdir(wf_dir))
+        except OSError:
+            wf_names = []
+        for fn in wf_names:
+            if fn.startswith(".") or fn in ("agent-pr-gate.yml", "agent-pr-verify.yml") or not fn.endswith((".yml", ".yaml")):
+                continue
+            wf = wf_dir / fn
+            if not is_safe_repo_file(target_root, wf):
+                continue
+            rel = f".github/workflows/{fn}"
+            ok, doc = _load_yaml_doc_best_effort(wf.read_text(encoding="utf-8", errors="replace"))
+            if not ok or not isinstance(doc, dict):
+                entries.append({"file": rel, "triggers_pull_request": False, "has_paths_filter": False, "has_cancel_in_progress": False, "parse_status": "error", "risk_flag": "parse_error"})
+                continue
+            on_val = doc.get("on") if "on" in doc else doc.get(True)
+            trig_pr = (on_val == "pull_request") if isinstance(on_val, str) else (("pull_request" in on_val) if isinstance(on_val, (list, dict)) else False)
+            pr_cfg = on_val.get("pull_request") if isinstance(on_val, dict) else None
+            has_paths = isinstance(pr_cfg, dict) and bool(pr_cfg.get("paths") or pr_cfg.get("paths-ignore"))
+            conc = doc.get("concurrency")
+            has_cancel = (isinstance(conc, dict) and bool(conc.get("cancel-in-progress"))) or (
+                isinstance(doc.get("jobs"), dict) and any(isinstance(jv, dict) and isinstance(jv.get("concurrency"), dict) and bool(jv["concurrency"].get("cancel-in-progress")) for jv in doc["jobs"].values())
+            )
+            entries.append({"file": rel, "triggers_pull_request": trig_pr, "has_paths_filter": has_paths, "has_cancel_in_progress": has_cancel, "parse_status": "ok", "risk_flag": "unfiltered_pr_ci" if (trig_pr and not has_paths) else "none"})
+    return {"workflows": entries, "unfiltered_pr_ci_count": sum(1 for e in entries if e["risk_flag"] == "unfiltered_pr_ci")}
+
+
+def summarize_legacy_ci_audit(payload: Optional[Dict[str, object]]) -> Dict[str, object]:
+    raw_wfs = (payload.get("legacy_ci_audit") or {}).get("workflows") if isinstance(payload, dict) and isinstance(payload.get("legacy_ci_audit"), dict) else []
+    norm = [
+        {
+            "file": str(it.get("file", "")), "triggers_pull_request": bool(it.get("triggers_pull_request", False)),
+            "has_paths_filter": bool(it.get("has_paths_filter", False)), "has_cancel_in_progress": bool(it.get("has_cancel_in_progress", False)),
+            "parse_status": it["parse_status"] if isinstance(it.get("parse_status"), str) and it["parse_status"] in ("ok", "error") else "unknown",
+            "risk_flag": it["risk_flag"] if isinstance(it.get("risk_flag"), str) and it["risk_flag"] in ("none", "unfiltered_pr_ci", "parse_error") else "unknown_risk",
+        }
+        for it in (raw_wfs if isinstance(raw_wfs, list) else []) if isinstance(it, dict)
+    ]
+    return {"workflows": norm, "unfiltered_pr_ci_count": sum(1 for x in norm if x["risk_flag"] == "unfiltered_pr_ci"), "parse_error_count": sum(1 for x in norm if x["risk_flag"] == "parse_error"), "unknown_risk_count": sum(1 for x in norm if x["risk_flag"] == "unknown_risk")}
+
+
+def _collect_yaml_anchors_and_aliases(txt: str) -> Tuple[Set[str], Set[str]]:
+    try:
+        import yaml as _yaml  # type: ignore
+
+        toks = list(_yaml.scan(txt))
+        return ({t.value for t in toks if isinstance(t, _yaml.AnchorToken) and t.value}, {t.value for t in toks if isinstance(t, _yaml.AliasToken) and t.value})
+    except Exception:
+        return set(re.findall(r"(?:^|[\s:\[{,])&([A-Za-z0-9_-]+)\b", txt)), set(re.findall(r"(?:^|[\s:\[{,])\*([A-Za-z0-9_-]+)\b", txt))
+
+
+def classify_gate_workflow_buckets(wf_text: str) -> Dict[str, object]:
+    split_res, ambig = _split_gate5_tail_parts_checked(wf_text)
+    res: Dict[str, object] = {"managed_prefix": wf_text, "user_setup": "", "gate5_step": "", "user_post": "", "sibling_jobs": "", "ambiguous": ambig, "migration_safe": False, "migration_block_reason": "", "gate5_parsed": None}
+    if ambig:
+        res["migration_block_reason"] = "unparseable_yaml"
+        return res
+    if split_res is None:
+        res["migration_safe"] = True
+        return res
+    pre_s, g5_s, post_all = split_res
+    post_steps, sibling_jobs = _split_trailing_non_step_tail(post_all) if re.match(r"^(?:[ \t]*#.*\n|[ \t]*\n)*      -", post_all) else ("", post_all)
+    prefix_end = wf_text.find(pre_s + g5_s)
+    managed_prefix = wf_text[:prefix_end] if prefix_end != -1 else ""
+    res.update({"managed_prefix": managed_prefix, "user_setup": pre_s, "gate5_step": g5_s, "user_post": post_steps, "sibling_jobs": sibling_jobs})
+    ok, doc = _load_yaml_doc_best_effort(wf_text)
+    g5_map = None
+    if ok and isinstance(doc, dict) and isinstance(doc.get("jobs"), dict) and isinstance(doc["jobs"].get("governance-and-verify"), dict):
+        steps = doc["jobs"]["governance-and-verify"].get("steps")
+        if isinstance(steps, list):
+            g5_map = next((s for s in steps if isinstance(s, dict) and isinstance(s.get("name"), str) and re.match(r"^Gate 5\b", s["name"].strip())), None)
+    if g5_map is None:
+        res.update({"ambiguous": True, "migration_block_reason": "unparseable_yaml"})
+        return res
+    res["gate5_parsed"] = g5_map
+    if "continue-on-error" in g5_map and g5_map["continue-on-error"] is not False:
+        res["migration_block_reason"] = "gate5_continue_on_error"
+        return res
+    m_anc, m_ali = _collect_yaml_anchors_and_aliases(managed_prefix)
+    u_anc, u_ali = _collect_yaml_anchors_and_aliases(pre_s + g5_s + post_steps)
+    if (m_anc & u_ali) or (u_anc & m_ali):
+        res["migration_block_reason"] = "cross_bucket_yaml_anchor"
+        return res
+    res["migration_safe"] = True
+    return res
+
+
+def _remap_shas_to_tier_exprs(txt: str, *, for_setup_or_post: bool) -> str:
+    out = txt.replace("steps.shas.outputs.base", "steps.tier.outputs.base").replace("steps.shas.outputs.head", "steps.tier.outputs.head")
+    return re.sub(r"steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]", "(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", out) if for_setup_or_post else out
+
+
+def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[bool, Dict[str, str], str]:
+    if not buckets.get("migration_safe"):
+        return False, {}, str(buckets.get("migration_block_reason") or "unsafe_migration")
+    g5_raw, g5_map = str(buckets.get("gate5_step") or ""), buckets.get("gate5_parsed")
+    if not g5_raw.strip() or not isinstance(g5_map, dict):
+        return False, {}, "no_gate5_step"
+    _, g5_body = _split_leading_step_comments(g5_raw)
+    if re.match(r"^      -[ \t]+\{", g5_body):
+        return False, {}, "flow_style_gate5_unsupported"
+    heavy_step = re.sub(r"^((?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*).*$", lambda m: m.group(1) + json.dumps(TIER_STEP_NAMES["heavy"], ensure_ascii=False), _remap_shas_to_tier_exprs(g5_raw, for_setup_or_post=False), count=1, flags=re.M)
+    raw_if = g5_map.get("if")
+    if raw_if is None:
+        if re.match(r"^      -[^\n]*:[ \t]*[|>]", g5_body):
+            return False, {}, "unmergeable_gate5_if"
+        heavy_step = re.sub(r"^(      -[^\n]*\n)", r"\1        if: steps.tier.outputs.tier == 'heavy'\n", heavy_step, count=1, flags=re.M)
+    else:
+        if re.search(r"^(?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*[|>]", heavy_step, flags=re.M):
+            return False, {}, "unmergeable_gate5_if"
+        if_s = ("true" if raw_if else "false") if isinstance(raw_if, bool) else str(raw_if).strip()
+        m_w = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", if_s, flags=re.S)
+        if_s = m_w.group(1).strip() if m_w else if_s
+        stripped = re.sub(r"\s*&&\s*\(?steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]\)?$", "", re.sub(r"^\(?steps\.shas\.outputs\.run_gate5\s*==\s*['\"]true['\"]\)?\s*(?:&&\s*)?", "", if_s).strip()).strip()
+        if "steps.shas.outputs.run_gate5" in stripped:
+            return False, {}, "unmergeable_gate5_if"
+        new_if = f"steps.tier.outputs.tier == 'heavy' && ({stripped})" if stripped else "steps.tier.outputs.tier == 'heavy'"
+        heavy_step, cnt = re.subn(r"^((?:      -[ \t]+|        )['\"]?if['\"]?:[ \t]*).*$", lambda m: m.group(1) + _format_gate5_if_yaml_scalar(new_if, False), heavy_step, count=1, flags=re.M)
+        if cnt != 1:
+            return False, {}, "unmergeable_gate5_if"
+    mig_setup = _remap_shas_to_tier_exprs(str(buckets.get("user_setup") or ""), for_setup_or_post=True)
+    mig_post = _remap_shas_to_tier_exprs(str(buckets.get("user_post") or ""), for_setup_or_post=True)
+    ok_post, _ = _load_yaml_doc_best_effort("steps:\n" + mig_setup + heavy_step + mig_post)
+    if not ok_post:
+        return False, {}, "post_migration_yaml_invalid"
+    return True, {"user_setup": mig_setup, "heavy_step": heavy_step, "user_post": mig_post, "sibling_jobs": str(buckets.get("sibling_jobs") or "")}, ""
 
 
 def build_host_search_path() -> str:
@@ -5943,6 +6408,7 @@ def inspect_target(
         "version_manifests": detect_version_manifests(target_root),
         "ci_creates_release": ci_creates_rel,
         "ci_release_workflows": ci_release_files,
+        "legacy_ci_audit": audit_legacy_ci_workflows(target_root),
         "release_distribution": {
             "inspected_tag": norm_tag,
             "ci_creates_release": ci_creates_rel,
