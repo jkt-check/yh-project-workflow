@@ -6246,11 +6246,18 @@ def _extract_env_regexes_from_wf(wf_text: str, job_name: str, step_prefix: str) 
     return "", ""
 
 
-def _extract_sibling_jobs_after_managed_job(wf_text: str, managed_job_name: str) -> str:
-    """Extract raw YAML text of any sibling jobs defined after managed_job_name under jobs:."""
+def _locate_managed_job_bounds(wf_text: str, managed_job_name: str) -> Tuple[Optional[int], int, bool]:
+    """Locate (job_start_offset, trailing_siblings_offset, has_leading_siblings) under top-level jobs:."""
     lines = wf_text.splitlines(True)
+    offsets: List[int] = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
     in_jobs = False
-    in_target_job = False
+    job_start: Optional[int] = None
+    has_leading = False
     for idx, ln in enumerate(lines):
         stripped = ln.strip()
         if not stripped or stripped.startswith("#"):
@@ -6264,9 +6271,11 @@ def _extract_sibling_jobs_after_managed_job(wf_text: str, managed_job_name: str)
             break
         if indent == 2 and re.match(r"^['\"]?[A-Za-z0-9_.-]+['\"]?:\s*(?:#.*)?$", stripped):
             key_nm = stripped.split(":", 1)[0].strip().strip("'\"")
-            if not in_target_job:
+            if job_start is None:
                 if key_nm == managed_job_name:
-                    in_target_job = True
+                    job_start = offsets[idx]
+                else:
+                    has_leading = True
                 continue
             cut = idx
             while cut > 0:
@@ -6276,8 +6285,16 @@ def _extract_sibling_jobs_after_managed_job(wf_text: str, managed_job_name: str)
                     cut -= 1
                 else:
                     break
-            return "".join(lines[cut:])
-    return ""
+            return job_start, offsets[cut], has_leading
+    return job_start, len(wf_text), has_leading
+
+
+def _extract_sibling_jobs_after_managed_job(wf_text: str, managed_job_name: str) -> str:
+    """Extract raw YAML text of any sibling jobs defined after managed_job_name under jobs:."""
+    job_start, sib_start, _ = _locate_managed_job_bounds(wf_text, managed_job_name)
+    if job_start is None or sib_start >= len(wf_text):
+        return ""
+    return wf_text[sib_start:]
 
 
 def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
@@ -6306,16 +6323,20 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
     res["heavy_path_regex"] = h_re
     res["docs_skip_exclude_regex"] = d_re
 
-    m_steps = re.search(r"^    steps:\s*\n", wf_text, re.M)
+    job_start, sib_start, has_leading_siblings = _locate_managed_job_bounds(wf_text, "tiered-verify")
+    if job_start is None:
+        return res
+    managed_slice = wf_text[job_start:sib_start]
+    m_steps = re.search(r"^    steps:\s*\n", managed_slice, re.M)
     if not m_steps:
         return res
-    tail = wf_text[m_steps.end() :]
+    tail = managed_slice[m_steps.end() :]
     chunks = _split_step_chunks_raw(tail)
     if not chunks:
         return res
     last_clean, _ = _split_trailing_non_step_tail(chunks[-1])
     chunks[-1] = last_clean
-    res["sibling_jobs_raw"] = _extract_sibling_jobs_after_managed_job(wf_text, "tiered-verify")
+    res["sibling_jobs_raw"] = wf_text[sib_start:] if sib_start < len(wf_text) else ""
 
     ok, doc = _load_yaml_doc_best_effort(wf_text)
     parsed_names: Optional[List[str]] = None
@@ -6365,8 +6386,14 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
             heavy_idx = idx
 
     parser_avail = _has_real_yaml_parser()
+    # Closed-form structural guard ([B1]): fail-closed if leading sibling jobs precede tiered-verify
+    # or if custom steps were injected into the unsupported middle slot between Tier: skip and Tier: docs-skip.
     res["structure_valid"] = bool(
-        (res["parse_ok"] or not parser_avail) and 0 <= att_idx < skip_idx < docs_skip_idx < light_idx < heavy_idx
+        (res["parse_ok"] or not parser_avail)
+        and not has_leading_siblings
+        and 0 <= att_idx < skip_idx
+        and docs_skip_idx == skip_idx + 1
+        and docs_skip_idx < light_idx < heavy_idx
     )
     if light_idx != -1:
         res["light_step_raw"] = chunks[light_idx]
@@ -6389,18 +6416,47 @@ def validate_verify_workflow_yaml_content(
     *,
     allow_unconfigured_stub: bool = False,
 ) -> Tuple[bool, str]:
-    """Validate that an agent-pr-verify.yml document is structurally sound, non-swallowing, and has valid Heavy command."""
+    """Validate that an agent-pr-verify.yml document is structurally sound, non-swallowing, and has valid Light/Heavy commands."""
+    # Reject duplicate top-level job keys under jobs: (YAML safe_load silently deduplicates keys, while actionlint fails!)
+    in_jobs = False
+    seen_job_keys: Set[str] = set()
+    for ln in wf_text.splitlines():
+        st_ln = ln.strip()
+        if not st_ln or st_ln.startswith("#"):
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        if not in_jobs:
+            if ind == 0 and re.match(r"^['\"]?jobs['\"]?:\s*(?:#.*)?$", st_ln):
+                in_jobs = True
+            continue
+        if ind == 0:
+            break
+        if ind == 2 and re.match(r"^['\"]?[A-Za-z0-9_.-]+['\"]?:\s*(?:#.*)?$", st_ln):
+            jk = st_ln.split(":", 1)[0].strip().strip("'\"")
+            if jk in seen_job_keys:
+                return False, f"{label}: duplicate job key {jk!r} under jobs:"
+            seen_job_keys.add(jk)
+
     ok, doc = _load_yaml_doc_best_effort(wf_text)
     if not ok or not isinstance(doc, dict):
         return False, f"{label}: invalid or unparseable YAML"
     on_cfg = doc.get("on")
     pr_cfg = on_cfg.get("pull_request") if isinstance(on_cfg, dict) else None
     pr_types = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
-    if not isinstance(pr_types, list) or any(t in ("edited", "labeled", "unlabeled") for t in pr_types):
-        return False, f"{label}: invalid pull_request.types (must exclude edited/labeled/unlabeled)"
+    expected_pr_types = {"opened", "synchronize", "reopened", "ready_for_review"}
+    if not isinstance(pr_types, list) or set(pr_types) != expected_pr_types:
+        return False, f"{label}: pull_request.types must equal {sorted(expected_pr_types)}, got {pr_types!r}"
     jobs = doc.get("jobs")
     tv = jobs.get("tiered-verify") if isinstance(jobs, dict) else None
-    steps = tv.get("steps") if isinstance(tv, dict) else None
+    if not isinstance(tv, dict):
+        return False, f"{label}: missing jobs.tiered-verify"
+    runs_on = tv.get("runs-on")
+    has_valid_runs_on = (isinstance(runs_on, str) and bool(runs_on.strip())) or (
+        isinstance(runs_on, (list, dict)) and len(runs_on) > 0
+    )
+    if not has_valid_runs_on:
+        return False, f"{label}: jobs.tiered-verify missing valid runs-on"
+    steps = tv.get("steps")
     if not isinstance(steps, list):
         return False, f"{label}: missing jobs.tiered-verify.steps"
     heavy_steps = [s for s in steps if isinstance(s, dict) and s.get("name") == TIER_STEP_NAMES["heavy"]]
@@ -6410,6 +6466,19 @@ def validate_verify_workflow_yaml_content(
     for lbl_s, st in (("Tier: light", light_steps[0]), ("Tier: heavy", heavy_steps[0])):
         if "continue-on-error" in st and st["continue-on-error"] is not False:
             return False, f"{label}: {lbl_s} must not set continue-on-error={st['continue-on-error']!r}"
+    l_st = light_steps[0]
+    if isinstance(l_st.get("run"), str):
+        l_run = l_st["run"].rstrip("\n")
+        if l_run.strip() == UNCONFIGURED_LIGHT_VERIFY_STUB.strip():
+            if not allow_unconfigured_stub:
+                return False, f"{label}: Tier: light still uses unconfigured fail-closed stub"
+        else:
+            try:
+                validate_light_verify_cmd(l_run, f"{label} Tier: light")
+            except ValueError as exc:
+                return False, str(exc)
+    elif not (isinstance(l_st.get("uses"), str) and l_st["uses"].strip()):
+        return False, f"{label}: Tier: light has neither run nor uses"
     h_st = heavy_steps[0]
     if isinstance(h_st.get("run"), str):
         h_run = h_st["run"].rstrip("\n")

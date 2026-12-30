@@ -1021,6 +1021,31 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
                     r_al = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(p_wf)], text=True, capture_output=True)
                     self.assertEqual(r_al.returncode, 0, f"[B1] actionlint failed on {p_wf.name}: {r_al.stdout} {r_al.stderr}")
 
+            # [N1] Existing sibling job on agent-pr-verify.yml (needs: tiered-verify) MUST stay unique (count == 1) across repeat apply & pass actionlint!
+            verify_sib = "\n  verify-report:\n    needs: tiered-verify\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo verified\n"
+            ver_p.write_text(v_con.rstrip("\n") + "\n" + verify_sib, encoding="utf-8")
+            os.environ["PATH"] = str(mock_bin) + os.pathsep + orig_path
+            try:
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+            finally:
+                os.environ["PATH"] = orig_path
+            v_after_sib = ver_p.read_text("utf-8")
+            self.assertEqual(len(re.findall(r"^  verify-report:$", v_after_sib, flags=re.M)), 1, f"[N1] Sibling job duplicated in agent-pr-verify.yml!\n{v_after_sib[-400:]}")
+            if al_bin:
+                r_al_n1 = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(ver_p)], text=True, capture_output=True)
+                self.assertEqual(r_al_n1.returncode, 0, f"[N1] actionlint failed after repeat apply with verify sibling job: {r_al_n1.stdout} {r_al_n1.stderr}")
+
+            # [B1] Non-standard leading sibling job before tiered-verify OR unsupported step between skip and docs-skip MUST fail closed without mutating disk!
+            docs_hdr = f'      - name: {json.dumps(YH.TIER_STEP_NAMES["docs-skip"], ensure_ascii=False)}\n'
+            for bad_lbl, bad_ver_txt in (
+                ("mid-skip-docs-slot", v_after_sib.replace(docs_hdr, "      - name: Mid Slot\n        run: npm ci\n\n" + docs_hdr, 1)),
+                ("leading-sibling-job", v_after_sib.replace("jobs:\n  tiered-verify:\n", "jobs:\n  pre-job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pre\n\n  tiered-verify:\n", 1)),
+            ):
+                ver_p.write_text(bad_ver_txt, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"[B1] Non-standard layout {bad_lbl} should fail closed instead of dropping content!"):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+                self.assertEqual(ver_p.read_text("utf-8"), bad_ver_txt, f"[B1] Failed closed {bad_lbl} mutated verify workflow!")
+
     def test_c6_atomic_mid_write_rollback_restores_both_workflows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "rollback-repo"
@@ -1084,6 +1109,12 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
                 "        elif wf_mode == 'continue_on_error':\n"
                 "            txt = pathlib.Path(wf_file).read_text('utf-8')\n"
                 "            raw = txt.replace('        if: steps.tier.outputs.tier == \\'heavy\\'\\n', '        if: steps.tier.outputs.tier == \\'heavy\\'\\n        continue-on-error: true\\n').encode('utf-8')\n"
+                "        elif wf_mode == 'missing_runs_on':\n"
+                "            raw = pathlib.Path(wf_file).read_text('utf-8').replace('    runs-on: ubuntu-latest\\n', '').encode('utf-8')\n"
+                "        elif wf_mode == 'closed_pr_type':\n"
+                "            raw = pathlib.Path(wf_file).read_text('utf-8').replace('types: [opened, synchronize, reopened, ready_for_review]', 'types: [closed]').encode('utf-8')\n"
+                "        elif wf_mode == 'noop_light':\n"
+                "            raw = pathlib.Path(wf_file).read_text('utf-8').replace('pytest --fast', 'echo ok').encode('utf-8')\n"
                 "        else:\n"
                 "            raw = pathlib.Path(wf_file).read_bytes()\n"
                 "        print(json.dumps({'encoding': 'base64', 'content': base64.b64encode(raw).decode('ascii')}))\n"
@@ -1130,10 +1161,10 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
                 def _snap_managed() -> Dict[str, bytes]:
                     return {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file() and ".git" not in p.parts}
 
-                # [B3] --contract-gate5 refused when remote trunk lacks deployed/valid verify workflow OR has continue-on-error: true!
+                # [B3] --contract-gate5 refused when remote trunk lacks deployed/valid verify workflow, missing runs-on, bad PR types, noop light, OR continue-on-error: true!
                 os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
                 snap_exp = _snap_managed()
-                for bad_remote_wf in ("missing", "invalid_yaml", "continue_on_error"):
+                for bad_remote_wf in ("missing", "invalid_yaml", "continue_on_error", "missing_runs_on", "closed_pr_type", "noop_light"):
                     os.environ["MOCK_GH_REMOTE_WF_MODE"] = bad_remote_wf
                     with self.assertRaises(ValueError, msg=f"[B3] --contract-gate5 accepted remote wf mode {bad_remote_wf}!"):
                         YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
