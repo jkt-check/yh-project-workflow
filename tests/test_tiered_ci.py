@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Wave-1 runnable golden test suite for Tiered CI Dual-Workflow Contract (NS-2).
+
+Covers:
+  1. Single-source Tier classifier ([C4], [N1]) including Gate 4b differential parity & anti-*.txt.
+  2. Controlled GitHub REST client & Gate 4c attempt-scoped attestation evaluator ([C1], [C2], [C3], [B3]-[B6]).
+  3. legacy_ci_audit across PyYAML & Ruby backends + consumer compatibility ([B2], [C8]).
+  4. Dual-playbook Section 4.2/4.3 parsed Ruleset isomorphism guard ([B8], [C8]).
+  5. 5-bucket YAML ownership, legacy apply isolation, two-round rebuild idempotency, closed-form condition
+     rewriting, unconditional Setup fencing, anchor & continue-on-error guards ([B1], [B7], [B8], [C6]).
+"""
+import http.client
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+YH_WF_PATH = REPO_ROOT / "scripts" / "yh-wf.py"
+CLI_PB_PATH = REPO_ROOT / "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md"
+ORCA_PB_PATH = REPO_ROOT / "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md"
+GATE_WF_PATH = REPO_ROOT / ".github" / "workflows" / "agent-pr-gate.yml"
+
+
+def _load_yh_wf():
+    spec = importlib.util.spec_from_file_location("yh_wf_mod", YH_WF_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+YH = _load_yh_wf()
+
+SHA_BASE = "1" * 40
+SHA_OLD_P = "2" * 40
+SHA_HEAD = "a" * 40
+SHA_OTHER = "b" * 40
+SHA_MERGE_GOOD = "c" * 40
+SHA_MERGE_STALE = "d" * 40
+
+
+def _make_attest_step(
+    *,
+    repo: str = "acme/app",
+    pr: int = 42,
+    head: str = SHA_HEAD,
+    base: str = "main",
+    basesha: str = SHA_BASE,
+    tested: str = SHA_MERGE_GOOD,
+    mode: str = "merge",
+    p1: str = SHA_BASE,
+    p2: str = SHA_HEAD,
+    wf: str = ".github/workflows/agent-pr-verify.yml",
+    run_id: int = 1001,
+    attempt: int = 1,
+    tier: str = "light",
+    status: str = "completed",
+    conclusion: Optional[str] = "success",
+) -> dict:
+    name = (
+        f"Verify Attestation [repo={repo} pr={pr} head={head} base={base} basesha={basesha} "
+        f"tested={tested} mode={mode} p1={p1} p2={p2} wf={wf} run={run_id} attempt={attempt} tier={tier}]"
+    )
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+class _MockGitHubServer:
+    """Thread-backed local HTTP server simulating GitHub REST endpoints."""
+
+    def __init__(self, handler_fn: Callable[[str, Dict[str, str]], Tuple[int, Dict[str, str], bytes]]) -> None:
+        self._handler_fn = handler_fn
+        self.requests: List[str] = []
+        outer = self
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                outer.requests.append(self.path)
+                st, hdrs, body = outer._handler_fn(self.path, dict(self.headers.items()))
+                self.send_response(st)
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def address_string(self) -> str:
+                return "127.0.0.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        self._srv = HTTPServer(("127.0.0.1", 0), _H)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thr = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockGitHubServer":
+        self._thr.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+        self._thr.join(timeout=5)
+
+
+def _extract_rulesets_from_section43(sec43_text: str) -> List[dict]:
+    """Parse every JSON Ruleset heredoc block from playbook Section 4.3."""
+    blocks = re.findall(r"<<'JSON'[^\n]*\n(.*?)\nJSON\b", sec43_text, flags=re.S)
+    parsed = [json.loads(b) for b in blocks]
+    for obj in parsed:
+        if obj.get("target") == "branch" and isinstance(obj.get("name"), str):
+            obj["name"] = obj["name"].replace("-orca-", "-")
+    return parsed
+
+
+def _eval_gh_tier_expr(expr: str, tier: str, *, base: str = "abc", head: str = "def", actor: str = "dev") -> bool:
+    """Minimal safe evaluator for migrated GitHub Actions tier expressions across all 4 tiers."""
+    s = expr.strip()
+    m = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s, flags=re.S)
+    if m:
+        s = m.group(1).strip()
+    py_expr = (
+        s.replace("steps.tier.outputs.tier", repr(tier))
+        .replace("steps.tier.outputs.base", repr(base))
+        .replace("steps.tier.outputs.head", repr(head))
+        .replace("github.actor", repr(actor))
+        .replace("success()", "True")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+    )
+    return bool(eval(py_expr, {"__builtins__": {}}, {}))  # noqa: S307
+
+
+class TestTierClassifierGolden(unittest.TestCase):
+    """Wave-1 Suite 1: Tier classifier positive/negative, Gate 4b parity & [N1] anti-*.txt."""
+
+    def test_precedence_and_core_tiers(self) -> None:
+        self.assertEqual(YH.classify_pr_tier("push", "main", "main", False, [], ["README.md"]), "heavy")
+        self.assertEqual(YH.classify_pr_tier("merge_group", "main", "main", False, [], ["README.md"]), "heavy")
+        self.assertEqual(YH.classify_pr_tier("pull_request", "main", "feat/parent", False, ["full-ci"], ["src/a.py"]), "skip")
+        self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", True, ["full-ci"], ["src/a.py"]), "skip")
+        self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", False, [], []), "light")
+        self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", False, [], ["README.md", "docs/guide.md", "LICENSE.txt", ".gitignore"]), "docs-skip")
+        self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", False, [], ["src/app.py"]), "light")
+
+    def test_n1_anti_txt_and_docs_scripts_never_docs_skip(self) -> None:
+        for p in ("CMakeLists.txt", "requirements.txt", "requirements-dev.txt", "constraints.txt", "docs/build.sh", "docs/schema.json"):
+            self.assertEqual(
+                YH.classify_pr_tier("pull_request", "main", "main", False, [], [p]),
+                "light",
+                f"[N1] {p} MUST NOT route to docs-skip!",
+            )
+
+    def test_heavy_labels_and_protected_exec_paths(self) -> None:
+        for lbl in ("contract-spine", "breaking-change", "release-train", "full-ci"):
+            self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", False, [lbl], ["README.md"]), "heavy")
+        for p in (
+            ".github/workflows/ci.yml",
+            "scripts/local-peer-review.sh",
+            "scripts/release-preflight.sh",
+            ".contract-paths",
+            ".agents/skills/ship-stack/SKILL.md",
+            ".claude/commands/ship-release.md",
+        ):
+            self.assertEqual(YH.classify_pr_tier("pull_request", "main", "main", False, [], [p]), "heavy")
+
+    def test_source_repo_executable_markdown_and_compiler_protection(self) -> None:
+        for heavy_p in (
+            "MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md",
+            "ORCA_FLEET_GOVERNANCE_PLAYBOOK.md",
+            "skills/yh-workflow-bootstrap/references/MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md",
+            "skills/yh-workflow-bootstrap/references/ORCA_FLEET_GOVERNANCE_PLAYBOOK.md",
+            "scripts/yh-wf.py",
+            "skills/yh-workflow-bootstrap/scripts/yh-wf.py",
+            "scripts/verify-playbooks.py",
+        ):
+            self.assertEqual(
+                YH.classify_pr_tier(
+                    "pull_request", "main", "main", False, [], [heavy_p],
+                    heavy_path_regex=YH.SOURCE_REPO_HEAVY_PATH_REGEX,
+                    docs_skip_exclude_regex=YH.SOURCE_REPO_DOCS_SKIP_EXCLUDE_REGEX,
+                ),
+                "heavy",
+                f"[C4] source-repo executable artifact {heavy_p} must route heavy!",
+            )
+        self.assertEqual(
+            YH.classify_pr_tier(
+                "pull_request", "main", "main", False, [], ["skills/ship-stack/SKILL.md"],
+                heavy_path_regex=YH.SOURCE_REPO_HEAVY_PATH_REGEX,
+                docs_skip_exclude_regex=YH.SOURCE_REPO_DOCS_SKIP_EXCLUDE_REGEX,
+            ),
+            "light",
+        )
+        self.assertEqual(
+            YH.classify_pr_tier(
+                "pull_request", "main", "main", False, [], ["README.md", "docs/agent-playbooks/04-pr-governance-and-rework.md"],
+                heavy_path_regex=YH.SOURCE_REPO_HEAVY_PATH_REGEX,
+                docs_skip_exclude_regex=YH.SOURCE_REPO_DOCS_SKIP_EXCLUDE_REGEX,
+            ),
+            "docs-skip",
+        )
+
+    def test_gate4b_differential_parity_and_custom_contract_bounds(self) -> None:
+        wf_txt = GATE_WF_PATH.read_text(encoding="utf-8")
+        m_awk = re.search(r"if awk -v p=\"\$cfile\" 'BEGIN \{(.*?)\n            \}'; then", wf_txt, re.S)
+        self.assertIsNotNone(m_awk, "Failed to locate Gate 4b awk matcher in agent-pr-gate.yml")
+        awk_prog = "BEGIN {" + m_awk.group(1) + "\n}"  # type: ignore[union-attr]
+        samples = [
+            "db/migrations/001_init.sql", "alembic/versions/abc.py", "prisma/schema.prisma", "schema.sql",
+            "src/drizzle/user_schema.ts", "db/schema.rb", "api/v1/user.proto", "proto/events.json",
+            "api/schema.graphql", "openapi.yaml", "swagger.json", "openapi/v2.json",
+            "packages/shared-types/order.ts", "src-tauri/capabilities/main.json",
+            "tests/migrations/001_test.sql", "docs/openapi.yaml", "src/regular_service.py",
+        ]
+        for sample in samples:
+            rc = subprocess.run(["awk", "-v", f"p={sample}", awk_prog], check=False).returncode
+            tier = YH.classify_pr_tier("pull_request", "main", "main", False, [], [sample])
+            if rc == 0:
+                self.assertEqual(tier, "heavy", f"[C4] Gate 4b hit {sample} but classifier returned {tier}")
+            else:
+                self.assertNotEqual(tier, "heavy", f"[C4] Gate 4b skipped {sample} but classifier returned heavy")
+        self.assertEqual(
+            YH.classify_pr_tier("pull_request", "main", "main", False, [], ["core/rpc/wire.py"], custom_contract_bounds=["core/rpc/**"]),
+            "heavy",
+        )
+        self.assertEqual(
+            YH.classify_pr_tier("pull_request", "main", "main", False, [], ["core/rpc/test_wire.py"], custom_contract_bounds=["core/rpc/**"]),
+            "light",
+        )
+
+    def test_unknown_tier_and_invalid_regex_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            YH.tier_rank("medium")
+        with self.assertRaises(ValueError):
+            YH.tier_rank("")
+        with self.assertRaises(ValueError):
+            YH.classify_pr_tier("pull_request", "main", "main", False, [], ["a.py"], heavy_path_regex="[unclosed")
+        with self.assertRaises(ValueError):
+            YH.classify_pr_tier("pull_request", "main", "main", False, [], ["a.py"], docs_skip_exclude_regex="a\nb")
+
+
+class TestGitHubRestAndGate4cGolden(unittest.TestCase):
+    """Wave-1 Suite 2: REST client deadlines/IncompleteRead/signals & Gate 4c closed-form state machine."""
+
+    def test_live_pr_metadata_error_classification_retries_deadlines_and_incomplete_read(self) -> None:
+        valid_pr = {
+            "head": {"sha": SHA_HEAD},
+            "base": {"ref": "main", "sha": SHA_BASE},
+            "draft": False,
+            "labels": [{"name": "full-ci"}],
+        }
+        code, meta = YH.resolve_live_pr_metadata("http://127.0.0.1:1", "acme/app", 42, SHA_HEAD, "")
+        self.assertEqual((code, meta), ("AUTH_FORBIDDEN", None))
+
+        with _MockGitHubServer(lambda p, h: (200, {}, json.dumps(valid_pr).encode())) as srv:
+            code, meta = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok")
+            self.assertEqual(code, "OK_LIVE")
+            self.assertEqual(meta["labels"], ["full-ci"])  # type: ignore[index]
+            code_sup, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_OTHER, "tok")
+            self.assertEqual(code_sup, "SUPERSEDED")
+
+        for st in (401, 403):
+            with _MockGitHubServer(lambda p, h, _s=st: (_s, {}, b'{"message":"denied"}')) as srv:
+                code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok", sleep_fn=lambda _: None)
+                self.assertEqual(code, "AUTH_FORBIDDEN")
+                self.assertEqual(len(srv.requests), 1)
+
+        state = {"n": 0}
+
+        def _rl_recover(p: str, h: Dict[str, str]) -> Tuple[int, Dict[str, str], bytes]:
+            state["n"] += 1
+            return (429, {"Retry-After": "0"}, b"{}") if state["n"] == 1 else (200, {}, json.dumps(valid_pr).encode())
+
+        with _MockGitHubServer(_rl_recover) as srv:
+            code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok", sleep_fn=lambda _: None)
+            self.assertEqual(code, "OK_LIVE")
+            self.assertEqual(len(srv.requests), 2)
+
+        with _MockGitHubServer(lambda p, h: (429, {"Retry-After": "120"}, b"{}")) as srv:
+            code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok", sleep_fn=lambda _: None, total_budget=35.0)
+            self.assertEqual(code, "RATE_LIMITED")
+            self.assertEqual(len(srv.requests), 1)
+
+        state503 = {"n": 0}
+
+        def _503_recover(p: str, h: Dict[str, str]) -> Tuple[int, Dict[str, str], bytes]:
+            state503["n"] += 1
+            return (503, {}, b"unavailable") if state503["n"] < 3 else (200, {}, json.dumps(valid_pr).encode())
+
+        with _MockGitHubServer(_503_recover) as srv:
+            code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok", sleep_fn=lambda _: None)
+            self.assertEqual(code, "OK_LIVE")
+            self.assertEqual(len(srv.requests), 3)
+
+        with _MockGitHubServer(lambda p, h: (503, {}, b"down")) as srv:
+            code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok", sleep_fn=lambda _: None)
+            self.assertEqual(code, "TRANSIENT_ERROR")
+            self.assertEqual(len(srv.requests), 3)
+
+        # [B6] Single-request >10s/40s elapsed clock, multi-page >35s elapsed clock, connect timeout <=5s, IncompleteRead across all 3 endpoints!
+        now = {"t": 0.0}
+        seen_timeouts: List[float] = []
+
+        class _SlowResp(io.BytesIO):
+            def __init__(self, payload: bytes, advance: float, clock_box: Dict[str, float]) -> None:
+                super().__init__(payload)
+                self._adv = advance
+                self._clock_box = clock_box
+                self._advanced = False
+
+            def read(self, *a: Any, **kw: Any) -> bytes:
+                if not self._advanced:
+                    self._clock_box["t"] += self._adv
+                    self._advanced = True
+                return super().read(*a, **kw)
+
+            def __enter__(self) -> "_SlowResp":
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                return
+
+        def _slow_40s_opener(req: Any, timeout: float = 10.0) -> Any:
+            seen_timeouts.append(timeout)
+            return _SlowResp(json.dumps(valid_pr).encode(), 40.0, now)
+
+        code_40s, _ = YH.resolve_live_pr_metadata(
+            "http://127.0.0.1:1", "acme/app", 42, SHA_HEAD, "tok",
+            opener=_slow_40s_opener, clock_fn=lambda: now["t"], sleep_fn=lambda s: now.__setitem__("t", now["t"] + s),
+        )
+        self.assertEqual(code_40s, "TRANSIENT_ERROR")
+        self.assertTrue(all(t <= 5.0 for t in seen_timeouts), f"[B6] connect timeout exceeded 5s: {seen_timeouts}")
+
+        # IncompleteRead on all 3 endpoints cleanly returns TRANSIENT_ERROR (never escapes!)
+        def _incomplete_opener(req: Any, timeout: float = 10.0) -> Any:
+            raise http.client.IncompleteRead(b"partial")
+
+        code_ir1, _ = YH.resolve_live_pr_metadata("http://127.0.0.1:1", "acme/app", 42, SHA_HEAD, "tok", opener=_incomplete_opener, sleep_fn=lambda _: None)
+        self.assertEqual(code_ir1, "TRANSIENT_ERROR")
+
+        live_meta = {"pr": 42, "head_sha": SHA_HEAD, "base_ref": "main", "base_sha": SHA_BASE, "draft": False, "labels": []}
+        st_ir2, _, _ = YH.evaluate_gate4c_runs(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", lambda _: None, lambda a, b: True,
+            opener=_incomplete_opener, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(st_ir2, "TRANSIENT_ERROR")
+
+        # [B6] 3-page pagination exceeding 35s total budget (advancing now_p by 19s per page -> fails on page 2 BEFORE jobs endpoint is ever reached!)
+        now_p = {"t": 0.0}
+        pages_hit = {"runs": 0, "jobs": 0}
+        run_one = {"id": 1001, "run_attempt": 1, "path": ".github/workflows/agent-pr-verify.yml", "status": "completed", "conclusion": "success", "head_sha": SHA_HEAD}
+
+        def _paged_slow_opener(req: Any, timeout: float = 10.0) -> Any:
+            url = req.full_url
+            if "/actions/runs?" in url:
+                pages_hit["runs"] += 1
+                # Each page takes 9s (<10s per-request) across 3 pages; page 1 (9s) + page 2 (18s) + page 3 (27s) OK vs 19s -> exceeds 35s budget on page 2!
+                return _SlowResp(json.dumps({"total_count": 250, "workflow_runs": [run_one] * 100}).encode(), 19.0, now_p)
+            pages_hit["jobs"] += 1
+            return _SlowResp(json.dumps({"total_count": 0, "jobs": []}).encode(), 0.1, now_p)
+
+        st_pg_slow, det_pg, _ = YH.evaluate_gate4c_runs(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", lambda _: None, lambda a, b: True,
+            opener=_paged_slow_opener, clock_fn=lambda: now_p["t"], sleep_fn=lambda s: now_p.__setitem__("t", now_p["t"] + s),
+            per_req_timeout=25.0, total_budget=35.0,
+        )
+        self.assertEqual(st_pg_slow, "TRANSIENT_ERROR")
+        self.assertEqual(det_pg, "runs_api_error")
+        self.assertEqual(pages_hit["runs"], 2, f"[B6] Expected pagination abort on page 2, hit={pages_hit}")
+        self.assertEqual(pages_hit["jobs"], 0, "[B6] Pagination budget did not abort before hitting jobs endpoint!")
+
+        def _jobs_incomplete_opener(req: Any, timeout: float = 10.0) -> Any:
+            if "/actions/runs?" in req.full_url:
+                return _SlowResp(json.dumps({"total_count": 1, "workflow_runs": [run_one]}).encode(), 0.1, now)
+            raise http.client.IncompleteRead(b"partial-jobs")
+
+        st_ir3, _, _ = YH.evaluate_gate4c_runs(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", lambda _: None, lambda a, b: True,
+            opener=_jobs_incomplete_opener, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(st_ir3, "TRANSIENT_ERROR")
+
+        # [B6] Cancellation signal exit codes (SIGTERM -> 143, SIGINT -> 130)
+        for sig, exp_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", f"import importlib.util,os,signal; s=importlib.util.spec_from_file_location('m',{str(YH_WF_PATH)!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.install_cancellation_handlers(); os.kill(os.getpid(), {int(sig)})"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, exp_rc, f"[B6] Signal {sig} expected exit {exp_rc}, got {proc.returncode}")
+
+        # [B5] Missing required keys & malformed schemas on pulls/{N}
+        bad_payloads = [
+            b"{not-json", b"[]",
+            json.dumps({"head": {"sha": SHA_HEAD}, "base": {"ref": "main", "sha": SHA_BASE}, "labels": []}).encode(),  # missing draft
+            json.dumps({**valid_pr, "draft": "false"}).encode(),
+            json.dumps({**valid_pr, "head": {"sha": "short"}}).encode(),
+            json.dumps({**valid_pr, "labels": [{"name": ""}]}).encode(),
+        ]
+        for bp in bad_payloads:
+            with _MockGitHubServer(lambda p, h, _b=bp: (200, {}, _b)) as srv:
+                code, _ = YH.resolve_live_pr_metadata(srv.base_url, "acme/app", 42, SHA_HEAD, "tok")
+                self.assertEqual(code, "MALFORMED_RESPONSE")
+
+    def test_gate4c_b3_b4_b5_b6_strict_isolation_states_and_schemas(self) -> None:
+        live_meta = {"pr": 42, "head_sha": SHA_HEAD, "base_ref": "main", "base_sha": SHA_BASE, "draft": False, "labels": []}
+        parents_map = {SHA_MERGE_GOOD: (SHA_BASE, SHA_HEAD), SHA_MERGE_STALE: (SHA_OLD_P, SHA_HEAD)}
+        git_parents = lambda sha: parents_map.get(sha)
+        git_is_anc = lambda a, b: True
+
+        self.assertTrue(YH.verify_tested_tree_identity(SHA_MERGE_GOOD, "merge", SHA_BASE, SHA_HEAD, SHA_BASE, SHA_HEAD, git_parents, git_is_anc))
+        self.assertFalse(YH.verify_tested_tree_identity(SHA_MERGE_STALE, "merge", SHA_OLD_P, SHA_HEAD, SHA_BASE, SHA_HEAD, git_parents, git_is_anc))
+        self.assertFalse(YH.verify_tested_tree_identity(SHA_MERGE_STALE, "merge", SHA_BASE, SHA_HEAD, SHA_BASE, SHA_HEAD, git_parents, git_is_anc))
+        self.assertTrue(YH.verify_tested_tree_identity(SHA_HEAD, "head", "none", "none", SHA_BASE, SHA_HEAD, git_parents, git_is_anc))
+
+        def _run_eval(runs_payload: dict, jobs_by_path: Dict[str, Tuple[int, dict]], req_tier: str = "light", **extra: Any) -> Tuple[str, str]:
+            def _h(path: str, hdrs: Dict[str, str]) -> Tuple[int, Dict[str, str], bytes]:
+                if "/actions/runs?" in path:
+                    return 200, {}, json.dumps(runs_payload).encode()
+                for prefix, (st, body) in jobs_by_path.items():
+                    if path.startswith(prefix):
+                        return st, {}, json.dumps(body).encode()
+                return 404, {}, b"{}"
+
+            with _MockGitHubServer(_h) as srv:
+                st, det, _ = YH.evaluate_gate4c_runs(
+                    srv.base_url, "acme/app", 42, live_meta, req_tier, "tok", git_parents, git_is_anc, sleep_fn=lambda _: None, **extra
+                )
+                return st, det
+
+        run_ok = {"id": 1001, "run_attempt": 1, "path": ".github/workflows/agent-pr-verify.yml", "status": "completed", "conclusion": "success", "head_sha": SHA_HEAD, "pull_requests": [{"number": 42}]}
+        jobs_ok = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok)}, "light")[0], "Satisfied")
+
+        # Escalation -> Insufficient; rerun attempt=2 heavy -> Satisfied
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok)}, "heavy")[0], "Insufficient")
+        run_a2 = {**run_ok, "run_attempt": 2}
+        jobs_a2 = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(run_id=1001, attempt=2, tier="heavy"),
+            {"name": YH.TIER_STEP_NAMES["heavy"], "status": "completed", "conclusion": "success"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_a2]}, {"/repos/acme/app/actions/runs/1001/attempts/2/jobs": (200, jobs_a2)}, "heavy")[0], "Satisfied")
+
+        # [B3] Wrong pull_requests hint on newer FAILED run MUST NOT skip to older successful run!
+        run_wrong_hint = {**run_ok, "id": 2001, "conclusion": "failure", "pull_requests": [{"number": 99}]}
+        jobs_wrong_hint = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "failure", "steps": [
+            _make_attest_step(pr=42, run_id=2001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "failure"},
+        ]}]}
+        self.assertEqual(
+            _run_eval({"total_count": 2, "workflow_runs": [run_wrong_hint, run_ok]}, {
+                "/repos/acme/app/actions/runs/2001/attempts/1/jobs": (200, jobs_wrong_hint),
+                "/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok),
+            }, "light")[0],
+            "Failed",
+        )
+        # [B3] Failed attestation carrying pr=99 OR wrong attempt carrying pr=99 MUST NOT skip to older run!
+        run_bad_att_pr = {**run_ok, "id": 2002, "run_attempt": 2, "conclusion": "failure"}
+        for bad_att in (
+            _make_attest_step(pr=99, run_id=2002, attempt=2, tier="light", conclusion="failure"),
+            _make_attest_step(pr=99, run_id=2002, attempt=1, tier="light", conclusion="success"),  # wrong attempt!
+        ):
+            jobs_ba = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "failure", "steps": [bad_att]}]}
+            self.assertEqual(
+                _run_eval({"total_count": 2, "workflow_runs": [run_bad_att_pr, run_ok]}, {
+                    "/repos/acme/app/actions/runs/2002/attempts/2/jobs": (200, jobs_ba),
+                    "/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok),
+                }, "light")[0],
+                "Failed",
+            )
+        # [B3] Legitimate completed+successful+identity-bound PR #99 run sharing SHA IS safely excluded!
+        run_legit_99 = {**run_ok, "id": 2003, "pull_requests": []}
+        jobs_legit_99 = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(pr=99, run_id=2003, attempt=1, tier="heavy"),
+            {"name": YH.TIER_STEP_NAMES["heavy"], "status": "completed", "conclusion": "success"},
+        ]}]}
+        self.assertEqual(
+            _run_eval({"total_count": 2, "workflow_runs": [run_legit_99, run_ok]}, {
+                "/repos/acme/app/actions/runs/2003/attempts/1/jobs": (200, jobs_legit_99),
+                "/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok),
+            }, "heavy")[0],
+            "Insufficient",
+        )
+
+        # [B4] Post-step failure / job failure while run is in_progress -> MUST return Failed (NEVER Satisfied!)
+        run_ip = {**run_ok, "status": "in_progress", "conclusion": None}
+        jobs_post_fail = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "failure", "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+            {"name": "Upload Report", "status": "completed", "conclusion": "failure"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ip]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_post_fail)}, "light")[0], "Failed")
+
+        # [B4] Post-step still running after Tier: light succeeded -> Pending (not prematurely Satisfied!)
+        jobs_post_ip = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "in_progress", "conclusion": None, "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+            {"name": "Upload Report", "status": "in_progress", "conclusion": None},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ip]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_post_ip)}, "light")[0], "Pending")
+
+        # [B4] Duplicate Tier step names -> Failed; Unknown Tier step -> Failed; Queued run -> Pending; Valid in_progress -> Satisfied!
+        jobs_dup = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "skipped"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_dup)}, "light")[0], "Failed")
+
+        jobs_unk = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": "Tier: ultra — Unexpected", "status": "completed", "conclusion": "success"},
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_unk)}, "light")[0], "Failed")
+
+        run_queued = {**run_ok, "status": "queued", "conclusion": None}
+        jobs_queued = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "queued", "conclusion": None, "steps": []}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_queued]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_queued)}, "light")[0], "Pending")
+
+        jobs_setup_win = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "in_progress", "conclusion": None, "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": "Setup Node", "status": "in_progress", "conclusion": None},
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "queued", "conclusion": None},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ip]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_setup_win)}, "light"), ("Pending", "attested_setup_in_progress"))
+
+        jobs_valid_ip = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "in_progress", "conclusion": None, "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "in_progress", "conclusion": None},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ip]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_valid_ip)}, "light")[0], "Satisfied")
+
+        # [B4] run.status=in_progress with terminal failing run.conclusion MUST return Failed (NEVER Satisfied!)
+        for bad_run_conc in ("failure", "cancelled", "timed_out", "action_required"):
+            run_ip_bad = {**run_ip, "conclusion": bad_run_conc}
+            self.assertEqual(
+                _run_eval({"total_count": 1, "workflow_runs": [run_ip_bad]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_valid_ip)}, "light")[0],
+                "Failed",
+                f"[B4] run.status=in_progress with conclusion={bad_run_conc} returned non-Failed!",
+            )
+
+        # [C1] Stale merge commit M=merge(P,H) rejected as Insufficient!
+        jobs_stale = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light", tested=SHA_MERGE_STALE, p1=SHA_OLD_P, p2=SHA_HEAD),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "completed", "conclusion": "success"},
+        ]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_stale)}, "light")[0], "Insufficient")
+
+        # [B5] Missing required keys in runs/jobs/steps (zero KeyError!), early empty page -> MALFORMED_RESPONSE, jobs truncated even when target on page 1 -> PAGINATION_TRUNCATED!
+        run_no_conc = {k: v for k, v in run_ok.items() if k != "conclusion"}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_no_conc]}, {}, "light")[0], "MALFORMED_RESPONSE")
+        job_no_status = {"total_count": 1, "jobs": [{"name": "tiered-verify", "conclusion": "success", "steps": []}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, job_no_status)}, "light")[0], "MALFORMED_RESPONSE")
+        step_no_conc = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "completed", "conclusion": "success", "steps": [{"name": "x", "status": "completed"}]}]}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, step_no_conc)}, "light")[0], "MALFORMED_RESPONSE")
+        self.assertEqual(_run_eval({"total_count": 350, "workflow_runs": []}, {}, "light")[0], "MALFORMED_RESPONSE")
+        jobs_trunc_page1 = {"total_count": 350, "jobs": [jobs_ok["jobs"][0]] + [{"name": "other", "status": "completed", "conclusion": "success", "steps": []}] * 99}
+        self.assertEqual(_run_eval({"total_count": 1, "workflow_runs": [run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_trunc_page1)}, "light")[0], "PAGINATION_TRUNCATED")
+
+        # [B3]/[C3] Attempt 404 on newest completed run fails closed (never falls back to older run!)
+        run_new_404 = {**run_ok, "id": 2006, "run_attempt": 2}
+        self.assertEqual(_run_eval({"total_count": 2, "workflow_runs": [run_new_404, run_ok]}, {"/repos/acme/app/actions/runs/1001/attempts/1/jobs": (200, jobs_ok)}, "light")[0], "ATTEMPT_JOBS_MISSING")
+
+
+class TestLegacyCiAuditGolden(unittest.TestCase):
+    """Wave-1 Suite 3: legacy_ci_audit across BOTH PyYAML & Ruby backends ([B2]) + consumer compatibility."""
+
+    def test_audit_both_pyyaml_and_ruby_backends_and_consumer_compatibility(self) -> None:
+        backends: List[str] = []
+        try:
+            import yaml as _y  # noqa: F401
+            backends.append("pyyaml")
+        except ImportError:
+            pass
+        if shutil.which("ruby"):
+            backends.append("ruby")
+        self.assertTrue(len(backends) >= 1, "Expected at least one YAML backend (PyYAML or Ruby)")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self.assertEqual(YH.audit_legacy_ci_workflows(root), {"workflows": [], "unfiltered_pr_ci_count": 0})
+            wfd = root / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "agent-pr-gate.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
+            (wfd / "agent-pr-verify.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-str.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-arr.yml").write_text("on: [push, pull_request]\njobs: {t: {runs-on: ubuntu-latest}}\n", encoding="utf-8")
+            (wfd / "ci-map-unfiltered.yml").write_text("on:\n  push:\n    branches: [main]\n  pull_request:\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-map-filtered.yml").write_text("on:\n  pull_request:\n    paths: ['src/**']\nconcurrency:\n  group: g\n  cancel-in-progress: true\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-push-only.yaml").write_text("on: push\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-broken.yml").write_text("on: [broken\n", encoding="utf-8")
+
+            results_by_backend: Dict[str, dict] = {}
+            for bk in backends:
+                res = YH.audit_legacy_ci_workflows(root, force_backend=bk)
+                results_by_backend[bk] = res
+                by_f = {x["file"]: x for x in res["workflows"]}
+                self.assertNotIn(".github/workflows/agent-pr-gate.yml", by_f)
+                self.assertNotIn(".github/workflows/agent-pr-verify.yml", by_f)
+                self.assertEqual(by_f[".github/workflows/ci-str.yml"]["risk_flag"], "unfiltered_pr_ci", f"[{bk}] string on: pull_request missed!")
+                self.assertEqual(by_f[".github/workflows/ci-arr.yml"]["risk_flag"], "unfiltered_pr_ci", f"[{bk}] array on: missed!")
+                self.assertEqual(by_f[".github/workflows/ci-map-unfiltered.yml"]["risk_flag"], "unfiltered_pr_ci", f"[{bk}] mapping on: pull_request missed!")
+                self.assertEqual(by_f[".github/workflows/ci-map-filtered.yml"]["risk_flag"], "none")
+                self.assertTrue(by_f[".github/workflows/ci-map-filtered.yml"]["has_paths_filter"])
+                self.assertTrue(by_f[".github/workflows/ci-map-filtered.yml"]["has_cancel_in_progress"])
+                self.assertEqual(by_f[".github/workflows/ci-push-only.yaml"]["risk_flag"], "none")
+                self.assertEqual(by_f[".github/workflows/ci-broken.yml"]["risk_flag"], "parse_error")
+                self.assertEqual(res["unfiltered_pr_ci_count"], 3)
+                # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
+                real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
+                self.assertEqual(real_res["unfiltered_pr_ci_count"], 1, f"[{bk}] missed real verify.yml unfiltered_pr_ci!")
+            if len(backends) == 2:
+                self.assertEqual(results_by_backend["pyyaml"], results_by_backend["ruby"])
+
+        # Consumer compatibility: missing legacy_ci_audit, missing fields, unknown future enums
+        self.assertEqual(YH.summarize_legacy_ci_audit({})["workflows"], [])
+        s_future = YH.summarize_legacy_ci_audit({
+            "legacy_ci_audit": {"workflows": [
+                {"file": ".github/workflows/new.yml", "risk_flag": "future_v9_risk", "parse_status": "partial"},
+                {"file": ".github/workflows/minimal.yml"},
+            ]}
+        })
+        self.assertEqual(s_future["unknown_risk_count"], 2)
+        self.assertEqual(s_future["workflows"][0]["risk_flag"], "unknown_risk")
+        self.assertEqual(s_future["workflows"][0]["parse_status"], "unknown")
+
+
+class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
+    """Wave-1 Suites 4 & 5: Parsed Ruleset isomorphism ([B8]), legacy apply isolation ([B1]),
+    two-round independent-template rebuild ([B8]), closed-form condition migration ([B7]) & [C6]."""
+
+    def test_dual_playbook_parsed_rulesets_and_gate_isomorphism(self) -> None:
+        cli_pb = CLI_PB_PATH.read_text(encoding="utf-8")
+        orca_pb = ORCA_PB_PATH.read_text(encoding="utf-8")
+        cli_wf = YH.extract_fenced_blocks_in_section(cli_pb, r"^#### 4\.2 ")[0]
+        orca_wf = YH.extract_fenced_blocks_in_section(orca_pb, r"^#### 4\.2 ")[0]
+        self.assertEqual(
+            re.findall(r"^      - name: (Gate \w+)", cli_wf, flags=re.M),
+            re.findall(r"^      - name: (Gate \w+)", orca_wf, flags=re.M),
+        )
+        cli_43 = YH.extract_fenced_blocks_in_section(cli_pb, r"^#### 4\.3 ")[0]
+        orca_43 = YH.extract_fenced_blocks_in_section(orca_pb, r"^#### 4\.3 ")[0]
+        self.assertEqual(
+            set(re.findall(r'"([a-z0-9:_-]+)\|[0-9a-f]{6}\|', cli_43)),
+            set(re.findall(r'"([a-z0-9:_-]+)\|[0-9a-f]{6}\|', orca_43)),
+        )
+        cli_rs = _extract_rulesets_from_section43(cli_43)
+        orca_rs = _extract_rulesets_from_section43(orca_43)
+        self.assertEqual(len(cli_rs), 2, "Expected Branch + Tag rulesets in CLI Section 4.3")
+        self.assertEqual(cli_rs, orca_rs, "[B8] Normalized Branch/Tag Rulesets diverged between CLI and Orca!")
+        # [B8] Negative discrimination check: clearing Orca required_status_checks or changing conditions MUST fail equality!
+        mutated_checks = _extract_rulesets_from_section43(orca_43.replace('{ "context": "governance-and-verify" }', ""))
+        self.assertNotEqual(cli_rs, mutated_checks, "[B8] Ruleset isomorphism check failed to catch removed required_status_checks!")
+        mutated_cond = _extract_rulesets_from_section43(orca_43.replace("~DEFAULT_BRANCH", "refs/heads/dev"))
+        self.assertNotEqual(cli_rs, mutated_cond, "[B8] Ruleset isomorphism check failed to catch altered branch condition!")
+
+    def test_b1_legacy_apply_preserves_existing_gate4c_across_two_runs(self) -> None:
+        wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
+        gate4c_step = "      - name: Gate 4c — Custom Pre-existing Check\n        if: github.event_name == 'pull_request'\n        run: echo check4c\n"
+        custom_tail = (
+            "      - name: Setup Tool\n        run: echo setup\n"
+            "      - name: Gate 5 — Custom Tests\n        if: steps.shas.outputs.run_gate5 == 'true'\n        run: pytest -q\n"
+            "      - name: Post Upload\n        run: echo post\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "b1-legacy-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run([sys.executable, str(YH_WF_PATH), "apply", "--target", str(repo), "--owner", "acme", "--verify-cmd", "pytest -q", "--release-build-cmd", "python3 -m build"], check=True, capture_output=True)
+            wf_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
+            wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + custom_tail, wf_tpl, flags=re.S), encoding="utf-8")
+            # Run legacy apply TWICE consecutively -> Gate 4c, Setup, Gate 5, and Post MUST ALL survive with count == 1!
+            for rnd in (1, 2):
+                subprocess.run([sys.executable, str(YH_WF_PATH), "apply", "--target", str(repo), "--owner", "acme"], check=True, capture_output=True)
+                cur = wf_p.read_text("utf-8")
+                self.assertEqual(len(re.findall(r"Gate 4c — Custom Pre-existing Check", cur)), 1, f"[B1] Round {rnd} lost/duplicated Gate 4c!")
+                self.assertEqual(len(re.findall(r"Setup Tool", cur)), 1, f"[B1] Round {rnd} lost/duplicated Setup!")
+                self.assertEqual(len(re.findall(r"Gate 5 — Custom Tests", cur)), 1, f"[B1] Round {rnd} lost/duplicated Gate 5!")
+                self.assertEqual(len(re.findall(r"Post Upload", cur)), 1, f"[B1] Round {rnd} lost/duplicated Post!")
+
+    def test_five_bucket_two_round_rebuild_b7_conditions_anchors_and_continue_on_error(self) -> None:
+        wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
+        gate4c_step = "      - name: Gate 4c — Tiered Verify Freshness Guard\n        if: github.event_name == 'pull_request'\n        run: echo ok\n\n"
+        # Independent fresh Expanded template carrying 1 Gate 4c!
+        expanded_tpl = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + "      - name: Gate 5 — Project Build, Lint and Automated Tests\n        run: true\n", wf_tpl, flags=re.S)
+        tpl_prefix = expanded_tpl[: expanded_tpl.index("      - name: Gate 5 —")]
+
+        user_tail = (
+            "      - name: Setup Unconditional\n"
+            "        uses: actions/setup-go@v5\n"
+            "      - name: Setup Conditional\n"
+            "        if: (steps.shas.outputs.run_gate5 == 'true' && success())\n"
+            "        run: echo deps\n"
+            "      - name: Gate 5 — Custom Suite\n"
+            "        if: (steps.shas.outputs.run_gate5 == 'true' && success()) && steps.shas.outputs.base != ''\n"
+            "        working-directory: ./pkg\n"
+            "        shell: bash\n"
+            "        timeout-minutes: 20\n"
+            "        env: &buildenv\n"
+            "          BASE_SHA: ${{ steps.shas.outputs.base }}\n"
+            "          HEAD_SHA: ${{ steps.shas.outputs.head }}\n"
+            "        run: |\n"
+            "          go test ./...\n"
+            "      - name: Upload Coverage\n"
+            "        if: steps.shas.outputs.run_gate5 == 'true'\n"
+            "        env: *buildenv\n"
+            "        run: ./upload.sh\n"
+            "  extra-audit:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo sibling\n"
+        )
+        legacy_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: user_tail, wf_tpl, flags=re.S)
+
+        # [B8] Real 2-round rebuild from INDEPENDENT fresh Expanded template (Round 1: Legacy -> Expanded, Round 2: Expanded -> Expanded)!
+        def _rebuild_expanded(existing_wf: str, *, include_gate4c: bool = True) -> str:
+            bk = YH.classify_gate_workflow_buckets(existing_wf, include_gate4c=include_gate4c)
+            self.assertTrue(bk["migration_safe"], f"Blocked: {bk['migration_block_reason']}")
+            return tpl_prefix + bk["user_setup"] + bk["gate5_step"] + bk["user_post"] + bk["sibling_jobs"]
+
+        round1 = _rebuild_expanded(legacy_wf, include_gate4c=True)
+        round2 = _rebuild_expanded(round1, include_gate4c=True)
+        self.assertEqual(round1, round2, "[B8] Two-round Expanded rebuild was not idempotent!")
+        for marker in ("Gate 4c —", "Setup Unconditional", "Gate 5 — Custom Suite", "Upload Coverage", "extra-audit:"):
+            self.assertEqual(len(re.findall(re.escape(marker), round2)), 1, f"[B8] {marker} count != 1 after 2 rounds!")
+        # [B8] Negative discrimination check: legacy include_gate4c=False WOULD duplicate Gate 4c into 2 copies!
+        broken_round2 = _rebuild_expanded(round1, include_gate4c=False)
+        self.assertEqual(len(re.findall(r"Gate 4c —", broken_round2)), 2, "[B8] Rebuild check failed to discriminate duplicated Gate 4c!")
+
+        # [B7] Closed-form condition rewriting: balanced parens, SHA ref in if:, unconditional Setup fence across all 4 tiers!
+        b2 = YH.classify_gate_workflow_buckets(round2, include_gate4c=True)
+        ok, mig, reason = YH.migrate_gate5_buckets_to_verify_steps(b2)
+        self.assertTrue(ok, f"Migration failed: {reason}")
+        _, parsed_steps_doc = YH._load_yaml_doc_best_effort("steps:\n" + mig["user_setup"] + mig["heavy_step"] + mig["user_post"])
+        steps_list = parsed_steps_doc["steps"]
+        by_name = {s["name"]: s for s in steps_list}
+        setup_uncond_if = by_name["Setup Unconditional"]["if"]
+        setup_cond_if = by_name["Setup Conditional"]["if"]
+        heavy_if = by_name[YH.TIER_STEP_NAMES["heavy"]]["if"]
+        self.assertNotIn("steps.shas.outputs", heavy_if, f"[B7] Stale steps.shas.outputs remained in Gate 5 if: {heavy_if}")
+        self.assertIn("steps.tier.outputs.base", heavy_if, f"[B7] Gate 5 if lost remapped steps.tier.outputs.base: {heavy_if}")
+        self.assertEqual(heavy_if.count("("), heavy_if.count(")"), f"[B7] Unbalanced parens in migrated if: {heavy_if}")
+        # Verify exact execution semantics across all 4 tiers!
+        for tier in ("skip", "docs-skip", "light", "heavy"):
+            self.assertEqual(_eval_gh_tier_expr(setup_uncond_if, tier), tier in ("light", "heavy"), f"[B7] Unconditional setup wrong on tier={tier}: {setup_uncond_if}")
+            self.assertEqual(_eval_gh_tier_expr(setup_cond_if, tier), tier in ("light", "heavy"), f"[B7] Conditional setup wrong on tier={tier}: {setup_cond_if}")
+            self.assertEqual(_eval_gh_tier_expr(heavy_if, tier), tier == "heavy", f"[B7] Heavy step wrong on tier={tier}: {heavy_if}")
+        self.assertIn("working-directory: ./pkg", mig["heavy_step"])
+        self.assertIn("timeout-minutes: 20", mig["heavy_step"])
+        self.assertIn("env: &buildenv", mig["heavy_step"])
+        self.assertIn("env: *buildenv", mig["user_post"])
+        # [B7] Precedence preservation: (a || b) && run_gate5 && c MUST keep parens around (a || b)!
+        self.assertEqual(
+            YH._strip_run_gate5_guard_closed_form("(github.actor == 'a' || github.actor == 'b') && steps.shas.outputs.run_gate5 == 'true' && success()"),
+            "(github.actor == 'a' || github.actor == 'b') && success()",
+        )
+
+        # [N1] Non-if attributes (with:/env:) in Setup & Post MUST also remap steps.shas.outputs.run_gate5 == 'true'!
+        n1_tail = (
+            "      - name: Setup Deps\n"
+            "        with:\n"
+            "          install-deps: ${{ steps.shas.outputs.run_gate5 == 'true' }}\n"
+            "        uses: actions/setup-node@v4\n"
+            "      - name: Gate 5 — Suite\n"
+            "        if: steps.shas.outputs.run_gate5 == 'true'\n"
+            "        run: npm test\n"
+            "      - name: Post Notify\n"
+            "        env:\n"
+            "          RAN_VERIFY: ${{ steps.shas.outputs.run_gate5 == 'true' }}\n"
+            "        run: ./notify.sh\n"
+        )
+        ok_n1, mig_n1, r_n1 = YH.migrate_gate5_buckets_to_verify_steps(
+            YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + n1_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        )
+        self.assertTrue(ok_n1, f"[N1] Migration failed: {r_n1}")
+        self.assertNotIn("steps.shas.outputs.run_gate5", mig_n1["user_setup"] + mig_n1["user_post"])
+        self.assertIn("(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", mig_n1["user_setup"])
+        self.assertIn("(steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy')", mig_n1["user_post"])
+
+        # [B7] Multiline folded YAML if: MUST fail closed (preserving original workflow verbatim, NEVER duplicating continuation lines!)
+        folded_tail = (
+            "      - name: Gate 5 — Folded If\n"
+            "        if: (steps.shas.outputs.run_gate5 == 'true' &&\n"
+            "          success())\n"
+            "        run: go test ./...\n"
+        )
+        ok_fold, _, r_fold = YH.migrate_gate5_buckets_to_verify_steps(
+            YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + folded_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        )
+        self.assertFalse(ok_fold, "[B7] Multiline folded if: must fail closed instead of duplicating continuation lines!")
+        self.assertEqual(r_fold, "unmergeable_gate5_if")
+
+        # [B7] Unmergeable || with run_gate5 MUST fail closed!
+        or_tail = user_tail.replace(
+            "if: (steps.shas.outputs.run_gate5 == 'true' && success()) && steps.shas.outputs.base != ''",
+            "if: steps.shas.outputs.run_gate5 == 'true' || github.event_name == 'workflow_dispatch'",
+        )
+        or_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + or_tail, wf_tpl, flags=re.S)
+        ok_or, _, r_or = YH.migrate_gate5_buckets_to_verify_steps(YH.classify_gate_workflow_buckets(or_wf, include_gate4c=True))
+        self.assertFalse(ok_or)
+        self.assertEqual(r_or, "unmergeable_gate5_if")
+
+        # [C6] continue-on-error: true or expression fails closed; literal false allowed
+        for coe_val, exp_safe in (("true", False), ("${{ vars.SOFT }}", False), ("false", True)):
+            coe_tail = user_tail.replace("timeout-minutes: 20\n", f"timeout-minutes: 20\n        continue-on-error: {coe_val}\n")
+            coe_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + coe_tail, wf_tpl, flags=re.S)
+            bc = YH.classify_gate_workflow_buckets(coe_wf, include_gate4c=True)
+            self.assertEqual(bc["migration_safe"], exp_safe)
+            if not exp_safe:
+                self.assertEqual(bc["migration_block_reason"], "gate5_continue_on_error")
+
+        # [C6] Intra-user-bucket anchor succeeds; Cross-bucket anchor fails closed; Flow Gate 5 fails closed
+        intra_tail = "      - name: Setup Go\n        env: &setup_env\n          GOWORK: off\n        uses: actions/setup-go@v5\n      - name: Gate 5 — Aliased\n        env: *setup_env\n        run: go test ./...\n"
+        bi = YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + intra_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        self.assertTrue(bi["migration_safe"])
+        ok_i, mig_i, _ = YH.migrate_gate5_buckets_to_verify_steps(bi)
+        self.assertTrue(ok_i and "env: &setup_env" in mig_i["user_setup"] and "env: *setup_env" in mig_i["heavy_step"])
+
+        x_g4c = gate4c_step.replace("        run: echo ok\n", "        env: &gov_env\n          A: '1'\n        run: echo ok\n")
+        x_tail = user_tail.replace("        env: &buildenv\n          BASE_SHA: ${{ steps.shas.outputs.base }}\n          HEAD_SHA: ${{ steps.shas.outputs.head }}\n", "        env: *gov_env\n").replace("        env: *buildenv\n", "")
+        bx = YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: x_g4c + x_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        self.assertFalse(bx["migration_safe"])
+        self.assertEqual(bx["migration_block_reason"], "cross_bucket_yaml_anchor")
+
+        flow_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: "      - {name: Gate 5 — Flow, run: pytest}\n", wf_tpl, flags=re.S)
+        ok_f, _, r_f = YH.migrate_gate5_buckets_to_verify_steps(YH.classify_gate_workflow_buckets(flow_wf, include_gate4c=True))
+        self.assertFalse(ok_f)
+        self.assertIn(r_f, ("flow_style_gate5_unsupported", "unparseable_yaml"))
+
+
+def run_all() -> None:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not res.wasSuccessful():
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    run_all()
