@@ -2,6 +2,31 @@
 
 本文件记录 `yh-project-workflow` 套件（含跨客户端 `skills/`、`scripts/yh-wf.py` 确定性编译器以及 `Pure-CLI` / `Orca Fleet` 双同构自举母版）的所有重要变更。版本号遵循 [Semantic Versioning 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [3.4.1] - 2026-12-30
+
+对应母版版本：`MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` **`v3.4`** / `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` **`v2.4`**（100% 向后兼容 `v3.4.0`，支持一键无损热升级）。
+
+### Added
+
+- **双工作流三级分层 CI 与零停机 Expand-Contract 演进（PR #5、#6、#7）**：
+  - 将秒级元数据门禁 `.github/workflows/agent-pr-gate.yml`（`governance-and-verify` + `Gate 4c` 防绕过鲜度校验）与独立分级验证工作流 `.github/workflows/agent-pr-verify.yml`（`tiered-verify`，零 `edited`/`labeled`/`unlabeled` 触发、`cancel-in-progress: true`）彻底解耦——`gh pr edit` 修改 PR 描述零重测（~7s），非栈底与 Draft PR 走 `skip`，纯文档走 `docs-skip`，普通栈底小 PR 走快速 `light`（`--fast` ~1min），触碰契约/治理路径、`full-ci` 标签、`merge_group` 或 `push: main` 走全量 `heavy`。
+  - 新增 `yh-wf.py apply` 分级配置与生命周期栅栏参数（`--light-verify-cmd`、`--heavy-verify-cmd`、`--docs-skip-exclude`、`--heavy-path-regex`、`--allow-unconfigured-verify`、`--contract-gate5`），在确认远端 `rules/branches/{trunk}` 双检查 Ruleset 与 `agent-pr-verify.yml` 生效后方可安全剥离旧 `Gate 5`；`yh-wf.py inspect` 同步新增存量未过滤 PR CI 审计 `legacy_ci_audit`。
+  - 本仓 `.github/workflows/verify.yml` 接入同源共享分层核心，实现普通小 PR 走 `verify-light`（单 Python 3.12 `--fast`）跳过重型双版本矩阵、`push: main` / `tags: v*` / `heavy` 走全量 `verify-heavy`（Python 3.9 + 3.12）。
+- **按客户端分面安全去重（`--skills-mode repo|plugin`）（PR #7）**：
+  - 彻底解决安装全局 `yh-project-workflow` 插件后在 Antigravity `/` 菜单出现重复 `/ship-stack` 与 `/ship-release` 的问题。
+  - `yh-wf.py inspect` 分客户端上报 `yh_project_workflow_agents` 与严格核验 `installed_plugins.json` + `settings.json` 的 `yh_project_workflow_claude`，只读输出 `duplicate_skills_detected`、`duplicate_skill_surfaces` 与 `recommended_skills_mode`。
+  - 显式传入 `--skills-mode plugin` 时仅对已验证存在全局插件替代的客户端面跳过或原子清理冗余副本（例如仅装 Antigravity 插件时去重 `.agents/skills/ship-{stack,release}` 同时原样保留 `.claude/commands/` 自定义命令），严格拒绝仓库内外软链父目录删错并支持事务失败回滚；两份母版 Stage 4.3 `git add` 同步升级为动态感知已存在与已追踪删除路径（保持可选文件非强制暂存语义）。
+- **需求指北针 Plan-to-Diff 强制对账、小步流式合入与防评审泛化治理（PR #2、#3、#4）**：
+  - `/ship-stack` 确立默认 **1-PR 做完即合主干** 节奏与 `<= 5` 层微栈上限；新增自主 `plan` 跨模型评审封存（`plan-state.json`）并在 `r1` 强制做 Plan-to-Diff P1 对账，防止计划承诺静默缩水。
+  - 固化 **P0/P1 唯一阻断 + `<git-common-dir>/yh-workflow/minor-ledger.md` 持久 P2/P3 台账（`local-peer-review.sh minors`）**、**2 轮同构打回 `ISOMORPHIC_STOP_LOSS`（`exit 42`）止损**、**非安全边界防泛化 P1 门槛**，以及人类拍板裁决透传参数 `continue-sealed --human-approved --decision`（`human-decisions.md`）。
+- **发版建单与二进制资产发布解耦策略（PR #1）**：
+  - 新增 `DEFAULT_RELEASE_ASSET_PUBLISHER` 四态策略（`external-deploy`、`ci-workflow`、`source-only`、`local-explicit`，默认 Fail-Closed 禁止本地误传资产）、`scripts/release-preflight.sh publish-plan` 与 `verify-artifacts` 子命令。
+  - 支持源码仓自身显式 `--allow-self-dogfood` 闭环自举验真。
+
+### Changed
+
+- 更新 `README.md` 增补各客户端插件与存量业务仓一键更新指南，完善 `tests/test_tiered_ci.py` 20 项分级 CI、生命周期栅栏、分面去重及变异守护回归测试（全量 E2E 检查达 `92,055` 项）。
+
 ## [3.4.0] - 2026-12-24
 
 对应母版版本：`MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` **`v3.4`** / `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` **`v2.4`**。

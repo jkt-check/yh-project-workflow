@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | `MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` | `v3.4` | Pure-CLI（`Worktrunk` + `Antigravity (agy)` / `Claude Code` / `Codex` / `OpenCode` / `Cursor`） | 裸机自动补装依赖（零登录介入）、默认 `self` 无状态独立自审开箱闭环（可选 `cross` 双重异构评审）、三档 `effort` 路由、四维实机一图一测发版 |
 | `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` | `v2.4` | Orca Fleet（`orca.yaml` 多 Agent 桌面看板与远程 SSH Workspace） | 与 Pure-CLI `v3.4` 评审/门禁/发版内核 100% 同构，原生联动 Orca 看板状态与 Annotate AI Diff |
-| `skills/` + `scripts/yh-wf.py` | `v3.4.0` | 跨客户端插件与技能（`/yh-workflow-bootstrap`、`/ship-stack`、`/ship-release`） | 零 Token 转录漂移的只读探测、裸机安装脚本渲染、`configure-reviewer` 四层实时继承配置管理与保留自定义 `Gate 5` 的无损热升级 |
+| `skills/` + `scripts/yh-wf.py` | `v3.4.1` | 跨客户端插件与技能（`/yh-workflow-bootstrap`、`/ship-stack`、`/ship-release`） | 零 Token 转录漂移的只读探测、裸机安装脚本渲染、`configure-reviewer` 四层实时继承配置管理、分级 CI Expand-Contract、分客户端 Skill 去重（`--skills-mode plugin`）与无损热升级 |
 
 ## 一、 一键安装（支持主流 Agent 客户端）
 
@@ -45,7 +45,56 @@ gh repo clone jkt-check/yh-project-workflow
 python3 yh-project-workflow/scripts/yh-wf.py install-skills
 ```
 
-## 二、 核心设计亮点（`v3.4.0`）
+### 6. 后续版本更新方法（客户端插件 + 存量业务仓无损热升级）
+
+后续拉取本套件新版本分两步（均幂等、零破坏）：
+
+1. **第一步：更新本机全局插件 / 技能（按所用客户端选一项）**
+
+   - **Claude Code**：
+     ```bash
+     claude plugin marketplace update yh-project-workflow
+     claude plugin update yh-project-workflow@yh-project-workflow
+     ```
+     （更新后重启 Claude Code 会话生效。）
+   - **Google Antigravity（`agy`）**：
+     ```bash
+     # 方式 A（若插件目录保留了 .git，推荐单行快进更新）：
+     git -C ~/.gemini/config/plugins/yh-project-workflow pull --ff-only origin main
+
+     # 方式 B（从本地克隆重装，适合任意安装方式）：
+     git -C ./yh-project-workflow pull --ff-only origin main && \
+       agy plugin uninstall yh-project-workflow && \
+       agy plugin install ./yh-project-workflow
+     ```
+   - **Vercel `skills` CLI**：
+     ```bash
+     npx skills add jkt-check/yh-project-workflow
+     ```
+   - **离线 `install-skills` 安装**：
+     ```bash
+     git -C ./yh-project-workflow pull --ff-only origin main && \
+       python3 ./yh-project-workflow/scripts/yh-wf.py install-skills
+     ```
+
+2. **第二步：对已接入的存量业务仓库执行无损热升级**
+
+   - 在目标业务仓根目录对话中直接执行：
+     ```text
+     /yh-workflow-bootstrap 将当前项目治理基建无损热升级到最新 v3.4
+     ```
+   - 或直接运行命令行（已装全局插件并希望清理 Antigravity `/` 菜单重复 `/ship-stack`、`/ship-release` 时加 `--skills-mode plugin`；团队成员未装全局插件则保留默认 `--skills-mode repo`）：
+     ```bash
+     python3 ~/.gemini/config/plugins/yh-project-workflow/skills/yh-workflow-bootstrap/scripts/yh-wf.py apply \
+       --target /path/to/your-repo --flavor auto --skills-mode plugin
+     ```
+   - 若已完成双工作流升级并在 GitHub Branch Ruleset 中同时启用了 `governance-and-verify` 与 `tiered-verify`，可追加 `--contract-gate5` 剥离旧 `Gate 5` 使 `gh pr edit` 降到秒级：
+     ```bash
+     python3 ~/.gemini/config/plugins/yh-project-workflow/skills/yh-workflow-bootstrap/scripts/yh-wf.py apply \
+       --target /path/to/your-repo --flavor auto --contract-gate5
+     ```
+
+## 二、 核心设计亮点（`v3.4.1`）
 
 ### 1. 裸机自动补齐依赖 + 严格「只管安装、绝不介入登录」边界
 
