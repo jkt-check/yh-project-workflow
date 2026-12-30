@@ -1449,7 +1449,8 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                 # Explicitly disabled in settings.json -> MUST evaluate False!
                 settings_json.write_text(json.dumps({"enabledPlugins": {"yh-project-workflow@yh-mkt": False}}), encoding="utf-8")
                 self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B2] Disabled Claude plugin must not be detected as active!")
-                # [Q1] Corrupt JSON, non-dict JSON, wrong-type enabledPlugins, or non-boolean value MUST fail closed and NEVER delete .claude/commands!
+                # [Q1/B2] Corrupt JSON, non-dict JSON, wrong-type enabledPlugins, or non-boolean value MUST fail closed and preserve BOTH repo commands byte-for-byte!
+                orig_cl_rel_bytes = cl_rel.read_bytes()
                 for bad_label, bad_payload in (
                     ("corrupt_json", "{invalid-json"),
                     ("non_dict_root", '["not-a-dict"]'),
@@ -1468,8 +1469,8 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                     try:
                         with self.assertRaises(ValueError, msg=f"[Q1] Malformed settings.json ({bad_label}) allowed --skills-mode plugin!"):
                             YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin", "--dry-run"]))
-                        self.assertEqual(cl_stack.read_bytes(), custom_cl_bytes, f"[Q1] {bad_label} mutated .claude/commands/ship-stack.md!")
-                        self.assertTrue(cl_rel.is_file(), f"[Q1] {bad_label} deleted .claude/commands/ship-release.md!")
+                        self.assertEqual(cl_stack.read_bytes(), custom_cl_bytes, f"[Q1/B2] {bad_label} mutated .claude/commands/ship-stack.md!")
+                        self.assertEqual(cl_rel.read_bytes(), orig_cl_rel_bytes, f"[Q1/B2] {bad_label} mutated .claude/commands/ship-release.md!")
                     finally:
                         agy_backup_tmp.rename(agy_root_tmp)
                 # Enable in settings.json -> active!
@@ -1519,7 +1520,8 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                 self.assertFalse(ag_stack.exists() or ag_rel.exists() or cl_stack.exists() or cl_rel.exists())
                 self.assertTrue(user_skill.is_file())
 
-                # Standalone ~/.claude/commands/ship-{stack,release}.md detection still works without installed_plugins.json!
+                # Standalone ~/.claude/commands/ship-{stack,release}.md detection still works without installed_plugins.json,
+                # AND [B1] fails closed when ~/.claude/settings.json is corrupt while preserving BOTH repo commands byte-for-byte!
                 inst_json.unlink()
                 self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"])
                 gl_cl_cmds = fake_home / ".claude" / "commands"
@@ -1527,6 +1529,17 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                 (gl_cl_cmds / "ship-stack.md").write_text("# cmd\n", encoding="utf-8")
                 (gl_cl_cmds / "ship-release.md").write_text("# cmd\n", encoding="utf-8")
                 self.assertTrue(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B2] Standalone global ~/.claude/commands detection regressed!")
+                # [B1] Coexistence of standalone global commands + corrupt settings.json MUST fail closed!
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "repo"]))
+                b1_stack_bytes = cl_stack.read_bytes()
+                b1_rel_bytes = cl_rel.read_bytes()
+                settings_json.write_text("{corrupt-settings-json", encoding="utf-8")
+                self.assertFalse(YH.detect_host_plugins()["yh_project_workflow_claude"], "[B1] Standalone commands bypassed corrupt settings.json!")
+                shutil.rmtree(fake_home / ".gemini")
+                with self.assertRaises(ValueError, msg="[B1] Corrupt settings.json + standalone commands allowed --skills-mode plugin!"):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin", "--dry-run"]))
+                self.assertEqual(cl_stack.read_bytes(), b1_stack_bytes, "[B1] ship-stack.md mutated on corrupt settings.json!")
+                self.assertEqual(cl_rel.read_bytes(), b1_rel_bytes, "[B1] ship-release.md mutated on corrupt settings.json!")
             finally:
                 if orig_home is None:
                     os.environ.pop("HOME", None)

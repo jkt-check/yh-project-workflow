@@ -6821,13 +6821,39 @@ def detect_host_tools() -> Dict[str, bool]:
     return found
 
 
+def _load_claude_enabled_plugins_strict(home: pathlib.Path) -> Optional[Dict[str, object]]:
+    """Load ~/.claude/settings.json enabledPlugins fail-closed:
+    returns {} when settings.json is absent, dict when valid, or None if malformed/unreadable."""
+    settings_json = home / ".claude" / "settings.json"
+    if not (settings_json.exists() or settings_json.is_symlink()):
+        return {}
+    if not settings_json.is_file():
+        return None
+    try:
+        raw_set = json.loads(settings_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw_set, dict):
+        return None
+    if "enabledPlugins" not in raw_set:
+        return {}
+    if not isinstance(raw_set["enabledPlugins"], dict):
+        return None
+    return raw_set["enabledPlugins"]
+
+
 def _detect_claude_installed_yh_plugin(
     home: pathlib.Path,
     has_both_skills: Callable[[pathlib.Path], bool],
+    enabled_map: Optional[Dict[str, object]] = None,
 ) -> bool:
     """Verify Claude Code has an active global yh-project-workflow plugin via
     ~/.claude/plugins/installed_plugins.json + ~/.claude/settings.json
     (never treating added marketplace clones or orphan cache folders as installed)."""
+    if enabled_map is None:
+        enabled_map = _load_claude_enabled_plugins_strict(home)
+        if enabled_map is None:
+            return False
     installed_json = home / ".claude" / "plugins" / "installed_plugins.json"
     if not installed_json.is_file():
         return False
@@ -6838,22 +6864,6 @@ def _detect_claude_installed_yh_plugin(
     if not isinstance(raw_inst, dict):
         return False
     plugins_map = raw_inst.get("plugins") if isinstance(raw_inst.get("plugins"), dict) else raw_inst
-
-    enabled_map: Dict[str, object] = {}
-    settings_json = home / ".claude" / "settings.json"
-    if settings_json.exists() or settings_json.is_symlink():
-        if not settings_json.is_file():
-            return False
-        try:
-            raw_set = json.loads(settings_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if not isinstance(raw_set, dict):
-            return False
-        if "enabledPlugins" in raw_set:
-            if not isinstance(raw_set["enabledPlugins"], dict):
-                return False
-            enabled_map = raw_set["enabledPlugins"]
 
     for plugin_key, records in plugins_map.items():
         if not isinstance(plugin_key, str):
@@ -6903,10 +6913,14 @@ def detect_host_plugins() -> Dict[str, bool]:
     has_yh_agents = _has_both_skills(home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills") or _has_both_skills(
         home / ".agents" / "skills"
     )
-    has_yh_claude = (
-        (home / ".claude" / "commands" / "ship-stack.md").is_file()
-        and (home / ".claude" / "commands" / "ship-release.md").is_file()
-    ) or _detect_claude_installed_yh_plugin(home, _has_both_skills)
+    claude_enabled_map = _load_claude_enabled_plugins_strict(home)
+    has_yh_claude = claude_enabled_map is not None and (
+        (
+            (home / ".claude" / "commands" / "ship-stack.md").is_file()
+            and (home / ".claude" / "commands" / "ship-release.md").is_file()
+        )
+        or _detect_claude_installed_yh_plugin(home, _has_both_skills, enabled_map=claude_enabled_map)
+    )
     if claude_plugins_dir.is_dir():
         try:
             for d in claude_plugins_dir.rglob("*"):
