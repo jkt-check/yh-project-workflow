@@ -102,7 +102,7 @@ class _MockGitHubServer:
 
         self._srv = HTTPServer(("127.0.0.1", 0), _H)
         self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
-        self._thr = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thr = threading.Thread(target=self._srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
 
     def __enter__(self) -> "_MockGitHubServer":
         self._thr.start()
@@ -663,32 +663,43 @@ class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
         orca_rs = _extract_rulesets_from_section43(orca_43)
         self.assertEqual(len(cli_rs), 2, "Expected Branch + Tag rulesets in CLI Section 4.3")
         self.assertEqual(cli_rs, orca_rs, "[B8] Normalized Branch/Tag Rulesets diverged between CLI and Orca!")
+        self.assertIn("full-ci", set(re.findall(r'"([a-z0-9:_-]+)\|[0-9a-f]{6}\|', cli_43)))
+        branch_rs = next(r for r in cli_rs if r.get("target") == "branch")
+        req_ctxs = {
+            c["context"]
+            for rule in branch_rs.get("rules", [])
+            if rule.get("type") == "required_status_checks"
+            for c in rule.get("parameters", {}).get("required_status_checks", [])
+        }
+        self.assertEqual(req_ctxs, {"governance-and-verify", "tiered-verify"})
+        cli_42b = YH.extract_fenced_blocks_in_section(cli_pb, r"^#### 4\.2b ")[0]
+        orca_42b = YH.extract_fenced_blocks_in_section(orca_pb, r"^#### 4\.2b ")[0]
+        self.assertEqual(cli_42b, orca_42b, "Section 4.2b agent-pr-verify.yml diverged between CLI and Orca!")
         # [B8] Negative discrimination check: clearing Orca required_status_checks or changing conditions MUST fail equality!
-        mutated_checks = _extract_rulesets_from_section43(orca_43.replace('{ "context": "governance-and-verify" }', ""))
+        mutated_checks = _extract_rulesets_from_section43(orca_43.replace('{ "context": "governance-and-verify" },', ""))
         self.assertNotEqual(cli_rs, mutated_checks, "[B8] Ruleset isomorphism check failed to catch removed required_status_checks!")
         mutated_cond = _extract_rulesets_from_section43(orca_43.replace("~DEFAULT_BRANCH", "refs/heads/dev"))
         self.assertNotEqual(cli_rs, mutated_cond, "[B8] Ruleset isomorphism check failed to catch altered branch condition!")
 
-    def test_b1_legacy_apply_preserves_existing_gate4c_across_two_runs(self) -> None:
+    def test_b1_expand_apply_keeps_single_gate4c_across_two_runs(self) -> None:
         wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
-        gate4c_step = "      - name: Gate 4c — Custom Pre-existing Check\n        if: github.event_name == 'pull_request'\n        run: echo check4c\n"
         custom_tail = (
             "      - name: Setup Tool\n        run: echo setup\n"
             "      - name: Gate 5 — Custom Tests\n        if: steps.shas.outputs.run_gate5 == 'true'\n        run: pytest -q\n"
             "      - name: Post Upload\n        run: echo post\n"
         )
         with tempfile.TemporaryDirectory() as td:
-            repo = pathlib.Path(td) / "b1-legacy-repo"
+            repo = pathlib.Path(td) / "b1-expand-repo"
             repo.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
-            subprocess.run([sys.executable, str(YH_WF_PATH), "apply", "--target", str(repo), "--owner", "acme", "--verify-cmd", "pytest -q", "--release-build-cmd", "python3 -m build"], check=True, capture_output=True)
+            YH.apply_playbook(YH.build_parser().parse_args(["apply", "--target", str(repo), "--owner", "acme", "--verify-cmd", "pytest -q", "--release-build-cmd", "python3 -m build"]))
             wf_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
-            wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + custom_tail, wf_tpl, flags=re.S), encoding="utf-8")
-            # Run legacy apply TWICE consecutively -> Gate 4c, Setup, Gate 5, and Post MUST ALL survive with count == 1!
+            wf_p.write_text(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: custom_tail, wf_tpl, flags=re.S), encoding="utf-8")
+            # Run Expand apply TWICE consecutively -> canonical Gate 4c, Setup, Gate 5, and Post MUST ALL have exact count == 1!
             for rnd in (1, 2):
-                subprocess.run([sys.executable, str(YH_WF_PATH), "apply", "--target", str(repo), "--owner", "acme"], check=True, capture_output=True)
+                YH.apply_playbook(YH.build_parser().parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
                 cur = wf_p.read_text("utf-8")
-                self.assertEqual(len(re.findall(r"Gate 4c — Custom Pre-existing Check", cur)), 1, f"[B1] Round {rnd} lost/duplicated Gate 4c!")
+                self.assertEqual(len(re.findall(r"^      - name: Gate 4c —", cur, flags=re.M)), 1, f"[B1] Round {rnd} lost/duplicated Gate 4c!")
                 self.assertEqual(len(re.findall(r"Setup Tool", cur)), 1, f"[B1] Round {rnd} lost/duplicated Setup!")
                 self.assertEqual(len(re.findall(r"Gate 5 — Custom Tests", cur)), 1, f"[B1] Round {rnd} lost/duplicated Gate 5!")
                 self.assertEqual(len(re.findall(r"Post Upload", cur)), 1, f"[B1] Round {rnd} lost/duplicated Post!")
@@ -697,7 +708,8 @@ class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
         wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
         gate4c_step = "      - name: Gate 4c — Tiered Verify Freshness Guard\n        if: github.event_name == 'pull_request'\n        run: echo ok\n\n"
         # Independent fresh Expanded template carrying 1 Gate 4c!
-        expanded_tpl = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: gate4c_step + "      - name: Gate 5 — Project Build, Lint and Automated Tests\n        run: true\n", wf_tpl, flags=re.S)
+        wf_no_g4c = re.sub(r"      - name: Gate 4c —.*?(?=      - name: Gate 5 —)", "", wf_tpl, flags=re.S)
+        expanded_tpl = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: "      - name: Gate 5 — Project Build, Lint and Automated Tests\n        run: true\n", wf_tpl, flags=re.S)
         tpl_prefix = expanded_tpl[: expanded_tpl.index("      - name: Gate 5 —")]
 
         user_tail = (
@@ -725,7 +737,7 @@ class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
             "    steps:\n"
             "      - run: echo sibling\n"
         )
-        legacy_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: user_tail, wf_tpl, flags=re.S)
+        legacy_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: user_tail, wf_no_g4c, flags=re.S)
 
         # [B8] Real 2-round rebuild from INDEPENDENT fresh Expanded template (Round 1: Legacy -> Expanded, Round 2: Expanded -> Expanded)!
         def _rebuild_expanded(existing_wf: str, *, include_gate4c: bool = True) -> str:
@@ -833,14 +845,192 @@ class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
 
         x_g4c = gate4c_step.replace("        run: echo ok\n", "        env: &gov_env\n          A: '1'\n        run: echo ok\n")
         x_tail = user_tail.replace("        env: &buildenv\n          BASE_SHA: ${{ steps.shas.outputs.base }}\n          HEAD_SHA: ${{ steps.shas.outputs.head }}\n", "        env: *gov_env\n").replace("        env: *buildenv\n", "")
-        bx = YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: x_g4c + x_tail, wf_tpl, flags=re.S), include_gate4c=True)
+        bx = YH.classify_gate_workflow_buckets(re.sub(r"      - name: Gate 5 —.*\Z", lambda _: x_g4c + x_tail, wf_no_g4c, flags=re.S), include_gate4c=True)
         self.assertFalse(bx["migration_safe"])
         self.assertEqual(bx["migration_block_reason"], "cross_bucket_yaml_anchor")
 
-        flow_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: "      - {name: Gate 5 — Flow, run: pytest}\n", wf_tpl, flags=re.S)
+        flow_wf = re.sub(r"      - name: Gate 5 —.*\Z", lambda _: "      - {name: Gate 5 — Flow, run: pytest}\n", wf_no_g4c, flags=re.S)
         ok_f, _, r_f = YH.migrate_gate5_buckets_to_verify_steps(YH.classify_gate_workflow_buckets(flow_wf, include_gate4c=True))
         self.assertFalse(ok_f)
         self.assertIn(r_f, ("flow_style_gate5_unsupported", "unparseable_yaml"))
+
+
+class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
+    """Wave-2 E2E Suite: Unified Heavy/Light validators ([C5]), atomic rollback ([C6]),
+    no production --enforcement-snapshot flag, and Legacy -> Expanded -> DualEnforced -> Contracted barrier ([C7])."""
+
+    def test_c5_command_and_regex_validation_and_persistence(self) -> None:
+        for bad_heavy in ("", "   ", "true", ":", "exit 0", "echo ok", "echo a && true", "pytest --fast", "FAST_ONLY=1 make test", "pnpm run test:fast", "pnpm lint-only"):
+            with self.assertRaises(ValueError, msg=f"[C5] validate_heavy_verify_cmd accepted {bad_heavy!r}"):
+                YH.validate_heavy_verify_cmd(bad_heavy, "--heavy-verify-cmd")
+        for good_heavy in ("pytest -q", "python3 scripts/verify-playbooks.py", "pnpm test:fast && pnpm test", "echo start && go test ./..."):
+            YH.validate_heavy_verify_cmd(good_heavy, "--heavy-verify-cmd")
+        # Light accepts --fast but rejects no-op!
+        YH.validate_light_verify_cmd("python3 scripts/verify-playbooks.py --fast", "--light-verify-cmd")
+        with self.assertRaises(ValueError):
+            YH.validate_light_verify_cmd("echo ok", "--light-verify-cmd")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "c5-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            parser = YH.build_parser()
+            # Empty repo without --heavy-verify-cmd or --allow-unconfigured-verify MUST fail closed!
+            with self.assertRaises(ValueError):
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+            # Conflicting --heavy-verify-cmd vs --gate5-cmd MUST fail closed!
+            with self.assertRaises(ValueError):
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--heavy-verify-cmd", "pytest", "--gate5-cmd", "go test ./..."]))
+            # --verify-cmd fast-only without heavy cmd MUST fail closed!
+            with self.assertRaises(ValueError):
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--verify-cmd", "pytest --fast"]))
+            # --allow-unconfigured-verify emits explicit fail-closed exit 1 stub (NEVER 'true'!)
+            YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--allow-unconfigured-verify"]))
+            v_txt = (repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8")
+            self.assertIn("exit 1", v_txt)
+            self.assertNotIn("\n          true\n", v_txt)
+            # Configure explicit Light + Heavy + Regexes -> verify persistence across repeat apply without flags!
+            YH.apply_playbook(parser.parse_args([
+                "apply", "--target", str(repo), "--owner", "acme",
+                "--light-verify-cmd", "pytest --fast",
+                "--heavy-verify-cmd", "pytest -q",
+                "--heavy-path-regex", "^core/engine/",
+                "--docs-skip-exclude", "^skills/.*\\.md$",
+            ]))
+            v1 = (repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8")
+            g1 = (repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8")
+            self.assertIn("pytest --fast", v1)
+            self.assertIn("pytest -q", v1)
+            self.assertIn("^core/engine/", v1)
+            self.assertIn("^core/engine/", g1)
+            self.assertIn("^skills/.*\\\\.md$", v1)
+            rep_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
+            self.assertEqual((repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8"), v1)
+            self.assertEqual((repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"), g1)
+            self.assertTrue({a["status"] for a in rep_d["actions"]} <= {"unchanged", "preserved"})
+
+    def test_c6_atomic_mid_write_rollback_restores_both_workflows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "rollback-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            YH.apply_playbook(YH.build_parser().parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q"]))
+            gate_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
+            ver_p = repo / ".github" / "workflows" / "agent-pr-verify.yml"
+            orig_gate = gate_p.read_bytes()
+            orig_ver = ver_p.read_bytes()
+
+            real_replace = YH.os.replace
+            def _fail_on_verify_swap(src: Any, dst: Any) -> None:
+                if str(dst).endswith("agent-pr-verify.yml") and ".yh-wf-new-" in str(src):
+                    raise OSError("Simulated mid-write failure on agent-pr-verify.yml")
+                real_replace(src, dst)
+
+            YH.os.replace = _fail_on_verify_swap
+            try:
+                with self.assertRaises(OSError):
+                    YH.apply_playbook(YH.build_parser().parse_args([
+                        "apply", "--target", str(repo), "--owner", "acme",
+                        "--heavy-verify-cmd", "pytest -vv", "--light-verify-cmd", "pytest --fast",
+                    ]))
+            finally:
+                YH.os.replace = real_replace
+            self.assertEqual(gate_p.read_bytes(), orig_gate, "[C6] agent-pr-gate.yml was not rolled back!")
+            self.assertEqual(ver_p.read_bytes(), orig_ver, "[C6] agent-pr-verify.yml was not rolled back!")
+
+    def test_c7_lifecycle_barrier_and_no_production_snapshot_flag(self) -> None:
+        # 1. Production CLI MUST reject unrecognized --enforcement-snapshot bypass flag!
+        r_snap_cli = subprocess.run([sys.executable, str(YH_WF_PATH), "apply", "--target", ".", "--enforcement-snapshot", "/tmp/fake.json"], text=True, capture_output=True)
+        self.assertEqual(r_snap_cli.returncode, 2, f"Expected argparse rejection (exit 2) for --enforcement-snapshot, got {r_snap_cli.returncode}")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "lifecycle-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/demo.git"], cwd=str(repo), check=True, capture_output=True)
+
+            mock_bin = pathlib.Path(td) / "mock-bin"
+            mock_bin.mkdir()
+            mock_gh = mock_bin / "gh"
+            mock_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "mode = os.environ.get('MOCK_GH_ENF_MODE', 'dual_active')\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['auth', 'status']:\n"
+                "    sys.exit(1 if mode == 'offline' else 0)\n"
+                "if args[:1] == ['api']:\n"
+                "    ep = args[1]\n"
+                "    if mode == 'http_403':\n"
+                "        sys.stderr.write('gh: Upgrade to GitHub Pro (HTTP 403)\\n')\n"
+                "        sys.exit(1)\n"
+                "    if 'rulesets?includes_parents=true' in ep:\n"
+                "        print(json.dumps([{'id': 77, 'target': 'branch', 'enforcement': 'active'}]))\n"
+                "        sys.exit(0)\n"
+                "    if ep.endswith('/rulesets/77'):\n"
+                "        checks = [{'context': 'governance-and-verify'}, {'context': 'tiered-verify'}] if mode == 'dual_active' else [{'context': 'governance-and-verify'}]\n"
+                "        print(json.dumps({'id': 77, 'target': 'branch', 'enforcement': 'active', 'conditions': {'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}}, 'rules': [{'type': 'required_status_checks', 'parameters': {'required_status_checks': checks}}]}))\n"
+                "        sys.exit(0)\n"
+                "    if 'protection/required_status_checks' in ep:\n"
+                "        sys.stderr.write('HTTP 404 Not Found\\n')\n"
+                "        sys.exit(1)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            mock_gh.chmod(0o755)
+            parser = YH.build_parser()
+            orig_path = os.environ.get("PATH", "")
+            orig_mode = os.environ.get("MOCK_GH_ENF_MODE")
+            os.environ["PATH"] = str(mock_bin) + os.pathsep + orig_path
+            try:
+                # 2. Direct Legacy -> --contract-gate5 MUST fail closed before Expanded is deployed!
+                os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--contract-gate5"]))
+
+                # 3. Normal apply lands in Expanded (Gate 4c + Gate 5 + agent-pr-verify.yml)
+                exp_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--light-verify-cmd", "pytest --fast", "--heavy-verify-cmd", "pytest -q"]))
+                self.assertEqual(exp_d["lifecycle_state"], "Expanded")
+                gate_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
+                self.assertIn("Gate 4c —", gate_p.read_text("utf-8"))
+                self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
+
+                # 4. --contract-gate5 refused on HTTP 403, single-check Ruleset (missing tiered-verify), and offline
+                for fail_mode in ("http_403", "single_check", "offline"):
+                    os.environ["MOCK_GH_ENF_MODE"] = fail_mode
+                    with self.assertRaises(ValueError, msg=f"[C7] --contract-gate5 succeeded under {fail_mode}!"):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
+                    self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
+
+                # 5. Live mock gh confirming dual active Ruleset unlocks Expanded -> Contracted!
+                os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
+                con_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
+                self.assertEqual(con_d["lifecycle_state"], "Contracted")
+                self.assertIn("Gate 4c —", gate_p.read_text("utf-8"))
+                self.assertNotIn("Gate 5 —", gate_p.read_text("utf-8"))
+
+                # 6. Already-Contracted repo: offline --dry-run preserves Contracted shape with advisory notice!
+                os.environ["MOCK_GH_ENF_MODE"] = "offline"
+                dry_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--dry-run"]))
+                self.assertEqual(dry_d["lifecycle_state"], "Contracted")
+                self.assertTrue({a["status"] for a in dry_d["actions"]} <= {"unchanged", "preserved"})
+                self.assertTrue(any("offline dry-run" in w for w in dry_d["warnings"]))
+
+                # 7. Already-Contracted repo: offline mutating apply MUST fail closed!
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
+
+                # 8. Already-Contracted repo: mutating apply when dual enforcement was removed auto-heals back to Expanded!
+                os.environ["MOCK_GH_ENF_MODE"] = "http_403"
+                heal_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
+                self.assertEqual(heal_d["lifecycle_state"], "Expanded")
+                self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
+            finally:
+                os.environ["PATH"] = orig_path
+                if orig_mode is None:
+                    os.environ.pop("MOCK_GH_ENF_MODE", None)
+                else:
+                    os.environ["MOCK_GH_ENF_MODE"] = orig_mode
 
 
 def run_all() -> None:

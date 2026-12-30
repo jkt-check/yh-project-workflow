@@ -5614,14 +5614,28 @@ def _normalize_workflow_yaml_root(doc: object) -> object:
     return doc
 
 
+_YAML_DOC_CACHE: Dict[Tuple[Optional[str], str], Tuple[bool, Optional[str]]] = {}
+
+
 def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None) -> Tuple[bool, Optional[object]]:
+    cache_key = (force_backend, hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest())
+    cached = _YAML_DOC_CACHE.get(cache_key)
+    if cached is not None:
+        c_ok, c_json = cached
+        return (True, json.loads(c_json)) if (c_ok and c_json is not None) else (False, None)
     if force_backend in (None, "pyyaml"):
         try:
             import yaml as _yaml  # type: ignore
 
             try:
-                return True, _normalize_workflow_yaml_root(_yaml.safe_load(txt))
+                doc = _normalize_workflow_yaml_root(_yaml.safe_load(txt))
+                try:
+                    _YAML_DOC_CACHE[cache_key] = (True, json.dumps(doc))
+                except TypeError:
+                    pass
+                return True, doc
             except Exception:
+                _YAML_DOC_CACHE[cache_key] = (False, None)
                 return False, None
         except ImportError:
             if force_backend == "pyyaml":
@@ -5636,7 +5650,12 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
                     "puts JSON.generate(doc)"
                 )
                 r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", rb_code], input=txt, text=True, capture_output=True, timeout=10)
-                return (True, _normalize_workflow_yaml_root(json.loads(r.stdout))) if (r.returncode == 0 and r.stdout.strip()) else (False, None)
+                if r.returncode == 0 and r.stdout.strip():
+                    doc = _normalize_workflow_yaml_root(json.loads(r.stdout))
+                    _YAML_DOC_CACHE[cache_key] = (True, json.dumps(doc))
+                    return True, doc
+                _YAML_DOC_CACHE[cache_key] = (False, None)
+                return False, None
             except Exception:
                 return False, None
     return False, None
@@ -5967,6 +5986,539 @@ def migrate_gate5_buckets_to_verify_steps(buckets: Dict[str, object]) -> Tuple[b
         if e_if is not None and (not isinstance(st_obj, dict) or st_obj.get("if") != e_if):
             return False, {}, "post_migration_if_mismatch"
     return True, {"user_setup": mig_setup, "heavy_step": heavy_step, "user_post": mig_post, "sibling_jobs": str(buckets.get("sibling_jobs") or "")}, ""
+
+
+UNCONFIGURED_LIGHT_VERIFY_STUB = (
+    'echo "ERROR: Light Verify command is not configured; re-run yh-wf.py apply --light-verify-cmd <cmd>" >&2\n'
+    "exit 1"
+)
+UNCONFIGURED_HEAVY_VERIFY_STUB = (
+    'echo "ERROR: Heavy Verify command is not configured; re-run yh-wf.py apply --heavy-verify-cmd <cmd>" >&2\n'
+    "exit 1"
+)
+REQUIRED_DUAL_CHECK_CONTEXTS: Tuple[str, str] = ("governance-and-verify", "tiered-verify")
+_FAST_ONLY_VERIFY_RE = re.compile(
+    r"(?:^|[\s;|&])(?:--fast\b|FAST_ONLY=1\b|(?:test|verify):fast\b|lint-only\b)"
+)
+_NOOP_EXEC_TOKENS = frozenset({"", "true", ":", "echo", "printf"})
+
+
+def _split_simple_shell_segments(cmd: str) -> List[str]:
+    segs: List[str] = []
+    buf: List[str] = []
+    q = ""
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if q:
+            buf.append(ch)
+            if ch == "\\" and q == '"' and i + 1 < n:
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (not buf or buf[-1] in (" ", "\t", "\n")):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n and cmd[i + 1] == "\n":
+            i += 2
+            continue
+        if ch in ("\n", ";"):
+            s = "".join(buf).strip()
+            if s:
+                segs.append(s)
+            buf = []
+            i += 1
+            continue
+        if cmd[i : i + 2] in ("&&", "||"):
+            s = "".join(buf).strip()
+            if s:
+                segs.append(s)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segs.append(tail)
+    return segs
+
+
+def _segment_exec_tokens(seg: str) -> List[str]:
+    try:
+        toks = shlex.split(seg)
+    except ValueError:
+        toks = seg.split()
+    idx = 0
+    while idx < len(toks):
+        t = toks[idx]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            idx += 1
+            continue
+        if pathlib.Path(t).name == "env":
+            idx += 1
+            while idx < len(toks):
+                et = toks[idx]
+                if et == "--":
+                    idx += 1
+                    break
+                if et in ("-u", "--unset", "-C", "--chdir"):
+                    idx += 2
+                elif et.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", et):
+                    idx += 1
+                else:
+                    break
+            continue
+        break
+    return toks[idx:]
+
+
+def is_noop_verify_cmd(cmd: str) -> bool:
+    s = str(cmd or "").strip()
+    if not s:
+        return True
+    segs = _split_simple_shell_segments(s)
+    if not segs:
+        return True
+    for seg in segs:
+        if re.fullmatch(r"<Initializer Agent [^>\n]+>", seg.strip()):
+            continue
+        toks = _segment_exec_tokens(seg)
+        if not toks:
+            continue
+        head = pathlib.Path(toks[0]).name.lower()
+        if head in _NOOP_EXEC_TOKENS:
+            continue
+        if head == "exit" and (len(toks) == 1 or toks[1] == "0"):
+            continue
+        return False
+    return True
+
+
+def is_fast_only_verify_cmd(cmd: str) -> bool:
+    segs = _split_simple_shell_segments(str(cmd or ""))
+    real_segs = [seg for seg in segs if not is_noop_verify_cmd(seg)]
+    if not real_segs:
+        return False
+    return all(bool(_FAST_ONLY_VERIFY_RE.search(seg)) for seg in real_segs)
+
+
+def validate_heavy_verify_cmd(cmd: str, label: str) -> None:
+    if not str(cmd or "").strip():
+        raise ValueError(f"{label} cannot be empty or whitespace-only")
+    validate_bash_command_syntax(str(cmd), label)
+    if is_noop_verify_cmd(str(cmd)):
+        raise ValueError(
+            f"Refusing no-op or placeholder command for Heavy Verify in {label} ({cmd!r}); "
+            "pass a real full build/test command via --heavy-verify-cmd or --full-verify-cmd "
+            "(or pass --allow-unconfigured-verify for an empty repo before tests exist)."
+        )
+    if is_fast_only_verify_cmd(str(cmd)):
+        raise ValueError(
+            f"Refusing fast-only command for Heavy Verify in {label} ({cmd!r}); "
+            "pass a full build/test command via --heavy-verify-cmd or --full-verify-cmd."
+        )
+
+
+def validate_light_verify_cmd(cmd: str, label: str) -> None:
+    if not str(cmd or "").strip():
+        raise ValueError(f"{label} cannot be empty or whitespace-only")
+    validate_bash_command_syntax(str(cmd), label)
+    if is_noop_verify_cmd(str(cmd)):
+        raise ValueError(
+            f"Refusing no-op or placeholder command for Light Verify in {label} ({cmd!r}); "
+            "pass a real verification command via --light-verify-cmd."
+        )
+
+
+def _is_uninitialized_or_stub_tier_run(run_val: Optional[str]) -> bool:
+    if not run_val or not str(run_val).strip():
+        return True
+    s = str(run_val).strip()
+    if s in (UNCONFIGURED_LIGHT_VERIFY_STUB.strip(), UNCONFIGURED_HEAVY_VERIFY_STUB.strip()):
+        return True
+    if "Verify command is not configured; re-run yh-wf.py apply" in s:
+        return True
+    body_lines = [ln.strip() for ln in s.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(body_lines) == 1:
+        only_ln = body_lines[0]
+        if re.fullmatch(r"<Initializer Agent [^>\n]+>", only_ln):
+            return True
+        if re.fullmatch(r"""echo[ \t]+["']<Initializer Agent [^"'>\n]*替换为[^"'>\n]*>["']""", only_ln):
+            return True
+    return False
+
+
+def _replace_yaml_env_scalar(wf_text: str, env_key: str, val: str) -> str:
+    quoted = json.dumps(val, ensure_ascii=False)
+    pat = re.compile(r"^([ \t]+" + re.escape(env_key) + r":[ \t]*).*$", re.M)
+    out, cnt = pat.subn(lambda m: m.group(1) + quoted, wf_text, count=1)
+    if cnt != 1:
+        raise ValueError(f"Expected env key {env_key} in workflow template")
+    return out
+
+
+def _extract_env_regexes_from_wf(wf_text: str, job_name: str, step_prefix: str) -> Tuple[str, str]:
+    ok, doc = _load_yaml_doc_best_effort(wf_text)
+    if not ok or not isinstance(doc, dict):
+        return "", ""
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not isinstance(jobs.get(job_name), dict):
+        return "", ""
+    steps = jobs[job_name].get("steps")
+    if not isinstance(steps, list):
+        return "", ""
+    for st in steps:
+        if isinstance(st, dict) and isinstance(st.get("name"), str) and st["name"].startswith(step_prefix):
+            env_d = st.get("env")
+            if isinstance(env_d, dict):
+                h_re = str(env_d.get("HEAVY_PATH_REGEX") or "")
+                d_re = str(env_d.get("DOCS_SKIP_EXCLUDE_REGEX") or "")
+                return h_re, d_re
+    return "", ""
+
+
+def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
+    res: Dict[str, object] = {
+        "exists": False,
+        "parse_ok": False,
+        "heavy_path_regex": "",
+        "docs_skip_exclude_regex": "",
+        "light_run": None,
+        "heavy_run": None,
+        "light_step_raw": "",
+        "heavy_step_raw": "",
+        "heavy_uses_action": False,
+        "user_setup_raw": "",
+        "user_post_raw": "",
+        "sibling_jobs_raw": "",
+    }
+    if not wf_text.strip():
+        return res
+    res["exists"] = True
+    h_re, d_re = _extract_env_regexes_from_wf(wf_text, "tiered-verify", "Resolve Verification Tier")
+    res["heavy_path_regex"] = h_re
+    res["docs_skip_exclude_regex"] = d_re
+
+    m_steps = re.search(r"^    steps:\s*\n", wf_text, re.M)
+    if not m_steps:
+        return res
+    tail = wf_text[m_steps.end() :]
+    chunks = _split_step_chunks_raw(tail)
+    if not chunks:
+        return res
+    last_clean, sibling_jobs = _split_trailing_non_step_tail(chunks[-1])
+    chunks[-1] = last_clean
+    res["sibling_jobs_raw"] = sibling_jobs
+
+    ok, doc = _load_yaml_doc_best_effort(wf_text)
+    parsed_names: Optional[List[str]] = None
+    if ok and isinstance(doc, dict) and isinstance(doc.get("jobs"), dict) and isinstance(doc["jobs"].get("tiered-verify"), dict):
+        st_list = doc["jobs"]["tiered-verify"].get("steps")
+        if isinstance(st_list, list):
+            res["parse_ok"] = True
+            if len(st_list) == len(chunks):
+                parsed_names = [str(st.get("name") or "") if isinstance(st, dict) else "" for st in st_list]
+            for st in st_list:
+                if not isinstance(st, dict):
+                    continue
+                nm = str(st.get("name") or "")
+                if nm == TIER_STEP_NAMES["light"] and isinstance(st.get("run"), str):
+                    if not _is_uninitialized_or_stub_tier_run(st["run"]):
+                        res["light_run"] = st["run"].rstrip("\n")
+                elif nm == TIER_STEP_NAMES["heavy"]:
+                    if isinstance(st.get("run"), str):
+                        if not _is_uninitialized_or_stub_tier_run(st["run"]):
+                            res["heavy_run"] = st["run"].rstrip("\n")
+                    elif isinstance(st.get("uses"), str) and st["uses"].strip():
+                        res["heavy_uses_action"] = True
+
+    att_idx = skip_idx = light_idx = heavy_idx = -1
+    for idx, ch in enumerate(chunks):
+        if parsed_names is not None:
+            nm = parsed_names[idx]
+        else:
+            _, body = _split_leading_step_comments(ch)
+            m_nm = re.search(r"^(?:      -[ \t]+|        )['\"]?name['\"]?:[ \t]*(.+)$", body, re.M)
+            nm = _strip_yaml_inline_comment_and_quotes(m_nm.group(1)) if m_nm else ""
+        if nm.startswith("Verify Attestation ["):
+            att_idx = idx
+        elif nm == TIER_STEP_NAMES["skip"]:
+            skip_idx = idx
+        elif nm == TIER_STEP_NAMES["light"]:
+            light_idx = idx
+        elif nm == TIER_STEP_NAMES["heavy"]:
+            heavy_idx = idx
+
+    if light_idx != -1:
+        res["light_step_raw"] = chunks[light_idx]
+    if heavy_idx != -1:
+        res["heavy_step_raw"] = chunks[heavy_idx]
+    if att_idx != -1 and skip_idx > att_idx:
+        res["user_setup_raw"] = "".join(chunks[att_idx + 1 : skip_idx])
+    if heavy_idx != -1:
+        res["user_post_raw"] = "".join(chunks[heavy_idx + 1 :])
+    return res
+
+
+def _replace_tier_step_run_cmd(step_txt: str, cmd_body: str, tier_name: str) -> str:
+    replaced = _replace_gate5_step_run_cmd(step_txt, cmd_body)
+    if replaced is not None:
+        return replaced.replace("steps.shas.outputs.base", "steps.tier.outputs.base").replace(
+            "steps.shas.outputs.head", "steps.tier.outputs.head"
+        )
+    indented = format_yaml_run_lines(cmd_body)
+    step_label = json.dumps(TIER_STEP_NAMES[tier_name], ensure_ascii=False)
+    return (
+        f"      - name: {step_label}\n"
+        f"        if: steps.tier.outputs.tier == '{tier_name}'\n"
+        "        env:\n"
+        "          BASE_SHA: ${{ steps.tier.outputs.base }}\n"
+        "          HEAD_SHA: ${{ steps.tier.outputs.head }}\n"
+        "        run: |2\n"
+        f"{indented}\n"
+    )
+
+
+def _render_tiered_verify_workflow(
+    verify_tpl: str,
+    trunk: str,
+    heavy_path_regex: str,
+    docs_skip_exclude_regex: str,
+    light_verify_cmd: str,
+    heavy_verify_cmd: str,
+    existing_verify: Dict[str, object],
+    migrated_parts: Optional[Dict[str, str]] = None,
+    *,
+    explicit_light_override: bool = False,
+    explicit_heavy_override: bool = False,
+) -> str:
+    rendered = verify_tpl
+    if trunk and trunk != "main":
+        rendered = re.sub(
+            r"^(  push:\n    branches:\s*)\[main\]",
+            lambda m: f"{m.group(1)}[{json.dumps(trunk, ensure_ascii=False)}]",
+            rendered,
+            count=1,
+            flags=re.M,
+        )
+    rendered = _replace_yaml_env_scalar(rendered, "HEAVY_PATH_REGEX", heavy_path_regex)
+    rendered = _replace_yaml_env_scalar(rendered, "DOCS_SKIP_EXCLUDE_REGEX", docs_skip_exclude_regex)
+
+    user_setup = ""
+    user_post = ""
+    sibling_jobs = ""
+    heavy_step_override: Optional[str] = None
+    light_step_override: Optional[str] = None
+
+    if existing_verify.get("exists"):
+        user_setup = str(existing_verify.get("user_setup_raw") or "")
+        user_post = str(existing_verify.get("user_post_raw") or "")
+        sibling_jobs = str(existing_verify.get("sibling_jobs_raw") or "")
+        ex_light_raw = str(existing_verify.get("light_step_raw") or "")
+        if ex_light_raw:
+            if explicit_light_override or not existing_verify.get("light_run"):
+                light_step_override = _replace_tier_step_run_cmd(ex_light_raw, light_verify_cmd, "light")
+            else:
+                light_step_override = ex_light_raw
+        ex_heavy_raw = str(existing_verify.get("heavy_step_raw") or "")
+        if ex_heavy_raw:
+            if explicit_heavy_override or (not existing_verify.get("heavy_run") and not existing_verify.get("heavy_uses_action")):
+                heavy_step_override = _replace_tier_step_run_cmd(ex_heavy_raw, heavy_verify_cmd, "heavy")
+            else:
+                heavy_step_override = ex_heavy_raw
+    elif migrated_parts is not None:
+        user_setup = migrated_parts.get("user_setup", "")
+        user_post = migrated_parts.get("user_post", "")
+        sibling_jobs = migrated_parts.get("sibling_jobs", "")
+        mig_heavy = migrated_parts.get("heavy_step", "")
+        if mig_heavy:
+            if explicit_heavy_override:
+                heavy_step_override = _replace_tier_step_run_cmd(mig_heavy, heavy_verify_cmd, "heavy")
+            else:
+                heavy_step_override = mig_heavy
+
+    if light_step_override is None:
+        light_step_override = _replace_tier_step_run_cmd("", light_verify_cmd, "light")
+    if heavy_step_override is None:
+        heavy_step_override = _replace_tier_step_run_cmd("", heavy_verify_cmd, "heavy")
+
+    if user_setup.strip():
+        skip_marker = f'      - name: {json.dumps(TIER_STEP_NAMES["skip"], ensure_ascii=False)}\n'
+        rendered = rendered.replace(skip_marker, user_setup.rstrip("\n") + "\n\n" + skip_marker, 1)
+
+    light_pat = (
+        r"      - name: "
+        + re.escape(json.dumps(TIER_STEP_NAMES["light"], ensure_ascii=False))
+        + r"\n.*?(?=\n      - name: "
+        + re.escape(json.dumps(TIER_STEP_NAMES["heavy"], ensure_ascii=False))
+        + r"\n)"
+    )
+    rendered, l_cnt = re.subn(light_pat, lambda _: light_step_override.rstrip("\n") + "\n", rendered, count=1, flags=re.S)
+    if l_cnt != 1:
+        raise ValueError("Failed to substitute Tier: light step in agent-pr-verify.yml template")
+
+    heavy_pat = (
+        r"      - name: "
+        + re.escape(json.dumps(TIER_STEP_NAMES["heavy"], ensure_ascii=False))
+        + r"\n.*\Z"
+    )
+    tail_block = heavy_step_override.rstrip("\n") + "\n"
+    if user_post.strip():
+        tail_block += "\n" + user_post.rstrip("\n") + "\n"
+    if sibling_jobs.strip():
+        tail_block += "\n" + sibling_jobs.lstrip("\n").rstrip("\n") + "\n"
+    rendered, h_cnt = re.subn(heavy_pat, lambda _: tail_block, rendered, count=1, flags=re.S)
+    if h_cnt != 1:
+        raise ValueError("Failed to substitute Tier: heavy step in agent-pr-verify.yml template")
+
+    ok_v, doc_v = _load_yaml_doc_best_effort(rendered)
+    if ok_v and not isinstance(doc_v, dict):
+        raise ValueError("Rendered agent-pr-verify.yml failed YAML preflight validation")
+    return rendered
+
+
+def _ruleset_targets_trunk(conditions: object, trunk: str) -> bool:
+    if not isinstance(conditions, dict):
+        return False
+    rn = conditions.get("ref_name")
+    if not isinstance(rn, dict):
+        return False
+    inc = rn.get("include")
+    exc = rn.get("exclude")
+    if not isinstance(inc, list):
+        return False
+    trunk_ref = f"refs/heads/{trunk}"
+    matched = any(str(x) in ("~DEFAULT_BRANCH", "~ALL", trunk_ref) for x in inc)
+    if not matched:
+        return False
+    if isinstance(exc, list) and any(str(x) in ("~DEFAULT_BRANCH", trunk_ref) for x in exc):
+        return False
+    return True
+
+
+def check_remote_dual_enforcement(
+    target_root: pathlib.Path,
+    trunk: str,
+    *,
+    api_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+) -> Tuple[str, str]:
+    """Live readback confirming BOTH governance-and-verify and tiered-verify are actively enforced on trunk."""
+    owner, repo = detect_github_remote(target_root, True)
+    if not owner or not repo:
+        return "offline_or_unauth", "no_github_remote"
+    nwo = f"{owner}/{repo}"
+
+    if api_runner is None:
+        gh_bin = shutil.which("gh", path=build_host_search_path())
+        if not gh_bin:
+            return "offline_or_unauth", "gh_not_installed"
+
+        def _default_runner(gh_args: List[str]) -> Tuple[int, str, str]:
+            try:
+                r = subprocess.run([gh_bin, *gh_args], text=True, capture_output=True, check=False, timeout=15)
+                return r.returncode, r.stdout, r.stderr
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return 124, "", str(exc)
+
+        runner = _default_runner
+    else:
+        runner = api_runner
+
+    rc_auth, _, err_auth = runner(["auth", "status"])
+    if rc_auth != 0:
+        return "offline_or_unauth", f"gh_unauthenticated:{err_auth.strip()[:120]}"
+
+    required = set(REQUIRED_DUAL_CHECK_CONTEXTS)
+    enforced_contexts: Set[str] = set()
+    saw_transient_error = False
+
+    def _is_http_403_or_404(err_text: str) -> bool:
+        low = err_text.lower()
+        return any(tok in low for tok in ("http 403", "http 404", "403 forbidden", "404 not found", "not found", "upgrade to github pro"))
+
+    rc_rs, out_rs, err_rs = runner(["api", f"repos/{nwo}/rulesets?includes_parents=true"])
+    if rc_rs == 0:
+        try:
+            rs_list = json.loads(out_rs)
+        except ValueError:
+            rs_list = None
+        if isinstance(rs_list, list):
+            for rs in rs_list:
+                if not isinstance(rs, dict):
+                    continue
+                if rs.get("target") != "branch" or rs.get("enforcement") != "active":
+                    continue
+                rs_id = rs.get("id")
+                if not isinstance(rs_id, int):
+                    continue
+                rc_det, out_det, err_det = runner(["api", f"repos/{nwo}/rulesets/{rs_id}"])
+                if rc_det != 0:
+                    if not _is_http_403_or_404(err_det):
+                        saw_transient_error = True
+                    continue
+                try:
+                    det = json.loads(out_det)
+                except ValueError:
+                    saw_transient_error = True
+                    continue
+                if not isinstance(det, dict) or det.get("enforcement") != "active":
+                    continue
+                if not _ruleset_targets_trunk(det.get("conditions"), trunk):
+                    continue
+                rules = det.get("rules")
+                if isinstance(rules, list):
+                    for rule in rules:
+                        if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                            params = rule.get("parameters")
+                            checks = params.get("required_status_checks") if isinstance(params, dict) else None
+                            if isinstance(checks, list):
+                                for ch in checks:
+                                    if isinstance(ch, dict) and isinstance(ch.get("context"), str):
+                                        enforced_contexts.add(ch["context"].strip())
+        else:
+            saw_transient_error = True
+    elif not _is_http_403_or_404(err_rs):
+        saw_transient_error = True
+
+    if required <= enforced_contexts:
+        return "confirmed", "rulesets"
+
+    rc_bp, out_bp, err_bp = runner(["api", f"repos/{nwo}/branches/{trunk}/protection/required_status_checks"])
+    if rc_bp == 0:
+        try:
+            bp = json.loads(out_bp)
+        except ValueError:
+            bp = None
+        if isinstance(bp, dict):
+            if isinstance(bp.get("checks"), list):
+                for ch in bp["checks"]:
+                    if isinstance(ch, dict) and isinstance(ch.get("context"), str):
+                        enforced_contexts.add(ch["context"].strip())
+            if isinstance(bp.get("contexts"), list):
+                for ctx in bp["contexts"]:
+                    if isinstance(ctx, str):
+                        enforced_contexts.add(ctx.strip())
+        else:
+            saw_transient_error = True
+    elif not _is_http_403_or_404(err_bp):
+        saw_transient_error = True
+
+    if required <= enforced_contexts:
+        return "confirmed", "branch_protection"
+    if saw_transient_error:
+        return "offline_or_unauth", "api_transient_or_network_error"
+    return "missing_or_forbidden", f"enforced={sorted(enforced_contexts)}"
 
 
 def build_host_search_path() -> str:
@@ -6960,16 +7512,40 @@ def normalize_release_asset_publisher(raw: str) -> str:
 
 
 def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
+    light_arg = getattr(args, "light_verify_cmd", None)
+    heavy_arg = getattr(args, "heavy_verify_cmd", None)
+    gate5_arg = getattr(args, "gate5_cmd", None)
+    docs_excl_arg = getattr(args, "docs_skip_exclude", None)
+    heavy_re_arg = getattr(args, "heavy_path_regex", None)
+    allow_unconfigured = bool(getattr(args, "allow_unconfigured_verify", False))
+    contract_gate5_flag = bool(getattr(args, "contract_gate5", False))
+
     for flag_lbl, flag_val in (
         ("--verify-cmd", args.verify_cmd),
         ("--full-verify-cmd", args.full_verify_cmd),
         ("--release-build-cmd", args.release_build_cmd),
-        ("--gate5-cmd", args.gate5_cmd),
+        ("--light-verify-cmd", light_arg),
+        ("--heavy-verify-cmd", heavy_arg),
+        ("--gate5-cmd", gate5_arg),
     ):
         if flag_val is not None:
             if not str(flag_val).strip():
                 raise ValueError(f"{flag_lbl} cannot be empty or whitespace-only")
             validate_bash_command_syntax(str(flag_val), flag_lbl)
+
+    if heavy_arg is not None and gate5_arg is not None and str(heavy_arg).strip() != str(gate5_arg).strip():
+        raise ValueError("--heavy-verify-cmd and --gate5-cmd are aliases and cannot have conflicting values")
+    explicit_heavy_arg = str(heavy_arg) if heavy_arg is not None else (str(gate5_arg) if gate5_arg is not None else None)
+    if explicit_heavy_arg is not None:
+        validate_heavy_verify_cmd(explicit_heavy_arg, "--heavy-verify-cmd" if heavy_arg is not None else "--gate5-cmd")
+    if args.full_verify_cmd is not None:
+        validate_heavy_verify_cmd(str(args.full_verify_cmd), "--full-verify-cmd")
+    if light_arg is not None:
+        validate_light_verify_cmd(str(light_arg), "--light-verify-cmd")
+    if docs_excl_arg is not None and str(docs_excl_arg) != "":
+        _compile_optional_tier_regex(str(docs_excl_arg), "--docs-skip-exclude")
+    if heavy_re_arg is not None and str(heavy_re_arg) != "":
+        _compile_optional_tier_regex(str(heavy_re_arg), "--heavy-path-regex")
 
     explicit_asset_publisher: Optional[str] = None
     if args.release_asset_publisher is not None:
@@ -6984,7 +7560,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             "Pass --target /path/to/your-project, or pass --allow-self-dogfood to explicitly bootstrap this "
             "source repository itself (skipping duplicate .agents/skills and .claude/commands)."
         )
+    if is_source_repo and heavy_re_arg is not None and str(heavy_re_arg) == "":
+        raise ValueError("Cannot clear mandatory HEAVY_PATH_REGEX on the yh-project-workflow source repository")
+
     flavor = str(info["flavor"])
+    trunk = str(info.get("trunk_branch") or "main")
     bundle_root = resolve_bundle_root()
     pb_path = bundle_root / (ORCA_PLAYBOOK_NAME if flavor == "orca" else CLI_PLAYBOOK_NAME)
     pb_text = pb_path.read_text(encoding="utf-8")
@@ -7010,6 +7590,166 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         arg_fv=args.full_verify_cmd,
         arg_rb=args.release_build_cmd,
     )
+
+    # Pre-read existing workflows so unified Light/Heavy command & regex resolution and lifecycle barriers run before any write
+    wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
+    verify_wf_path = target_root / ".github" / "workflows" / "agent-pr-verify.yml"
+    ensure_no_symlink_dir_escape(target_root, wf_path)
+    ensure_no_symlink_dir_escape(target_root, verify_wf_path)
+    existing_wf_text = (
+        wf_path.read_text(encoding="utf-8", errors="replace")
+        if (not wf_path.is_symlink() and wf_path.is_file())
+        else ""
+    )
+    existing_verify_text = (
+        verify_wf_path.read_text(encoding="utf-8", errors="replace")
+        if (not verify_wf_path.is_symlink() and verify_wf_path.is_file())
+        else ""
+    )
+    existing_verify_state = _extract_existing_verify_wf_state(existing_verify_text)
+    existing_split: Optional[Tuple[str, str, str]] = None
+    existing_split_ambiguous = False
+    existing_buckets: Optional[Dict[str, object]] = None
+    if existing_wf_text:
+        existing_split, existing_split_ambiguous = _split_gate5_tail_parts_checked(existing_wf_text, include_gate4c=True)
+        existing_buckets = classify_gate_workflow_buckets(existing_wf_text, include_gate4c=True)
+
+    # Extract existing Gate 5 command (if customized & present) for Heavy command precedence step 4
+    existing_gate5_run_cmd: Optional[str] = None
+    existing_gate5_uses_action = False
+    if existing_buckets and isinstance(existing_buckets.get("gate5_parsed"), dict):
+        g5_map = existing_buckets["gate5_parsed"]
+        if isinstance(g5_map.get("run"), str) and not _is_uninitialized_or_stub_tier_run(g5_map["run"]):
+            existing_gate5_run_cmd = g5_map["run"].rstrip("\n")
+        elif isinstance(g5_map.get("uses"), str) and g5_map["uses"].strip():
+            existing_gate5_uses_action = True
+
+    # Resolve Heavy Verify command (strict unified validator across ALL sources — zero silent noop/fast-only downgrade!)
+    heavy_is_unconfigured = False
+    heavy_verify_cmd = ""
+    if explicit_heavy_arg is not None:
+        heavy_verify_cmd = explicit_heavy_arg
+    elif args.full_verify_cmd is not None:
+        heavy_verify_cmd = str(args.full_verify_cmd)
+    elif existing_verify_state.get("heavy_run"):
+        heavy_verify_cmd = str(existing_verify_state["heavy_run"])
+        validate_heavy_verify_cmd(heavy_verify_cmd, "existing Tier: heavy in agent-pr-verify.yml")
+    elif existing_verify_state.get("heavy_uses_action"):
+        heavy_verify_cmd = UNCONFIGURED_HEAVY_VERIFY_STUB
+    elif existing_gate5_run_cmd is not None and not existing_verify_state.get("exists"):
+        if allow_unconfigured and (is_noop_verify_cmd(existing_gate5_run_cmd) or is_fast_only_verify_cmd(existing_gate5_run_cmd)):
+            heavy_verify_cmd = UNCONFIGURED_HEAVY_VERIFY_STUB
+            heavy_is_unconfigured = True
+        else:
+            validate_heavy_verify_cmd(existing_gate5_run_cmd, "existing Gate 5 in agent-pr-gate.yml")
+            heavy_verify_cmd = existing_gate5_run_cmd
+    elif existing_gate5_uses_action and not existing_verify_state.get("exists"):
+        heavy_verify_cmd = UNCONFIGURED_HEAVY_VERIFY_STUB
+    else:
+        cand_heavy = str(args.verify_cmd or existing_v or inferred_v or "").strip()
+        if cand_heavy:
+            if allow_unconfigured and (is_noop_verify_cmd(cand_heavy) or is_fast_only_verify_cmd(cand_heavy)):
+                heavy_verify_cmd = UNCONFIGURED_HEAVY_VERIFY_STUB
+                heavy_is_unconfigured = True
+            else:
+                validate_heavy_verify_cmd(cand_heavy, "verify/inferred Heavy Verify candidate")
+                heavy_verify_cmd = cand_heavy
+        elif allow_unconfigured:
+            heavy_verify_cmd = UNCONFIGURED_HEAVY_VERIFY_STUB
+            heavy_is_unconfigured = True
+        else:
+            raise ValueError(
+                "No valid Heavy Verify command could be resolved; pass --heavy-verify-cmd <cmd> or --full-verify-cmd <cmd> "
+                "(or pass --allow-unconfigured-verify for an empty repo before tests exist)."
+            )
+
+    # Resolve Light Verify command (allows --fast, rejects no-op; falls back to Heavy or explicit fail-closed stub)
+    if light_arg is not None:
+        light_verify_cmd = str(light_arg)
+    elif existing_verify_state.get("light_run"):
+        light_verify_cmd = str(existing_verify_state["light_run"])
+        validate_light_verify_cmd(light_verify_cmd, "existing Tier: light in agent-pr-verify.yml")
+    else:
+        cand_light = str(args.verify_cmd or existing_v or "").strip()
+        if cand_light and not is_noop_verify_cmd(cand_light) and check_bash_command_syntax_err(cand_light, "light") is None:
+            light_verify_cmd = cand_light
+        elif not heavy_is_unconfigured and not existing_verify_state.get("heavy_uses_action") and not existing_gate5_uses_action:
+            light_verify_cmd = heavy_verify_cmd
+        else:
+            light_verify_cmd = UNCONFIGURED_LIGHT_VERIFY_STUB
+
+    # Resolve HEAVY_PATH_REGEX & DOCS_SKIP_EXCLUDE_REGEX (preserving existing values across repeat apply)
+    gate_h_re, gate_d_re = _extract_env_regexes_from_wf(existing_wf_text, "governance-and-verify", "Gate 4c") if existing_wf_text else ("", "")
+    prev_heavy_re = str(existing_verify_state.get("heavy_path_regex") or "") or gate_h_re
+    prev_docs_excl = str(existing_verify_state.get("docs_skip_exclude_regex") or "") or gate_d_re
+    if heavy_re_arg is not None:
+        effective_heavy_re = str(heavy_re_arg)
+    elif is_source_repo:
+        effective_heavy_re = prev_heavy_re or SOURCE_REPO_HEAVY_PATH_REGEX
+    else:
+        effective_heavy_re = prev_heavy_re
+    if docs_excl_arg is not None:
+        effective_docs_excl = str(docs_excl_arg)
+    elif is_source_repo:
+        effective_docs_excl = prev_docs_excl or SOURCE_REPO_DOCS_SKIP_EXCLUDE_REGEX
+    else:
+        effective_docs_excl = prev_docs_excl
+
+    # Lifecycle barrier: Legacy -> Expanded -> DualEnforced -> Contracted (zero silent downgrade!)
+    warnings: List[str] = []
+    already_contracted = bool(
+        existing_wf_text
+        and existing_verify_state.get("exists")
+        and existing_split is None
+        and not existing_split_ambiguous
+    )
+    target_contracted = False
+    if contract_gate5_flag:
+        if not existing_verify_state.get("exists"):
+            raise ValueError(
+                "Cannot run --contract-gate5 before Expanded phase is deployed on trunk: "
+                ".github/workflows/agent-pr-verify.yml does not exist yet. Run 'apply' in Expanded mode first, "
+                "merge and verify tiered-verify green, then enable dual-check Ruleset before contracting."
+            )
+        if heavy_is_unconfigured:
+            raise ValueError("Cannot run --contract-gate5 with an unconfigured Heavy Verify stub")
+        if existing_buckets and not existing_buckets.get("migration_safe"):
+            raise ValueError(
+                f"Cannot run --contract-gate5: existing agent-pr-gate.yml migration blocked ({existing_buckets.get('migration_block_reason')})"
+            )
+        enf_status, enf_detail = check_remote_dual_enforcement(target_root, trunk)
+        if enf_status != "confirmed":
+            raise ValueError(
+                f"Refusing --contract-gate5: active remote dual-check enforcement (governance-and-verify + tiered-verify) "
+                f"was not confirmed on {trunk!r} (status={enf_status}, detail={enf_detail}). "
+                "Repository remains in Expanded mode retaining Gate 5 for zero-downgrade safety."
+            )
+        target_contracted = True
+    elif already_contracted:
+        if args.dry_run:
+            target_contracted = True
+            warnings.append(
+                "offline dry-run: live dual-enforcement readback skipped (mutating apply still enforces live readback)"
+            )
+        else:
+            enf_status, enf_detail = check_remote_dual_enforcement(target_root, trunk)
+            if enf_status == "confirmed":
+                target_contracted = True
+            elif enf_status == "missing_or_forbidden":
+                target_contracted = False
+                warnings.append(
+                    f"Remote dual-check enforcement is no longer active on {trunk!r} ({enf_detail}); "
+                    "auto-healing agent-pr-gate.yml back to Expanded mode (restoring Gate 5)."
+                )
+            else:
+                raise ValueError(
+                    f"Refusing unverified mutating apply on Contracted repository: live dual-enforcement readback "
+                    f"could not complete (status={enf_status}, detail={enf_detail}). Connect/authenticate gh CLI or run --dry-run."
+                )
+
+    effective_wt_verify_cmd = full_verify_cmd if not is_noop_verify_cmd(full_verify_cmd) else heavy_verify_cmd
+    if "\n" in effective_wt_verify_cmd:
+        effective_wt_verify_cmd = full_verify_cmd
 
     actions: List[Dict[str, str]] = []
     pending_writes: List[Tuple[pathlib.Path, str, bool]] = []
@@ -7047,7 +7787,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         else:
             rendered_wt = re.sub(
                 r'verify\s*=\s*"<Initializer Agent[^>]*>"',
-                lambda _: f'verify = "{escape_toml_basic_string(full_verify_cmd)}"',
+                lambda _: f'verify = "{escape_toml_basic_string(effective_wt_verify_cmd)}"',
                 sec23,
             )
             record(ws_cfg_path, rendered_wt)
@@ -7273,16 +8013,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     co_merged = merge_codeowners_idempotent(co_existing, sec41[2], formatted_owners)
     record(co_path, co_merged)
 
-    # 4.2 .github/workflows/agent-pr-gate.yml (preserve custom Gate 5 block & adjoining setup steps on hot-upgrade)
-    wf_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
-    wf_path = target_root / ".github" / "workflows" / "agent-pr-gate.yml"
-    ensure_no_symlink_dir_escape(target_root, wf_path)
-    existing_wf_text = ""
-    existing_split: Optional[Tuple[str, str, str]] = None
-    existing_split_ambiguous = False
-    if not wf_path.is_symlink() and wf_path.is_file():
-        existing_wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
-        existing_split, existing_split_ambiguous = _split_gate5_tail_parts_checked(existing_wf_text)
+    # 4.2 .github/workflows/agent-pr-gate.yml & 4.2b .github/workflows/agent-pr-verify.yml
+    wf_tpl_raw = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2 ")[0]
+    wf_tpl = _replace_yaml_env_scalar(
+        _replace_yaml_env_scalar(wf_tpl_raw, "HEAVY_PATH_REGEX", effective_heavy_re),
+        "DOCS_SKIP_EXCLUDE_REGEX",
+        effective_docs_excl,
+    )
+    verify_tpl = extract_fenced_blocks_in_section(pb_text, r"^#### 4\.2b ")[0]
 
     def _render_gate5_step(cmd_body: str) -> str:
         indented_body = format_yaml_run_lines(cmd_body)
@@ -7298,39 +8036,86 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
 
     gate5_custom_guard_skipped = False
     gate5_unparseable_preserved = False
+    migration_blocked_reason = ""
+    migrated_parts: Optional[Dict[str, str]] = None
+    skip_verify_write_due_to_block = False
+
     if existing_wf_text and existing_split is None and existing_split_ambiguous:
         gate5_unparseable_preserved = True
         wf_rendered = existing_wf_text
+        if not existing_verify_state.get("exists"):
+            skip_verify_write_due_to_block = True
+    elif (
+        existing_buckets is not None
+        and not existing_buckets.get("migration_safe")
+        and existing_buckets.get("migration_block_reason") in ("gate5_continue_on_error", "cross_bucket_yaml_anchor")
+    ):
+        migration_blocked_reason = str(existing_buckets.get("migration_block_reason"))
+        wf_rendered = existing_wf_text
+        skip_verify_write_due_to_block = True
     else:
-        if args.gate5_cmd is not None:
-            if existing_split is not None:
-                pre_s, g5_s_old, post_s = existing_split
-                g5_replaced = _replace_gate5_step_run_cmd(g5_s_old, str(args.gate5_cmd)) or _render_gate5_step(str(args.gate5_cmd))
-                wf_ctx = existing_wf_text.replace(g5_s_old, g5_replaced, 1) if g5_s_old in existing_wf_text else existing_wf_text
-                g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
-                g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
-            else:
-                g5_replacement = _render_gate5_step(str(args.gate5_cmd))
-        elif existing_split is not None:
-            pre_s, g5_s, post_s = existing_split
-            if _is_uninitialized_gate5_step(g5_s):
-                g5_replaced = _replace_gate5_step_run_cmd(g5_s, full_verify_cmd) or _render_gate5_step(full_verify_cmd)
-                wf_ctx = existing_wf_text.replace(g5_s, g5_replaced, 1) if g5_s in existing_wf_text else existing_wf_text
-                g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
-                g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
-            else:
-                g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_s, full_wf_text=existing_wf_text)
-                g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+        if not existing_verify_state.get("exists") and existing_buckets is not None and existing_buckets.get("gate5_step"):
+            if not _is_uninitialized_gate5_step(str(existing_buckets["gate5_step"])):
+                ok_mig, m_parts, m_err = migrate_gate5_buckets_to_verify_steps(existing_buckets)
+                if ok_mig:
+                    migrated_parts = m_parts
+                else:
+                    migration_blocked_reason = m_err
+        if target_contracted:
+            sibling_tail = str(existing_buckets.get("sibling_jobs") or "") if existing_buckets else ""
+            wf_rendered = re.sub(
+                r"\n      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
+                "\n",
+                wf_tpl,
+                flags=re.S,
+            )
+            if sibling_tail.strip():
+                wf_rendered = wf_rendered.rstrip("\n") + "\n\n" + sibling_tail.lstrip("\n").rstrip("\n") + "\n"
         else:
-            g5_replacement = _render_gate5_step(full_verify_cmd)
+            if explicit_heavy_arg is not None:
+                if existing_split is not None:
+                    pre_s, g5_s_old, post_s = existing_split
+                    g5_replaced = _replace_gate5_step_run_cmd(g5_s_old, explicit_heavy_arg) or _render_gate5_step(explicit_heavy_arg)
+                    wf_ctx = existing_wf_text.replace(g5_s_old, g5_replaced, 1) if g5_s_old in existing_wf_text else existing_wf_text
+                    g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
+                    g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+                else:
+                    g5_replacement = _render_gate5_step(explicit_heavy_arg)
+            elif existing_split is not None:
+                pre_s, g5_s, post_s = existing_split
+                if _is_uninitialized_gate5_step(g5_s):
+                    g5_replaced = _replace_gate5_step_run_cmd(g5_s, heavy_verify_cmd) or _render_gate5_step(heavy_verify_cmd)
+                    wf_ctx = existing_wf_text.replace(g5_s, g5_replaced, 1) if g5_s in existing_wf_text else existing_wf_text
+                    g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_replaced, full_wf_text=wf_ctx)
+                    g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+                else:
+                    g5_patched, gate5_custom_guard_skipped = _ensure_gate5_stack_guard(g5_s, full_wf_text=existing_wf_text)
+                    g5_replacement = (pre_s + g5_patched + post_s).rstrip() + "\n"
+            else:
+                g5_replacement = _render_gate5_step(heavy_verify_cmd)
 
-        wf_rendered = re.sub(
-            r"      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
-            lambda _: g5_replacement,
-            wf_tpl,
-            flags=re.S,
-        )
+            wf_rendered = re.sub(
+                r"      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
+                lambda _: g5_replacement,
+                wf_tpl,
+                flags=re.S,
+            )
     record(wf_path, wf_rendered)
+
+    if not skip_verify_write_due_to_block:
+        verify_wf_rendered = _render_tiered_verify_workflow(
+            verify_tpl,
+            trunk,
+            effective_heavy_re,
+            effective_docs_excl,
+            light_verify_cmd,
+            heavy_verify_cmd,
+            existing_verify_state,
+            migrated_parts=migrated_parts,
+            explicit_light_override=(light_arg is not None),
+            explicit_heavy_override=(explicit_heavy_arg is not None or args.full_verify_cmd is not None),
+        )
+        record(verify_wf_path, verify_wf_rendered)
 
     # Preflight all destinations and git config target (both dry-run and real apply) before mutating git config or disk
     for dst, _, _ in pending_writes:
@@ -7594,7 +8379,6 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 except OSError:
                     pass
 
-    warnings: List[str] = []
     if not formatted_owners:
         warnings.append(
             "GitHub owner could not be inferred; CODEOWNERS entries were written as comments. "
@@ -7610,6 +8394,11 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             "Existing .github/workflows/agent-pr-gate.yml contains flow/non-canonical YAML steps that could not be safely parsed "
             "without PyYAML or Ruby; preserved verbatim to prevent overwriting custom steps. Install PyYAML (or Ruby) and re-run apply."
         )
+    if migration_blocked_reason:
+        warnings.append(
+            f"Legacy Gate 5 migration to .github/workflows/agent-pr-verify.yml blocked ({migration_blocked_reason}); "
+            "existing agent-pr-gate.yml was preserved safely. Resolve continue-on-error, cross-bucket anchors, or custom syntax before contracting Gate 5."
+        )
 
     return {
         "target_root": str(target_root),
@@ -7619,6 +8408,9 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         "self_dogfood": is_source_repo,
         "owner": owner_display,
         "verify_cmd": verify_cmd,
+        "light_verify_cmd": light_verify_cmd,
+        "heavy_verify_cmd": heavy_verify_cmd,
+        "lifecycle_state": "Contracted" if target_contracted else "Expanded",
         "release_build_cmd": release_build_cmd,
         "release_asset_publisher": effective_written_asset_pub,
         "dry_run": bool(args.dry_run),
@@ -7966,14 +8758,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--flavor", choices=["auto", "cli", "orca"], default="auto")
     p_app.add_argument("--owner", default="", help="GitHub owner/org for CODEOWNERS (auto-detected if omitted)")
     p_app.add_argument("--verify-cmd", default=None, help="Override fast verify command in local-peer-review.sh")
-    p_app.add_argument("--full-verify-cmd", default=None, help="Override full verify command in wt.toml / Gate 5")
+    p_app.add_argument("--full-verify-cmd", default=None, help="Override full verify command in wt.toml / Gate 5 / Tier: heavy")
+    p_app.add_argument("--light-verify-cmd", default=None, help="Override Light CI verify command in agent-pr-verify.yml (Tier: light)")
+    p_app.add_argument("--heavy-verify-cmd", default=None, help="Override Heavy CI verify command in agent-pr-verify.yml (Tier: heavy) and Gate 5 (alias: --gate5-cmd)")
+    p_app.add_argument("--docs-skip-exclude", default=None, help="Optional regex of paths excluded from docs-skip in tiered CI (pass '' to clear)")
+    p_app.add_argument("--heavy-path-regex", default=None, help="Optional regex of paths forced into heavy tier in tiered CI (pass '' to clear)")
+    p_app.add_argument(
+        "--allow-unconfigured-verify",
+        action="store_true",
+        help="Allow bootstrapping an empty repo without a test command yet by writing explicit fail-closed stubs (never 'true')",
+    )
+    p_app.add_argument(
+        "--contract-gate5",
+        action="store_true",
+        help="Transition Expanded -> Contracted (remove legacy Gate 5 from agent-pr-gate.yml) ONLY after live gh api readback confirms both governance-and-verify and tiered-verify are actively enforced on trunk",
+    )
     p_app.add_argument("--release-build-cmd", default=None, help="Override release build command in release-preflight.sh")
     p_app.add_argument(
         "--release-asset-publisher",
         default=None,
         help="Asset distribution publisher policy in release-preflight.sh (external-deploy|ci-workflow|local-explicit|source-only|clear; preserved on hot-upgrade when omitted)",
     )
-    p_app.add_argument("--gate5-cmd", default=None, help="Override Gate 5 script body in agent-pr-gate.yml")
+    p_app.add_argument("--gate5-cmd", default=None, help="Alias of --heavy-verify-cmd: override Heavy CI / Gate 5 script body")
     p_app.add_argument("--overwrite-workspace-config", action="store_true", help="Overwrite existing wt.toml / orca.yaml")
     p_app.add_argument("--overwrite-release-yml", action="store_true", help="Overwrite existing .github/release.yml")
     p_app.add_argument("--git-config", action="store_true", help="Apply Stage 2.1 git rerere & quotepath config")

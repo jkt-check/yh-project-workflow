@@ -94,7 +94,7 @@ def extract_gate_script(text: str, gate_prefix: str, next_prefix: str) -> str:
     return "\n".join(ded) + "\n"
 
 
-def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
+def verify_workflow_yaml_run_blocks(wf_text: str, label: str, *, require_gate5: Optional[bool] = None) -> None:
     bash_bin = shutil.which("bash") or "/bin/bash"
     expected_gates = [
         "Gate 0 —",
@@ -103,7 +103,7 @@ def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
         "Gate 3 —",
         "Gate 4 —",
         "Gate 4b —",
-        "Gate 5 —",
+        "Gate 4c —",
     ]
     last_pos = -1
     for gp in expected_gates:
@@ -112,6 +112,16 @@ def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
         pos = wf_text.find(f"      - name: {gp}")
         check(pos > last_pos, f"{label}: gate ordering broken at '{gp}'")
         last_pos = pos
+    g5_cnt = len(re.findall(r"^      - name: Gate 5 —", wf_text, re.M))
+    if require_gate5 is True:
+        check(g5_cnt == 1, f"{label}: expected exactly 1 'Gate 5 —' step, got {g5_cnt}")
+    elif require_gate5 is False:
+        check(g5_cnt == 0, f"{label}: expected 0 'Gate 5 —' steps in Contracted mode, got {g5_cnt}")
+    else:
+        check(g5_cnt in (0, 1), f"{label}: expected 0 or 1 'Gate 5 —' step, got {g5_cnt}")
+    if g5_cnt == 1:
+        g5_pos = wf_text.find("      - name: Gate 5 —")
+        check(g5_pos > last_pos, f"{label}: gate ordering broken at 'Gate 5 —'")
 
     lines = wf_text.splitlines()
     run_idx = 0
@@ -148,7 +158,91 @@ def verify_workflow_yaml_run_blocks(wf_text: str, label: str) -> None:
         clean_sh = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", ded)
         r = subprocess.run([bash_bin, "-n"], input=clean_sh, text=True, capture_output=True)
         check(r.returncode == 0, f"{label}#run{run_idx} failed bash -n: {r.stderr}")
-    check(run_idx >= 8, f"{label}: expected >=8 run: | blocks, got {run_idx}")
+    min_runs = 9 if g5_cnt == 1 else 8
+    check(run_idx >= min_runs, f"{label}: expected >={min_runs} run: | blocks, got {run_idx}")
+
+
+def _extract_shared_tiered_core(wf_text: str, label: str) -> str:
+    m = re.search(
+        r"# === YH_TIERED_CI_SHARED_CORE_START ===\n(.*?)\n[ \t]*# === YH_TIERED_CI_SHARED_CORE_END ===",
+        wf_text,
+        re.S,
+    )
+    check(m is not None, f"{label}: missing YH_TIERED_CI_SHARED_CORE_START/END delimiters")
+    assert m is not None
+    return textwrap.dedent(m.group(1))
+
+
+def verify_tiered_verify_workflow_yaml(verify_wf_text: str, gate_wf_text: str, label: str) -> None:
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    try:
+        import yaml as _yaml  # type: ignore
+
+        doc = _yaml.safe_load(verify_wf_text)
+    except ImportError:
+        r_rb = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "d = YAML.safe_load(STDIN.read, aliases: true); "
+                "if d.is_a?(Hash) && d.key?(true) && !d.key?('on'); d['on'] = d.delete(true); end; "
+                "puts JSON.generate(d)",
+            ],
+            input=verify_wf_text,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        doc = json.loads(r_rb.stdout)
+    if isinstance(doc, dict) and True in doc and "on" not in doc:
+        doc["on"] = doc.pop(True)
+    check(isinstance(doc, dict), f"{label}: failed to parse YAML root mapping")
+    on_cfg = doc.get("on")
+    check(isinstance(on_cfg, dict), f"{label}: missing 'on' mapping")
+    pr_cfg = on_cfg.get("pull_request")
+    check(isinstance(pr_cfg, dict) and isinstance(pr_cfg.get("types"), list), f"{label}: missing on.pull_request.types")
+    pr_types = set(pr_cfg["types"])
+    check(
+        pr_types == {"opened", "synchronize", "reopened", "ready_for_review"},
+        f"{label}: agent-pr-verify.yml pull_request.types must be strictly opened/synchronize/reopened/ready_for_review (zero edited/labeled/unlabeled), got {sorted(pr_types)}",
+    )
+    check("merge_group" in on_cfg and "push" in on_cfg, f"{label}: missing merge_group or push trigger")
+    conc = doc.get("concurrency")
+    check(isinstance(conc, dict) and conc.get("cancel-in-progress") is True, f"{label}: concurrency.cancel-in-progress must be true")
+    perms = doc.get("permissions")
+    check(
+        perms == {"contents": "read", "pull-requests": "read"},
+        f"{label}: permissions must be strictly read-only contents/pull-requests, got {perms}",
+    )
+    jobs = doc.get("jobs")
+    check(isinstance(jobs, dict) and isinstance(jobs.get("tiered-verify"), dict), f"{label}: missing tiered-verify job")
+    steps = jobs["tiered-verify"].get("steps")
+    check(isinstance(steps, list) and len(steps) >= 7, f"{label}: tiered-verify missing required steps")
+    names = [str(s.get("name") or "") for s in steps if isinstance(s, dict)]
+    expected_ordered = [
+        "Resolve Verification Tier",
+        "Verify Attestation [",
+        "Tier: skip — Non-bottom Stack or Draft PR (Deferred)",
+        "Tier: docs-skip — Pure Documentation Change",
+        "Tier: light — Fast Lint, Typecheck and Affected Unit Tests",
+        "Tier: heavy — Full Build, Integration and E2E Suite",
+    ]
+    pos = -1
+    for exp in expected_ordered:
+        matches = [i for i, nm in enumerate(names) if (nm.startswith(exp) if exp.endswith("[") else nm == exp)]
+        check(len(matches) == 1 and matches[0] > pos, f"{label}: expected single ordered step '{exp}', got {names}")
+        pos = matches[0]
+    for idx_s, st in enumerate(steps, 1):
+        if isinstance(st, dict) and isinstance(st.get("run"), str):
+            clean_sh = re.sub(r"\$\{\{[^}]+\}\}", "gh_expr_val", st["run"])
+            r_sh = subprocess.run([bash_bin, "-n"], input=clean_sh + "\n", text=True, capture_output=True)
+            check(r_sh.returncode == 0, f"{label}#step{idx_s} failed bash -n: {r_sh.stderr}")
+    verify_core = _extract_shared_tiered_core(verify_wf_text, f"{label} (verify)")
+    gate_core = _extract_shared_tiered_core(gate_wf_text, f"{label} (gate)")
+    check(verify_core == gate_core, f"{label}: shared tiered-CI core drifted between agent-pr-gate.yml and agent-pr-verify.yml")
+    verify_python_ast_and_scopes(verify_core, f"{label}#shared_core")
 
 
 def _compute_test_qa_seal(qa_dir: pathlib.Path) -> str:
@@ -358,8 +452,8 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
     for bad_pat in (r"\+\s*TQ\s*\+", r"\{label\}", r"\{cfg_file\}", r"\\x27", r"chr\(39\)"):
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
-    py_blocks = [m.group(1) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n\s*PY", txt, re.S)]
-    check(len(py_blocks) == 18, f"{name}: expected 18 embedded Python heredocs, got {len(py_blocks)}")
+    py_blocks = [textwrap.dedent(m.group(1)) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n[ \t]*PY\b", txt, re.S)]
+    check(len(py_blocks) == 20, f"{name}: expected 20 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -384,11 +478,17 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         ("Gate 2 —", "Gate 3 —"),
         ("Gate 3 —", "Gate 4 —"),
         ("Gate 4 —", "Gate 4b —"),
-        ("Gate 4b —", "Gate 5 —"),
+        ("Gate 4b —", "Gate 4c —"),
+        ("Gate 4c —", "Gate 5 —"),
     ):
         g_script = extract_gate_script(txt, ga, gb)
         r = subprocess.run(["/bin/bash", "-n"], input=g_script, text=True, capture_output=True)
         check(r.returncode == 0, f"{name} {ga} failed /bin/bash -n: {r.stderr}")
+
+    pb_gate_wf = extract_fenced_after(txt, r"#### 4\.2 ", "```")
+    pb_verify_wf = extract_fenced_after(txt, r"#### 4\.2b ", "```")
+    verify_workflow_yaml_run_blocks(pb_gate_wf, f"{name}#4.2", require_gate5=True)
+    verify_tiered_verify_workflow_yaml(pb_verify_wf, pb_gate_wf, f"{name}#4.2b")
 
     try:
         import tomllib  # type: ignore
@@ -888,7 +988,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
     )
 
     subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(rev_repo), "--owner", "acme", "--verify-cmd", "true"],
+        [sys.executable, str(YH_WF), "apply", "--target", str(rev_repo), "--owner", "acme", "--verify-cmd", "true", "--heavy-verify-cmd", "pytest -q"],
         check=True,
         capture_output=True,
     )
@@ -3818,7 +3918,7 @@ def verify_compiler_e2e() -> None:
             b1_repo.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=str(b1_repo), check=True, capture_output=True)
             subprocess.run(
-                [sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme", "--verify-cmd", "echo ok", "--release-build-cmd", "echo ok"],
+                [sys.executable, str(YH_WF), "apply", "--target", str(b1_repo), "--owner", "acme", "--verify-cmd", "pytest -q", "--release-build-cmd", "python3 -m build"],
                 check=True,
                 capture_output=True,
             )
@@ -3909,7 +4009,7 @@ def verify_compiler_e2e() -> None:
                     "        rp = pathlib.Path(td) / 'no-parser'\n"
                     "        rp.mkdir()\n"
                     "        subprocess.run(['git', 'init', '-b', 'main'], cwd=str(rp), check=True, capture_output=True)\n"
-                    "        m.apply_playbook(m.build_parser().parse_args(['apply', '--target', str(rp), '--owner', 'acme', '--verify-cmd', 'echo ok', '--release-build-cmd', 'echo ok']))\n"
+                    "        m.apply_playbook(m.build_parser().parse_args(['apply', '--target', str(rp), '--owner', 'acme', '--verify-cmd', 'pytest -q', '--release-build-cmd', 'python3 -m build']))\n"
                     "        wfp = rp / '.github' / 'workflows' / 'agent-pr-gate.yml'\n"
                     "        custom_tail = '      - name: Setup Node\\n        run: npm ci\\n' + fl_ap + up\n"
                     "        orig_wf = re.sub(r'      - name: Gate 5 —.*\\Z', lambda _: custom_tail, wfp.read_text('utf-8'), flags=re.S)\n"
@@ -4452,6 +4552,8 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             "acme",
             "--verify-cmd",
             "true",
+            "--heavy-verify-cmd",
+            "pytest -q",
             "--release-build-cmd",
             "true",
         ]
@@ -6563,7 +6665,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
             "--verify-cmd",
             "true",
             "--full-verify-cmd",
-            "true",
+            "pytest -q",
             "--release-build-cmd",
             "true",
             "--release-asset-publisher",
@@ -6969,7 +7071,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     for f_idx in range(28):
         (toml_repo / "src" / f"mod_{f_idx:02d}.py").write_text(f"X_{f_idx} = {f_idx}\n", encoding="utf-8")
     (toml_repo / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--verify-cmd", "true", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--verify-cmd", "true", "--heavy-verify-cmd", "pytest -q", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"], check=True, capture_output=True)
     subprocess.run(["git", "add", "-A"], cwd=str(toml_repo), check=True, capture_output=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "init"], cwd=str(toml_repo), check=True, capture_output=True)
     subprocess.run(["git", "checkout", "-b", "release/v1.0.0"], cwd=str(toml_repo), check=True, capture_output=True)
@@ -7229,10 +7331,10 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         f"Compound 'export CI=true DEFAULT_VERIFY_CMD=...' bypassed yh-wf inspect/apply: ins={r_comp_ins.stdout} app={r_comp_app.stderr}",
     )
 
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "echo '<Initializer Agent sentinel>' && true"], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "echo '<Initializer Agent sentinel>' && pytest -q"], check=True, capture_output=True)
     subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(toml_repo)], check=True, capture_output=True)
     check(
-        "echo '<Initializer Agent sentinel>' && true" in (toml_repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"),
+        "echo '<Initializer Agent sentinel>' && pytest -q" in (toml_repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"),
         "Hot-upgrade wiped custom Gate 5 command containing '<Initializer Agent sentinel>'!",
     )
 
@@ -7352,7 +7454,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         )
 
     r_ml_g5 = subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "  echo step1\n  echo step2"],
+        [sys.executable, str(YH_WF), "apply", "--target", str(toml_repo), "--gate5-cmd", "  echo step1\n  pytest -q"],
         text=True,
         capture_output=True,
         check=True,
@@ -7367,7 +7469,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     (r5_orca_fresh / "tauri.conf.json").write_text('{"version": "0.1.0"}\n', encoding="utf-8")
     r_ins_root_tauri = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
     check("tauri.conf.json" in json.loads(r_ins_root_tauri.stdout)["version_manifests"], f"[R5-U2] inspect missed root tauri.conf.json: {r_ins_root_tauri.stdout}")
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh), "--flavor", "orca"], check=True, capture_output=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh), "--flavor", "orca", "--allow-unconfigured-verify"], check=True, capture_output=True)
     orca_yml_txt = (r5_orca_fresh / "orca.yaml").read_text("utf-8")
     check("<" not in orca_yml_txt and "\n    :\n" in orca_yml_txt, f"[R5-U2] Fresh Orca install emitted placeholder in orca.yaml: {orca_yml_txt}")
 
@@ -7376,14 +7478,14 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     o_lpr_orig = o_lpr.read_text("utf-8")
     o_lpr.write_text(o_lpr_orig + '\nexport CI=true "DEFAULT_VERIFY_CMD=make real"\n', encoding="utf-8")
     r_qexp_ins = subprocess.run([sys.executable, str(YH_WF), "inspect", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
-    r_qexp_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh)], text=True, capture_output=True)
+    r_qexp_app = subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh), "--allow-unconfigured-verify"], text=True, capture_output=True)
     check(
         json.loads(r_qexp_ins.stdout)["commands"]["effective_verify_cmd"] == "<invalid-repo-config>" and r_qexp_app.returncode != 0,
         f"[R5-U2] Quoted compound export 'export CI=true \"DEFAULT_VERIFY_CMD=...\"' bypassed rejection: ins={r_qexp_ins.stdout} app={r_qexp_app.returncode}",
     )
     o_lpr_envs = re.sub(r'^DEFAULT_PEER_CMD=.*$', 'DEFAULT_PEER_CMD="env -S \'./my-peer --flag\'"', o_lpr_orig, count=1, flags=re.M)
     o_lpr.write_text(o_lpr_envs, encoding="utf-8")
-    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh)], text=True, capture_output=True, check=True)
+    subprocess.run([sys.executable, str(YH_WF), "apply", "--target", str(r5_orca_fresh), "--allow-unconfigured-verify"], text=True, capture_output=True, check=True)
     check(
         'DEFAULT_PEER_CMD="env -S \'./my-peer --flag\'"' in o_lpr.read_text("utf-8"),
         "[R5-U2] Hot-upgrade dropped valid custom DEFAULT_PEER_CMD using env -S!",
@@ -7743,7 +7845,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         encoding="utf-8",
     )
     subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--verify-cmd", "pnpm run check:r6"],
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--full-verify-cmd", "pnpm run check:r6"],
         check=True,
         capture_output=True,
     )
@@ -7768,7 +7870,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
         encoding="utf-8",
     )
     subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--verify-cmd", "pnpm run replaced:r6"],
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_tx_repo), "--full-verify-cmd", "pnpm run replaced:r6"],
         check=True,
         capture_output=True,
     )
@@ -8011,7 +8113,7 @@ def verify_release_distribution_policy_e2e(tmp: pathlib.Path) -> None:
     (r6_manifest_repo / "docs").mkdir()
     (r6_manifest_repo / "docs" / "GOLDEN_JOURNEYS.md").write_text("### S01: CLI\n", encoding="utf-8")
     subprocess.run(
-        [sys.executable, str(YH_WF), "apply", "--target", str(r6_manifest_repo), "--owner", "acme", "--verify-cmd", "true", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"],
+        [sys.executable, str(YH_WF), "apply", "--target", str(r6_manifest_repo), "--owner", "acme", "--verify-cmd", "true", "--heavy-verify-cmd", "pytest -q", "--release-build-cmd", "true", "--release-asset-publisher", "source-only"],
         check=True,
         capture_output=True,
     )
