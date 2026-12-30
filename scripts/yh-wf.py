@@ -6821,6 +6821,58 @@ def detect_host_tools() -> Dict[str, bool]:
     return found
 
 
+def _detect_claude_installed_yh_plugin(
+    home: pathlib.Path,
+    has_both_skills: Callable[[pathlib.Path], bool],
+) -> bool:
+    """Verify Claude Code has an active global yh-project-workflow plugin via
+    ~/.claude/plugins/installed_plugins.json + ~/.claude/settings.json
+    (never treating added marketplace clones or orphan cache folders as installed)."""
+    installed_json = home / ".claude" / "plugins" / "installed_plugins.json"
+    if not installed_json.is_file():
+        return False
+    try:
+        raw_inst = json.loads(installed_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw_inst, dict):
+        return False
+    plugins_map = raw_inst.get("plugins") if isinstance(raw_inst.get("plugins"), dict) else raw_inst
+
+    enabled_map: Dict[str, object] = {}
+    settings_json = home / ".claude" / "settings.json"
+    if settings_json.is_file():
+        try:
+            raw_set = json.loads(settings_json.read_text(encoding="utf-8"))
+            if isinstance(raw_set, dict) and isinstance(raw_set.get("enabledPlugins"), dict):
+                enabled_map = raw_set["enabledPlugins"]
+        except (OSError, ValueError):
+            enabled_map = {}
+
+    for plugin_key, records in plugins_map.items():
+        if not isinstance(plugin_key, str):
+            continue
+        low_key = plugin_key.strip().lower()
+        if low_key != "yh-project-workflow" and not low_key.startswith("yh-project-workflow@"):
+            continue
+        if enabled_map.get(plugin_key) is False:
+            continue
+        rec_list = records if isinstance(records, list) else ([records] if isinstance(records, dict) else [])
+        for rec in rec_list:
+            if not isinstance(rec, dict):
+                continue
+            scope = rec.get("scope")
+            if scope is not None and str(scope).strip().lower() not in ("user", "global"):
+                continue
+            inst_path_raw = rec.get("installPath")
+            if not isinstance(inst_path_raw, str) or not inst_path_raw.strip():
+                continue
+            inst_dir = pathlib.Path(inst_path_raw).expanduser()
+            if inst_dir.is_dir() and has_both_skills(inst_dir / "skills"):
+                return True
+    return False
+
+
 def detect_host_plugins() -> Dict[str, bool]:
     home = pathlib.Path.home()
     sp_paths = [
@@ -6845,9 +6897,10 @@ def detect_host_plugins() -> Dict[str, bool]:
     has_yh_agents = _has_both_skills(home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills") or _has_both_skills(
         home / ".agents" / "skills"
     )
-    has_yh_claude = (home / ".claude" / "commands" / "ship-stack.md").is_file() and (
-        home / ".claude" / "commands" / "ship-release.md"
-    ).is_file()
+    has_yh_claude = (
+        (home / ".claude" / "commands" / "ship-stack.md").is_file()
+        and (home / ".claude" / "commands" / "ship-release.md").is_file()
+    ) or _detect_claude_installed_yh_plugin(home, _has_both_skills)
     if claude_plugins_dir.is_dir():
         try:
             for d in claude_plugins_dir.rglob("*"):
@@ -6858,11 +6911,6 @@ def detect_host_plugins() -> Dict[str, bool]:
                     has_sp = True
                 if "compound-engineering" in low:
                     has_ce = True
-                if "yh-project-workflow" in low and (
-                    _has_both_skills(d / "skills")
-                    or any(_has_both_skills(sub / "skills") for sub in d.iterdir() if sub.is_dir())
-                ):
-                    has_yh_claude = True
         except OSError:
             pass
     return {
@@ -7631,6 +7679,24 @@ def _lstat_mode_or_none(path: pathlib.Path) -> Optional[int]:
         return None
 
 
+def ensure_no_symlink_parents(target_root: pathlib.Path, path: pathlib.Path) -> None:
+    """Reject ANY symlink ancestor inside target_root (in-repo OR out-of-repo),
+    preventing deletion transactions from removing files inside a symlinked user directory."""
+    root_resolved = target_root.resolve()
+    rel = path.relative_to(target_root)
+    cur = target_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        mode = _lstat_mode_or_none(cur)
+        if mode is None:
+            continue
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"Refusing to traverse symlink parent directory during deletion: {cur}")
+    parent_res = path.parent.resolve()
+    if parent_res != root_resolved and root_resolved not in parent_res.parents:
+        raise ValueError(f"Refusing to delete path escaping target repository: {path}")
+
+
 def preflight_write_destination(target_root: pathlib.Path, path: pathlib.Path) -> None:
     ensure_no_symlink_dir_escape(target_root, path)
     rel = path.relative_to(target_root)
@@ -8280,16 +8346,22 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         )
         for dst_a, content_a in agents_targets:
             if prune_agents:
-                ensure_no_symlink_dir_escape(target_root, dst_a)
+                ensure_no_symlink_parents(target_root, dst_a)
                 if _lstat_mode_or_none(dst_a) is not None:
                     pending_deletes.append(dst_a)
+            elif skills_mode == "plugin" and _lstat_mode_or_none(dst_a) is not None:
+                preflight_write_destination(target_root, dst_a)
+                actions.append({"file": str(dst_a), "status": "preserved"})
             else:
                 record(dst_a, content_a)
         for dst_c, content_c in claude_targets:
             if prune_claude:
-                ensure_no_symlink_dir_escape(target_root, dst_c)
+                ensure_no_symlink_parents(target_root, dst_c)
                 if _lstat_mode_or_none(dst_c) is not None:
                     pending_deletes.append(dst_c)
+            elif skills_mode == "plugin" and _lstat_mode_or_none(dst_c) is not None:
+                preflight_write_destination(target_root, dst_c)
+                actions.append({"file": str(dst_c), "status": "preserved"})
             else:
                 record(dst_c, content_c)
 
@@ -8462,6 +8534,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     for dst, _, _ in pending_writes:
         preflight_write_destination(target_root, dst)
     for del_p in pending_deletes:
+        ensure_no_symlink_parents(target_root, del_p)
         preflight_write_destination(target_root, del_p)
 
     git_cfg_pairs = (
@@ -8632,6 +8705,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 actions.append({"file": str(dst), "status": status_str})
 
             for del_idx, del_p in enumerate(pending_deletes):
+                ensure_no_symlink_parents(target_root, del_p)
                 del_m = _lstat_mode_or_none(del_p)
                 if del_m is None:
                     continue
@@ -8737,14 +8811,13 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 except OSError:
                     pass
             if deleted_files:
-                for empty_cand in (
-                    target_root / ".agents" / "skills" / "ship-stack",
-                    target_root / ".agents" / "skills" / "ship-release",
-                    target_root / ".agents" / "skills",
-                    target_root / ".agents",
-                    target_root / ".claude" / "commands",
-                    target_root / ".claude",
-                ):
+                del_parents: Set[pathlib.Path] = set()
+                for d_dst, _ in deleted_files:
+                    cur_p = d_dst.parent
+                    while cur_p != target_root and target_root in cur_p.parents:
+                        del_parents.add(cur_p)
+                        cur_p = cur_p.parent
+                for empty_cand in sorted(del_parents, key=lambda p: len(p.parts), reverse=True):
                     try:
                         if not empty_cand.is_symlink() and empty_cand.is_dir():
                             empty_cand.rmdir()

@@ -18371,8 +18371,10 @@ bash -n scripts/release-preflight.sh
 scripts/local-peer-review.sh status
 command -v wt >/dev/null 2>&1 && wt config approvals add --yes >/dev/null 2>&1 || true
 
-# 2. 先在本地精确暂存并提交生成的 23 个治理与发版文件（绝不粗暴 git add docs/ 误吞未跟踪草稿，亦不因 gh 未登录阻塞本地建制闭环）
-git add -f .worktreeinclude .gitignore .config/wt.toml \
+# 2. 先在本地精确暂存并提交生成的治理与发版文件（按实际存在或已受 Git 追踪动态构建清单，兼容 --skills-mode plugin 跳过/清理副本与热升级删文件，绝不粗暴 git add docs/ 误吞未跟踪草稿，亦不因 gh 未登录阻塞本地建制闭环）
+HARNESS_STAGE_FILES=()
+for _p in \
+  .worktreeinclude .gitignore .config/wt.toml \
   scripts/local-peer-review.sh scripts/release-preflight.sh \
   AGENTS.md CLAUDE.md REVIEW.md \
   .agents/skills/ship-stack/SKILL.md .claude/commands/ship-stack.md \
@@ -18383,10 +18385,15 @@ git add -f .worktreeinclude .gitignore .config/wt.toml \
   docs/agent-playbooks/04-pr-governance-and-rework.md \
   docs/agent-playbooks/05-release-and-versioning.md \
   .github/PULL_REQUEST_TEMPLATE.md .github/release.yml .github/CODEOWNERS \
-  .github/workflows/agent-pr-gate.yml .github/workflows/agent-pr-verify.yml
-[[ -f docs/solutions/.gitkeep ]] && git add -f docs/solutions/.gitkeep
-[[ -f docs/PROJECT_CONTEXT.md ]] && git add docs/PROJECT_CONTEXT.md
-[[ -f .contract-paths ]] && git add .contract-paths
+  .github/workflows/agent-pr-gate.yml .github/workflows/agent-pr-verify.yml \
+  docs/solutions/.gitkeep docs/PROJECT_CONTEXT.md .contract-paths; do
+  if [[ -e "$_p" || -L "$_p" ]] || git ls-files --error-unmatch -- "$_p" >/dev/null 2>&1; then
+    HARNESS_STAGE_FILES+=("$_p")
+  fi
+done
+if (( ${#HARNESS_STAGE_FILES[@]} > 0 )); then
+  git add -f -- "${HARNESS_STAGE_FILES[@]}"
+fi
 
 HARNESS_BRANCH="$(git symbolic-ref --quiet --short HEAD)"
 if [[ "$HARNESS_BRANCH" == "main" ]] || [[ "$HARNESS_BRANCH" == "master" ]]; then
