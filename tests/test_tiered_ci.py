@@ -317,9 +317,12 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
                 super().__init__(payload)
                 self._adv = advance
                 self._clock_box = clock_box
+                self._advanced = False
 
             def read(self, *a: Any, **kw: Any) -> bytes:
-                self._clock_box["t"] += self._adv
+                if not self._advanced:
+                    self._clock_box["t"] += self._adv
+                    self._advanced = True
                 return super().read(*a, **kw)
 
             def __enter__(self) -> "_SlowResp":
@@ -374,6 +377,7 @@ class TestGitHubRestAndGate4cGolden(unittest.TestCase):
         )
         self.assertEqual(st_pg_slow, "TRANSIENT_ERROR")
         self.assertEqual(det_pg, "runs_api_error")
+        self.assertEqual(pages_hit["runs"], 2, f"[B6] Expected pagination abort on page 2, hit={pages_hit}")
         self.assertEqual(pages_hit["jobs"], 0, "[B6] Pagination budget did not abort before hitting jobs endpoint!")
 
         def _jobs_incomplete_opener(req: Any, timeout: float = 10.0) -> Any:
