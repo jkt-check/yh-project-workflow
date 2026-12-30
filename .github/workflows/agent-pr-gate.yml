@@ -588,14 +588,16 @@ jobs:
                   truncated = page == 3 and len(items) < tc
               return "OK_DATA", items, truncated
 
-          def evaluate_gate4c_runs(api_base, repo, pr_number, live_meta, required_tier, token, git_parents_fn, git_is_ancestor_fn):
+          def evaluate_gate4c_runs(api_base, repo, pr_number, live_meta, required_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=None):
               req_rank = tier_rank(required_tier)
               if required_tier == "skip":
                   return "Satisfied", "skip", None
               expected_wf = ".github/workflows/agent-pr-verify.yml"
               base_url = api_base.rstrip("/")
+              now_r = time.monotonic()
+              runs_deadline = min(deadline, now_r + 35.0) if deadline is not None else (now_r + 35.0)
               r_code, raw_runs, runs_trunc = fetch_paginated_github_items(
-                  f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token
+                  f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, deadline=runs_deadline
               )
               if r_code != "OK_DATA":
                   return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
@@ -616,7 +618,8 @@ jobs:
               req_step_keys = {"name", "status", "conclusion"}
               for r in cands[:10]:
                   j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
-                  jobs_deadline = time.monotonic() + 35.0
+                  now_j = time.monotonic()
+                  jobs_deadline = min(deadline, now_j + 35.0) if deadline is not None else (now_j + 35.0)
                   j_code, jobs, j_trunc = fetch_paginated_github_items(j_url, "jobs", token, deadline=jobs_deadline)
                   if j_code == "NOT_FOUND" and r["status"] != "completed":
                       if jobs_deadline - time.monotonic() > 2.0:
@@ -747,24 +750,28 @@ jobs:
                   return git_run("merge-base", "--is-ancestor", a, b)[0] == 0
               is_verify_trigger = action in ("opened", "synchronize", "reopened", "ready_for_review")
               t0 = time.monotonic()
+              poll_budget = 90.0 if is_verify_trigger else 30.0
+              poll_deadline = t0 + poll_budget
               while True:
-                  state, detail, run_obj = evaluate_gate4c_runs(api_url, repo, pr_num, meta, req_tier, token, git_parents_fn, git_is_ancestor_fn)
+                  state, detail, run_obj = evaluate_gate4c_runs(api_url, repo, pr_num, meta, req_tier, token, git_parents_fn, git_is_ancestor_fn, deadline=poll_deadline)
                   run_id = str(run_obj["id"]) if isinstance(run_obj, dict) and "id" in run_obj else ""
                   if state == "Satisfied":
                       print(f"::notice::Gate 4c Satisfied ({detail}, required={req_tier}, verify_run={run_id or 'n/a'}).")
                       sys.exit(0)
                   if state == "Pending":
                       if is_verify_trigger:
-                          max_wait = 120.0
+                          eff_deadline = t0 + 90.0
                       elif detail == "attested_setup_in_progress" or detail.startswith("awaiting_job_completion:"):
-                          max_wait = 60.0
+                          eff_deadline = t0 + 30.0
                       else:
-                          max_wait = 0.0
-                      elapsed = time.monotonic() - t0
-                      if elapsed + 5.0 <= max_wait:
-                          print(f"Gate 4c Pending ({detail}, elapsed={int(elapsed)}s/{int(max_wait)}s); polling again in 5s...")
-                          time.sleep(5.0)
-                          continue
+                          eff_deadline = t0
+                      rem = eff_deadline - time.monotonic()
+                      if rem > 0.0:
+                          wait_step = min(5.0, rem)
+                          print(f"Gate 4c Pending ({detail}, remaining={int(rem)}s/{int(eff_deadline - t0)}s); polling again in {wait_step:.1f}s...")
+                          time.sleep(wait_step)
+                          if time.monotonic() < eff_deadline:
+                              continue
                       print(f"::error::Gate 4c failed closed on Pending state (detail={detail}, action={action}, required={req_tier}). Re-sync PR via 'gh pr update-branch' or rerun verify workflow.", file=sys.stderr)
                       sys.exit(1)
                   if state == "Insufficient":

@@ -860,10 +860,14 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
     no production --enforcement-snapshot flag, and Legacy -> Expanded -> DualEnforced -> Contracted barrier ([C7])."""
 
     def test_c5_command_and_regex_validation_and_persistence(self) -> None:
-        for bad_heavy in ("", "   ", "true", ":", "exit 0", "echo ok", "echo a && true", "pytest --fast", "FAST_ONLY=1 make test", "pnpm run test:fast", "pnpm lint-only"):
-            with self.assertRaises(ValueError, msg=f"[C5] validate_heavy_verify_cmd accepted {bad_heavy!r}"):
+        for bad_heavy in (
+            "", "   ", "true", ":", "exit 0", "echo ok", "echo a && true",
+            "pytest --fast", "FAST_ONLY=1 make test", "pnpm run test:fast", "pnpm lint-only",
+            "set -e\npytest --fast", "cd backend && pytest --fast", "set -euo pipefail && echo ok",
+        ):
+            with self.assertRaises(ValueError, msg=f"[C5/B4] validate_heavy_verify_cmd accepted {bad_heavy!r}"):
                 YH.validate_heavy_verify_cmd(bad_heavy, "--heavy-verify-cmd")
-        for good_heavy in ("pytest -q", "python3 scripts/verify-playbooks.py", "pnpm test:fast && pnpm test", "echo start && go test ./..."):
+        for good_heavy in ("pytest -q", "python3 scripts/verify-playbooks.py", "cd backend && pytest -q", "pnpm test:fast && pnpm test", "echo start && go test ./..."):
             YH.validate_heavy_verify_cmd(good_heavy, "--heavy-verify-cmd")
         # Light accepts --fast but rejects no-op!
         YH.validate_light_verify_cmd("python3 scripts/verify-playbooks.py --fast", "--light-verify-cmd")
@@ -889,6 +893,28 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             v_txt = (repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8")
             self.assertIn("exit 1", v_txt)
             self.assertNotIn("\n          true\n", v_txt)
+
+            # [B4] Legacy Gate 5 containing `echo ok` + --allow-unconfigured-verify MUST render exit 1 stub into Tier: heavy (NEVER `echo ok`!)
+            b4_repo = pathlib.Path(td) / "b4-legacy-echo"
+            b4_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(b4_repo), check=True, capture_output=True)
+            wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
+            (b4_repo / ".github" / "workflows").mkdir(parents=True)
+            (b4_repo / ".github" / "workflows" / "agent-pr-gate.yml").write_text(
+                re.sub(
+                    r"      - name: Gate 5 —.*\Z",
+                    "      - name: Gate 5 — Legacy Echo\n        if: steps.shas.outputs.run_gate5 == 'true'\n        run: echo ok\n",
+                    wf_tpl,
+                    flags=re.S,
+                ),
+                encoding="utf-8",
+            )
+            YH.apply_playbook(parser.parse_args(["apply", "--target", str(b4_repo), "--owner", "acme", "--allow-unconfigured-verify"]))
+            ok_b4, doc_b4 = YH._load_yaml_doc_best_effort((b4_repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8"))
+            self.assertTrue(ok_b4 and isinstance(doc_b4, dict))
+            h_step_b4 = next(s for s in doc_b4["jobs"]["tiered-verify"]["steps"] if s.get("name") == YH.TIER_STEP_NAMES["heavy"])
+            self.assertEqual(h_step_b4["run"].strip(), YH.UNCONFIGURED_HEAVY_VERIFY_STUB.strip(), f"[B4] Rendered Tier: heavy leaked echo ok: {h_step_b4}")
+
             # Configure explicit Light + Heavy + Regexes -> verify persistence across repeat apply without flags!
             YH.apply_playbook(parser.parse_args([
                 "apply", "--target", str(repo), "--owner", "acme",
@@ -908,6 +934,92 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             self.assertEqual((repo / ".github" / "workflows" / "agent-pr-verify.yml").read_text("utf-8"), v1)
             self.assertEqual((repo / ".github" / "workflows" / "agent-pr-gate.yml").read_text("utf-8"), g1)
             self.assertTrue({a["status"] for a in rep_d["actions"]} <= {"unchanged", "preserved"})
+
+    def test_b1_sibling_job_needs_user_steps_and_repeated_contracted_apply(self) -> None:
+        """[B1] Sibling job with needs: governance-and-verify stays ONLY in gate workflow across Expand & 2x Contracted apply;
+        user npm ci step placed between docs-skip and light survives repeat apply; actionlint passes."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "b1-ownership-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/demo.git"], cwd=str(repo), check=True, capture_output=True)
+            wf_tpl = YH.extract_fenced_blocks_in_section(CLI_PB_PATH.read_text(encoding="utf-8"), r"^#### 4\.2 ")[0]
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            gate_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
+            ver_p = repo / ".github" / "workflows" / "agent-pr-verify.yml"
+            legacy_with_sibling = re.sub(
+                r"      - name: Gate 5 —.*\Z",
+                (
+                    "      - name: Gate 5 — Suite\n"
+                    "        if: steps.shas.outputs.run_gate5 == 'true'\n"
+                    "        run: pytest -q\n"
+                    "\n"
+                    "  report:\n"
+                    "    needs: governance-and-verify\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: echo reported\n"
+                ),
+                wf_tpl,
+                flags=re.S,
+            )
+            gate_p.write_text(legacy_with_sibling, encoding="utf-8")
+            parser = YH.build_parser()
+            YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+            ok_g, doc_g = YH._load_yaml_doc_best_effort(gate_p.read_text("utf-8"))
+            ok_v, doc_v = YH._load_yaml_doc_best_effort(ver_p.read_text("utf-8"))
+            self.assertTrue(ok_g and ok_v)
+            self.assertIn("report", doc_g["jobs"], "[B1] Sibling report job lost from agent-pr-gate.yml!")
+            self.assertNotIn("report", doc_v["jobs"], "[B1] Sibling report job (needs: governance-and-verify) leaked into agent-pr-verify.yml!")
+
+            # Inject user npm ci step between docs-skip and light in agent-pr-verify.yml -> MUST survive repeat apply!
+            light_hdr = f'      - name: {json.dumps(YH.TIER_STEP_NAMES["light"], ensure_ascii=False)}\n'
+            npm_step = "      - name: Install Dependencies\n        if: steps.tier.outputs.tier == 'light' || steps.tier.outputs.tier == 'heavy'\n        run: npm ci\n\n"
+            ver_p.write_text(ver_p.read_text("utf-8").replace(light_hdr, npm_step + light_hdr, 1), encoding="utf-8")
+            YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+            self.assertIn("Install Dependencies", ver_p.read_text("utf-8"), "[B1] User step between docs-skip and light was dropped!")
+            self.assertIn("run: npm ci", ver_p.read_text("utf-8"))
+
+            # Contract twice consecutively -> sibling report job stays unique in gate workflow & absent from verify workflow!
+            mock_bin = pathlib.Path(td) / "mock-bin"
+            mock_bin.mkdir()
+            mock_gh = mock_bin / "gh"
+            ver_b64 = __import__("base64").b64encode(ver_p.read_bytes()).decode("ascii")
+            mock_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['auth', 'status']: sys.exit(0)\n"
+                "if args[:1] == ['api']:\n"
+                "    ep = args[1]\n"
+                "    if 'rules/branches/main' in ep:\n"
+                "        print(json.dumps([{'type': 'required_status_checks', 'parameters': {'required_status_checks': [{'context': 'governance-and-verify'}, {'context': 'tiered-verify'}]}}]))\n"
+                "        sys.exit(0)\n"
+                "    if 'contents/.github/workflows/agent-pr-verify.yml' in ep:\n"
+                f"        print(json.dumps({{'encoding': 'base64', 'content': {ver_b64!r}}}))\n"
+                "        sys.exit(0)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            mock_gh.chmod(0o755)
+            orig_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = str(mock_bin) + os.pathsep + orig_path
+            try:
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--contract-gate5"]))
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme"]))
+            finally:
+                os.environ["PATH"] = orig_path
+            g_con = gate_p.read_text("utf-8")
+            v_con = ver_p.read_text("utf-8")
+            self.assertEqual(len(re.findall(r"^  report:$", g_con, flags=re.M)), 1, "[B1] Consecutive Contracted apply lost or duplicated report job!")
+            self.assertNotIn("Gate 5 —", g_con)
+            self.assertNotIn("report:", v_con)
+            self.assertIn("Install Dependencies", v_con)
+            al_bin = shutil.which("actionlint")
+            if al_bin:
+                for p_wf in (gate_p, ver_p):
+                    r_al = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(p_wf)], text=True, capture_output=True)
+                    self.assertEqual(r_al.returncode, 0, f"[B1] actionlint failed on {p_wf.name}: {r_al.stdout} {r_al.stderr}")
 
     def test_c6_atomic_mid_write_rollback_restores_both_workflows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -954,22 +1066,37 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             mock_gh = mock_bin / "gh"
             mock_gh.write_text(
                 "#!/usr/bin/env python3\n"
-                "import json, os, sys\n"
+                "import base64, json, os, pathlib, sys\n"
                 "mode = os.environ.get('MOCK_GH_ENF_MODE', 'dual_active')\n"
+                "wf_mode = os.environ.get('MOCK_GH_REMOTE_WF_MODE', 'valid')\n"
+                "wf_file = os.environ.get('MOCK_GH_WF_FILE', '')\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['auth', 'status']:\n"
                 "    sys.exit(1 if mode == 'offline' else 0)\n"
                 "if args[:1] == ['api']:\n"
                 "    ep = args[1]\n"
+                "    if 'contents/.github/workflows/agent-pr-verify.yml' in ep:\n"
+                "        if wf_mode == 'missing':\n"
+                "            sys.stderr.write('HTTP 404 Not Found\\n')\n"
+                "            sys.exit(1)\n"
+                "        if wf_mode == 'invalid_yaml':\n"
+                "            raw = b'on: [broken\\n'\n"
+                "        elif wf_mode == 'continue_on_error':\n"
+                "            txt = pathlib.Path(wf_file).read_text('utf-8')\n"
+                "            raw = txt.replace('        if: steps.tier.outputs.tier == \\'heavy\\'\\n', '        if: steps.tier.outputs.tier == \\'heavy\\'\\n        continue-on-error: true\\n').encode('utf-8')\n"
+                "        else:\n"
+                "            raw = pathlib.Path(wf_file).read_bytes()\n"
+                "        print(json.dumps({'encoding': 'base64', 'content': base64.b64encode(raw).decode('ascii')}))\n"
+                "        sys.exit(0)\n"
                 "    if mode == 'http_403':\n"
                 "        sys.stderr.write('gh: Upgrade to GitHub Pro (HTTP 403)\\n')\n"
                 "        sys.exit(1)\n"
-                "    if 'rulesets?includes_parents=true' in ep:\n"
-                "        print(json.dumps([{'id': 77, 'target': 'branch', 'enforcement': 'active'}]))\n"
-                "        sys.exit(0)\n"
-                "    if ep.endswith('/rulesets/77'):\n"
+                "    if 'rules/branches/main' in ep:\n"
+                "        if mode == 'wildcard_excluded':\n"
+                "            print(json.dumps([]))\n"
+                "            sys.exit(0)\n"
                 "        checks = [{'context': 'governance-and-verify'}, {'context': 'tiered-verify'}] if mode == 'dual_active' else [{'context': 'governance-and-verify'}]\n"
-                "        print(json.dumps({'id': 77, 'target': 'branch', 'enforcement': 'active', 'conditions': {'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}}, 'rules': [{'type': 'required_status_checks', 'parameters': {'required_status_checks': checks}}]}))\n"
+                "        print(json.dumps([{'type': 'required_status_checks', 'parameters': {'required_status_checks': checks}}]))\n"
                 "        sys.exit(0)\n"
                 "    if 'protection/required_status_checks' in ep:\n"
                 "        sys.stderr.write('HTTP 404 Not Found\\n')\n"
@@ -981,33 +1108,66 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             parser = YH.build_parser()
             orig_path = os.environ.get("PATH", "")
             orig_mode = os.environ.get("MOCK_GH_ENF_MODE")
+            orig_wf_mode = os.environ.get("MOCK_GH_REMOTE_WF_MODE")
+            orig_wf_file = os.environ.get("MOCK_GH_WF_FILE")
+            ver_p = repo / ".github" / "workflows" / "agent-pr-verify.yml"
+            gate_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
             os.environ["PATH"] = str(mock_bin) + os.pathsep + orig_path
+            os.environ["MOCK_GH_WF_FILE"] = str(ver_p)
             try:
                 # 2. Direct Legacy -> --contract-gate5 MUST fail closed before Expanded is deployed!
                 os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
+                os.environ["MOCK_GH_REMOTE_WF_MODE"] = "missing"
                 with self.assertRaises(ValueError):
                     YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--contract-gate5"]))
 
                 # 3. Normal apply lands in Expanded (Gate 4c + Gate 5 + agent-pr-verify.yml)
                 exp_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--light-verify-cmd", "pytest --fast", "--heavy-verify-cmd", "pytest -q"]))
                 self.assertEqual(exp_d["lifecycle_state"], "Expanded")
-                gate_p = repo / ".github" / "workflows" / "agent-pr-gate.yml"
                 self.assertIn("Gate 4c —", gate_p.read_text("utf-8"))
                 self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
 
-                # 4. --contract-gate5 refused on HTTP 403, single-check Ruleset (missing tiered-verify), and offline
-                for fail_mode in ("http_403", "single_check", "offline"):
-                    os.environ["MOCK_GH_ENF_MODE"] = fail_mode
-                    with self.assertRaises(ValueError, msg=f"[C7] --contract-gate5 succeeded under {fail_mode}!"):
-                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
-                    self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
+                def _snap_managed() -> Dict[str, bytes]:
+                    return {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file() and ".git" not in p.parts}
 
-                # 5. Live mock gh confirming dual active Ruleset unlocks Expanded -> Contracted!
+                # [B3] --contract-gate5 refused when remote trunk lacks deployed/valid verify workflow OR has continue-on-error: true!
+                os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
+                snap_exp = _snap_managed()
+                for bad_remote_wf in ("missing", "invalid_yaml", "continue_on_error"):
+                    os.environ["MOCK_GH_REMOTE_WF_MODE"] = bad_remote_wf
+                    with self.assertRaises(ValueError, msg=f"[B3] --contract-gate5 accepted remote wf mode {bad_remote_wf}!"):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
+                    self.assertEqual(_snap_managed(), snap_exp, f"[B3] Refusal under {bad_remote_wf} mutated disk!")
+
+                # [B3] Local continue-on-error: true on Tier: heavy MUST be rejected (zero disk mutation)!
+                os.environ["MOCK_GH_REMOTE_WF_MODE"] = "valid"
+                orig_ver_bytes = ver_p.read_bytes()
+                ver_p.write_text(
+                    ver_p.read_text("utf-8").replace(
+                        "        if: steps.tier.outputs.tier == 'heavy'\n",
+                        "        if: steps.tier.outputs.tier == 'heavy'\n        continue-on-error: true\n",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
+                ver_p.write_bytes(orig_ver_bytes)
+
+                # 4. [B2] --contract-gate5 refused on HTTP 403, single-check, wildcard-excluded, and offline (zero disk mutation!)
+                for fail_mode in ("http_403", "single_check", "wildcard_excluded", "offline"):
+                    os.environ["MOCK_GH_ENF_MODE"] = fail_mode
+                    with self.assertRaises(ValueError, msg=f"[B2/C7] --contract-gate5 succeeded under {fail_mode}!"):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
+                    self.assertEqual(_snap_managed(), snap_exp, f"[B2] Refusal under {fail_mode} mutated disk!")
+
+                # 5. Live mock gh confirming remote trunk verify workflow + dual effective branch rules unlocks Expanded -> Contracted!
                 os.environ["MOCK_GH_ENF_MODE"] = "dual_active"
                 con_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--contract-gate5"]))
                 self.assertEqual(con_d["lifecycle_state"], "Contracted")
                 self.assertIn("Gate 4c —", gate_p.read_text("utf-8"))
                 self.assertNotIn("Gate 5 —", gate_p.read_text("utf-8"))
+                snap_con = _snap_managed()
 
                 # 6. Already-Contracted repo: offline --dry-run preserves Contracted shape with advisory notice!
                 os.environ["MOCK_GH_ENF_MODE"] = "offline"
@@ -1016,21 +1176,136 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
                 self.assertTrue({a["status"] for a in dry_d["actions"]} <= {"unchanged", "preserved"})
                 self.assertTrue(any("offline dry-run" in w for w in dry_d["warnings"]))
 
-                # 7. Already-Contracted repo: offline mutating apply MUST fail closed!
-                with self.assertRaises(ValueError):
-                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
-
-                # 8. Already-Contracted repo: mutating apply when dual enforcement was removed auto-heals back to Expanded!
-                os.environ["MOCK_GH_ENF_MODE"] = "http_403"
-                heal_d = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
-                self.assertEqual(heal_d["lifecycle_state"], "Expanded")
-                self.assertIn("Gate 5 —", gate_p.read_text("utf-8"))
+                # 7. [B2] Already-Contracted repo: mutating apply refuses write on offline, 403, single-check, or wildcard-excluded (ALL managed files byte-identical!)
+                for deny_mode in ("offline", "http_403", "single_check", "wildcard_excluded"):
+                    os.environ["MOCK_GH_ENF_MODE"] = deny_mode
+                    with self.assertRaises(ValueError, msg=f"[B2] Mutating apply on Contracted repo did not refuse under {deny_mode}!"):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo)]))
+                    self.assertEqual(_snap_managed(), snap_con, f"[B2] Denied mutating apply under {deny_mode} modified files on disk!")
             finally:
                 os.environ["PATH"] = orig_path
-                if orig_mode is None:
-                    os.environ.pop("MOCK_GH_ENF_MODE", None)
-                else:
-                    os.environ["MOCK_GH_ENF_MODE"] = orig_mode
+                for k_env, orig_v in (
+                    ("MOCK_GH_ENF_MODE", orig_mode),
+                    ("MOCK_GH_REMOTE_WF_MODE", orig_wf_mode),
+                    ("MOCK_GH_WF_FILE", orig_wf_file),
+                ):
+                    if orig_v is None:
+                        os.environ.pop(k_env, None)
+                    else:
+                        os.environ[k_env] = orig_v
+
+    def test_b5_gate4c_90s_30s_poll_windows_and_deadline_clamping(self) -> None:
+        """[B5] Verify Gate 4c 90s verify-triggering & 30s setup windows + slow API deadline propagation with simulated clock."""
+        live_meta = {"pr": 42, "head_sha": SHA_HEAD, "base_ref": "main", "base_sha": SHA_BASE, "draft": False, "labels": []}
+        parents_map = {SHA_MERGE_GOOD: (SHA_BASE, SHA_HEAD)}
+        run_ip = {"id": 1001, "run_attempt": 1, "path": ".github/workflows/agent-pr-verify.yml", "status": "in_progress", "conclusion": None, "head_sha": SHA_HEAD}
+        jobs_setup = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "in_progress", "conclusion": None, "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": "Setup", "status": "in_progress", "conclusion": None},
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "queued", "conclusion": None},
+        ]}]}
+        jobs_sat = {"total_count": 1, "jobs": [{"name": "tiered-verify", "status": "in_progress", "conclusion": None, "steps": [
+            _make_attest_step(run_id=1001, attempt=1, tier="light"),
+            {"name": YH.TIER_STEP_NAMES["light"], "status": "in_progress", "conclusion": None},
+        ]}]}
+
+        class _SimResp(io.BytesIO):
+            def __init__(self, payload: bytes, adv: float, clk: Dict[str, float]) -> None:
+                super().__init__(payload)
+                self._adv, self._clk, self._done = adv, clk, False
+
+            def read(self, *a: Any, **kw: Any) -> bytes:
+                if not self._done:
+                    self._clk["t"] += self._adv
+                    self._done = True
+                return super().read(*a, **kw)
+
+            def __enter__(self) -> "_SimResp":
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                return
+
+        # 1. Verify-triggering 90s window: turns Satisfied at 85s (< 90s) -> PASS!
+        clk1 = {"t": 0.0}
+        def _op_sat_85(req: Any, timeout: float = 10.0) -> Any:
+            if "/actions/runs?" in req.full_url:
+                return _SimResp(json.dumps({"total_count": 1, "workflow_runs": [run_ip]}).encode(), 0.0, clk1)
+            return _SimResp(json.dumps(jobs_sat if clk1["t"] >= 85.0 else jobs_setup).encode(), 0.0, clk1)
+
+        st1, _, _ = YH.run_gate4c_poll_loop(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", "synchronize",
+            lambda s: parents_map.get(s), lambda a, b: True,
+            opener=_op_sat_85, clock_fn=lambda: clk1["t"], sleep_fn=lambda s: clk1.__setitem__("t", clk1["t"] + s),
+        )
+        self.assertEqual(st1, "Satisfied")
+        self.assertAlmostEqual(clk1["t"], 85.0)
+
+        # 2. Verify-triggering 90s window timeout: stays Pending -> fails closed at EXACTLY 90s (never overshoots!)
+        clk2 = {"t": 0.0}
+        def _op_always_pend(req: Any, timeout: float = 10.0) -> Any:
+            if "/actions/runs?" in req.full_url:
+                return _SimResp(json.dumps({"total_count": 1, "workflow_runs": [run_ip]}).encode(), 0.0, clk2)
+            return _SimResp(json.dumps(jobs_setup).encode(), 0.0, clk2)
+
+        st2, det2, _ = YH.run_gate4c_poll_loop(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", "opened",
+            lambda s: parents_map.get(s), lambda a, b: True,
+            opener=_op_always_pend, clock_fn=lambda: clk2["t"], sleep_fn=lambda s: clk2.__setitem__("t", clk2["t"] + s),
+        )
+        self.assertEqual(st2, "Pending")
+        self.assertIn("timeout:", det2)
+        self.assertLessEqual(clk2["t"], 90.0)
+
+        # 3. Non-verify-triggering (edited) 30s setup window: passes at 25s, times out at <=30s, and slow API clamped to <=30s!
+        clk3 = {"t": 0.0}
+        def _op_sat_25(req: Any, timeout: float = 10.0) -> Any:
+            if "/actions/runs?" in req.full_url:
+                return _SimResp(json.dumps({"total_count": 1, "workflow_runs": [run_ip]}).encode(), 0.0, clk3)
+            return _SimResp(json.dumps(jobs_sat if clk3["t"] >= 25.0 else jobs_setup).encode(), 0.0, clk3)
+
+        st3, _, _ = YH.run_gate4c_poll_loop(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", "edited",
+            lambda s: parents_map.get(s), lambda a, b: True,
+            opener=_op_sat_25, clock_fn=lambda: clk3["t"], sleep_fn=lambda s: clk3.__setitem__("t", clk3["t"] + s),
+        )
+        self.assertEqual(st3, "Satisfied")
+        self.assertAlmostEqual(clk3["t"], 25.0)
+
+        clk4 = {"t": 0.0}
+        st4, det4, _ = YH.run_gate4c_poll_loop(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", "edited",
+            lambda s: parents_map.get(s), lambda a, b: True,
+            opener=lambda req, timeout=10.0: _SimResp(
+                json.dumps({"total_count": 1, "workflow_runs": [run_ip]} if "/actions/runs?" in req.full_url else jobs_setup).encode(),
+                0.0, clk4,
+            ),
+            clock_fn=lambda: clk4["t"], sleep_fn=lambda s: clk4.__setitem__("t", clk4["t"] + s),
+        )
+        self.assertEqual(st4, "Pending")
+        self.assertIn("timeout:", det4)
+        self.assertLessEqual(clk4["t"], 30.0)
+
+        # Slow API (9s per call) on 30s window: aborts via deadline clamping without exceeding 30s total budget!
+        clk5 = {"t": 0.0}
+        def _op_slow_api(req: Any, timeout: float = 10.0) -> Any:
+            if "/actions/runs?" in req.full_url:
+                return _SimResp(json.dumps({"total_count": 1, "workflow_runs": [run_ip]}).encode(), 9.0, clk5)
+            return _SimResp(json.dumps(jobs_setup).encode(), 9.0, clk5)
+
+        st5, _, _ = YH.run_gate4c_poll_loop(
+            "http://127.0.0.1:1", "acme/app", 42, live_meta, "light", "tok", "edited",
+            lambda s: parents_map.get(s), lambda a, b: True,
+            opener=_op_slow_api, clock_fn=lambda: clk5["t"], sleep_fn=lambda s: clk5.__setitem__("t", clk5["t"] + s),
+        )
+        self.assertIn(st5, ("Pending", "TRANSIENT_ERROR"))
+        self.assertLessEqual(clk5["t"], 36.0)  # Bounded by single slow read tripping 30s deadline
+
+        # Verify playbook Gate 4c embeds exact 90.0 / 30.0 deadlines (matching Revision 2 plan!)
+        for pb_p in (CLI_PB_PATH, ORCA_PB_PATH):
+            pb_g4c = YH.extract_fenced_blocks_in_section(pb_p.read_text("utf-8"), r"^#### 4\.2 ")[0]
+            self.assertIn("poll_budget = 90.0 if is_verify_trigger else 30.0", pb_g4c, f"[B5] {pb_p.name} missing 90/30 poll budget!")
+            self.assertIn("deadline=poll_deadline", pb_g4c, f"[B5] {pb_p.name} missing deadline propagation!")
 
 
 def run_all() -> None:

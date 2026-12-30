@@ -7,6 +7,7 @@ ORCA_FLEET_GOVERNANCE_PLAYBOOK.md (Orca Fleet v2.4). Zero third-party dependenci
 (Python 3.9+ stdlib only) and zero MCP runtime overhead.
 """
 import argparse
+import base64
 import fnmatch
 import hashlib
 import http.client
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -5499,8 +5501,12 @@ def evaluate_gate4c_runs(
     clock_fn = http_kw.get("clock_fn", time.monotonic)
     sleep_fn = http_kw.get("sleep_fn", time.sleep)
     total_budget = float(http_kw.get("total_budget", 35.0))  # type: ignore[arg-type]
+    outer_deadline = http_kw.get("deadline")
+    now_r = float(clock_fn())  # type: ignore[operator]
+    runs_deadline = min(float(outer_deadline), now_r + total_budget) if outer_deadline is not None else (now_r + total_budget)  # type: ignore[arg-type]
+    runs_kw = {**http_kw, "deadline": runs_deadline}
     r_code, raw_runs, runs_trunc = _fetch_paginated_github_items(
-        f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, **http_kw
+        f"{base_url}/repos/{repo}/actions/runs?head_sha={live_meta['head_sha']}&event=pull_request", "workflow_runs", token, **runs_kw
     )
     if r_code != "OK_DATA":
         return ("TRANSIENT_ERROR" if r_code == "NOT_FOUND" else r_code), "runs_api_error", None
@@ -5521,9 +5527,8 @@ def evaluate_gate4c_runs(
     req_step_keys = {"name", "status", "conclusion"}
     for r in cands[:10]:
         j_url = f"{base_url}/repos/{repo}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs"
-        jobs_deadline = http_kw.get("deadline")
-        if jobs_deadline is None:
-            jobs_deadline = clock_fn() + total_budget  # type: ignore[operator]
+        now_j = float(clock_fn())  # type: ignore[operator]
+        jobs_deadline = min(float(outer_deadline), now_j + total_budget) if outer_deadline is not None else (now_j + total_budget)  # type: ignore[arg-type]
         jobs_kw = {**http_kw, "deadline": jobs_deadline}
         j_code, jobs, j_trunc = _fetch_paginated_github_items(j_url, "jobs", token, **jobs_kw)
         if j_code == "NOT_FOUND" and r["status"] != "completed":
@@ -5608,10 +5613,60 @@ def evaluate_gate4c_runs(
     return ("PAGINATION_TRUNCATED" if runs_trunc else "Pending"), "no_matching_verify_run", None
 
 
+GATE4C_VERIFY_POLL_BUDGET_SECS = 90.0
+GATE4C_SETUP_POLL_BUDGET_SECS = 30.0
+GATE4C_POLL_INTERVAL_SECS = 5.0
+
+
+def run_gate4c_poll_loop(
+    api_base: str, repo: str, pr_number: int, live_meta: dict, required_tier: str, token: str,
+    action: str, git_parents_fn: Callable[[str], Optional[Tuple[str, ...]]], git_is_ancestor_fn: Callable[[str, str], bool],
+    *, clock_fn: Callable[[], float] = time.monotonic, sleep_fn: Callable[[float], None] = time.sleep,
+    verify_window_secs: float = GATE4C_VERIFY_POLL_BUDGET_SECS,
+    setup_window_secs: float = GATE4C_SETUP_POLL_BUDGET_SECS,
+    poll_interval_secs: float = GATE4C_POLL_INTERVAL_SECS,
+    **http_kw: object,
+) -> Tuple[str, str, Optional[dict]]:
+    """Bounded Gate 4c polling loop enforcing strict 90s verify-triggering / 30s setup deadlines across API calls."""
+    if required_tier == "skip":
+        return "Satisfied", "skip", None
+    is_verify_trigger = action in ("opened", "synchronize", "reopened", "ready_for_review")
+    t0 = float(clock_fn())
+    max_window = verify_window_secs if is_verify_trigger else setup_window_secs
+    poll_deadline = t0 + max_window
+    while True:
+        state, detail, run_obj = evaluate_gate4c_runs(
+            api_base, repo, pr_number, live_meta, required_tier, token, git_parents_fn, git_is_ancestor_fn,
+            clock_fn=clock_fn, sleep_fn=sleep_fn, deadline=poll_deadline, **http_kw,
+        )
+        if state != "Pending":
+            return state, detail, run_obj
+        if is_verify_trigger:
+            eff_deadline = t0 + verify_window_secs
+        elif detail == "attested_setup_in_progress" or detail.startswith("awaiting_job_completion:"):
+            eff_deadline = t0 + setup_window_secs
+        else:
+            return "Pending", detail, run_obj
+        rem = eff_deadline - float(clock_fn())
+        if rem <= 0.0:
+            return "Pending", f"timeout:{detail}", run_obj
+        sleep_fn(min(poll_interval_secs, rem))
+        if float(clock_fn()) >= eff_deadline:
+            return "Pending", f"timeout:{detail}", run_obj
+
+
 def _normalize_workflow_yaml_root(doc: object) -> object:
     if isinstance(doc, dict) and True in doc and "on" not in doc:
         doc["on"] = doc.pop(True)
     return doc
+
+
+def _has_real_yaml_parser() -> bool:
+    try:
+        import yaml as _yaml  # noqa: F401
+        return True
+    except ImportError:
+        return shutil.which("ruby") is not None
 
 
 _YAML_DOC_CACHE: Dict[Tuple[Optional[str], str], Tuple[bool, Optional[str]]] = {}
@@ -6001,6 +6056,9 @@ _FAST_ONLY_VERIFY_RE = re.compile(
     r"(?:^|[\s;|&])(?:--fast\b|FAST_ONLY=1\b|(?:test|verify):fast\b|lint-only\b)"
 )
 _NOOP_EXEC_TOKENS = frozenset({"", "true", ":", "echo", "printf"})
+_SHELL_PREAMBLE_TOKENS = frozenset(
+    {"set", "shopt", "cd", "pushd", "popd", "export", "unset", "ulimit", "umask", "mkdir", "pwd", "source", "."}
+)
 
 
 def _split_simple_shell_segments(cmd: str) -> List[str]:
@@ -6097,7 +6155,7 @@ def is_noop_verify_cmd(cmd: str) -> bool:
         if not toks:
             continue
         head = pathlib.Path(toks[0]).name.lower()
-        if head in _NOOP_EXEC_TOKENS:
+        if head in _NOOP_EXEC_TOKENS or head in _SHELL_PREAMBLE_TOKENS:
             continue
         if head == "exit" and (len(toks) == 1 or toks[1] == "0"):
             continue
@@ -6188,10 +6246,45 @@ def _extract_env_regexes_from_wf(wf_text: str, job_name: str, step_prefix: str) 
     return "", ""
 
 
+def _extract_sibling_jobs_after_managed_job(wf_text: str, managed_job_name: str) -> str:
+    """Extract raw YAML text of any sibling jobs defined after managed_job_name under jobs:."""
+    lines = wf_text.splitlines(True)
+    in_jobs = False
+    in_target_job = False
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if not in_jobs:
+            if indent == 0 and re.match(r"^['\"]?jobs['\"]?:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+        if indent == 0:
+            break
+        if indent == 2 and re.match(r"^['\"]?[A-Za-z0-9_.-]+['\"]?:\s*(?:#.*)?$", stripped):
+            key_nm = stripped.split(":", 1)[0].strip().strip("'\"")
+            if not in_target_job:
+                if key_nm == managed_job_name:
+                    in_target_job = True
+                continue
+            cut = idx
+            while cut > 0:
+                prev = lines[cut - 1]
+                ps = prev.strip()
+                if not ps or (ps.startswith("#") and (len(prev) - len(prev.lstrip(" "))) <= 2):
+                    cut -= 1
+                else:
+                    break
+            return "".join(lines[cut:])
+    return ""
+
+
 def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
     res: Dict[str, object] = {
         "exists": False,
         "parse_ok": False,
+        "structure_valid": False,
         "heavy_path_regex": "",
         "docs_skip_exclude_regex": "",
         "light_run": None,
@@ -6199,7 +6292,10 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
         "light_step_raw": "",
         "heavy_step_raw": "",
         "heavy_uses_action": False,
+        "tier_continue_on_error_bad": [],
         "user_setup_raw": "",
+        "user_before_light_raw": "",
+        "user_between_light_heavy_raw": "",
         "user_post_raw": "",
         "sibling_jobs_raw": "",
     }
@@ -6217,12 +6313,13 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
     chunks = _split_step_chunks_raw(tail)
     if not chunks:
         return res
-    last_clean, sibling_jobs = _split_trailing_non_step_tail(chunks[-1])
+    last_clean, _ = _split_trailing_non_step_tail(chunks[-1])
     chunks[-1] = last_clean
-    res["sibling_jobs_raw"] = sibling_jobs
+    res["sibling_jobs_raw"] = _extract_sibling_jobs_after_managed_job(wf_text, "tiered-verify")
 
     ok, doc = _load_yaml_doc_best_effort(wf_text)
     parsed_names: Optional[List[str]] = None
+    bad_coe: List[str] = []
     if ok and isinstance(doc, dict) and isinstance(doc.get("jobs"), dict) and isinstance(doc["jobs"].get("tiered-verify"), dict):
         st_list = doc["jobs"]["tiered-verify"].get("steps")
         if isinstance(st_list, list):
@@ -6233,17 +6330,22 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
                 if not isinstance(st, dict):
                     continue
                 nm = str(st.get("name") or "")
-                if nm == TIER_STEP_NAMES["light"] and isinstance(st.get("run"), str):
-                    if not _is_uninitialized_or_stub_tier_run(st["run"]):
+                if nm == TIER_STEP_NAMES["light"]:
+                    if "continue-on-error" in st and st["continue-on-error"] is not False:
+                        bad_coe.append("Tier: light")
+                    if isinstance(st.get("run"), str) and not _is_uninitialized_or_stub_tier_run(st["run"]):
                         res["light_run"] = st["run"].rstrip("\n")
                 elif nm == TIER_STEP_NAMES["heavy"]:
+                    if "continue-on-error" in st and st["continue-on-error"] is not False:
+                        bad_coe.append("Tier: heavy")
                     if isinstance(st.get("run"), str):
                         if not _is_uninitialized_or_stub_tier_run(st["run"]):
                             res["heavy_run"] = st["run"].rstrip("\n")
                     elif isinstance(st.get("uses"), str) and st["uses"].strip():
                         res["heavy_uses_action"] = True
+    res["tier_continue_on_error_bad"] = bad_coe
 
-    att_idx = skip_idx = light_idx = heavy_idx = -1
+    att_idx = skip_idx = docs_skip_idx = light_idx = heavy_idx = -1
     for idx, ch in enumerate(chunks):
         if parsed_names is not None:
             nm = parsed_names[idx]
@@ -6255,20 +6357,73 @@ def _extract_existing_verify_wf_state(wf_text: str) -> Dict[str, object]:
             att_idx = idx
         elif nm == TIER_STEP_NAMES["skip"]:
             skip_idx = idx
+        elif nm == TIER_STEP_NAMES["docs-skip"]:
+            docs_skip_idx = idx
         elif nm == TIER_STEP_NAMES["light"]:
             light_idx = idx
         elif nm == TIER_STEP_NAMES["heavy"]:
             heavy_idx = idx
 
+    parser_avail = _has_real_yaml_parser()
+    res["structure_valid"] = bool(
+        (res["parse_ok"] or not parser_avail) and 0 <= att_idx < skip_idx < docs_skip_idx < light_idx < heavy_idx
+    )
     if light_idx != -1:
         res["light_step_raw"] = chunks[light_idx]
     if heavy_idx != -1:
         res["heavy_step_raw"] = chunks[heavy_idx]
     if att_idx != -1 and skip_idx > att_idx:
         res["user_setup_raw"] = "".join(chunks[att_idx + 1 : skip_idx])
+    if docs_skip_idx != -1 and light_idx > docs_skip_idx:
+        res["user_before_light_raw"] = "".join(chunks[docs_skip_idx + 1 : light_idx])
+    if light_idx != -1 and heavy_idx > light_idx:
+        res["user_between_light_heavy_raw"] = "".join(chunks[light_idx + 1 : heavy_idx])
     if heavy_idx != -1:
         res["user_post_raw"] = "".join(chunks[heavy_idx + 1 :])
     return res
+
+
+def validate_verify_workflow_yaml_content(
+    wf_text: str,
+    label: str,
+    *,
+    allow_unconfigured_stub: bool = False,
+) -> Tuple[bool, str]:
+    """Validate that an agent-pr-verify.yml document is structurally sound, non-swallowing, and has valid Heavy command."""
+    ok, doc = _load_yaml_doc_best_effort(wf_text)
+    if not ok or not isinstance(doc, dict):
+        return False, f"{label}: invalid or unparseable YAML"
+    on_cfg = doc.get("on")
+    pr_cfg = on_cfg.get("pull_request") if isinstance(on_cfg, dict) else None
+    pr_types = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
+    if not isinstance(pr_types, list) or any(t in ("edited", "labeled", "unlabeled") for t in pr_types):
+        return False, f"{label}: invalid pull_request.types (must exclude edited/labeled/unlabeled)"
+    jobs = doc.get("jobs")
+    tv = jobs.get("tiered-verify") if isinstance(jobs, dict) else None
+    steps = tv.get("steps") if isinstance(tv, dict) else None
+    if not isinstance(steps, list):
+        return False, f"{label}: missing jobs.tiered-verify.steps"
+    heavy_steps = [s for s in steps if isinstance(s, dict) and s.get("name") == TIER_STEP_NAMES["heavy"]]
+    light_steps = [s for s in steps if isinstance(s, dict) and s.get("name") == TIER_STEP_NAMES["light"]]
+    if len(heavy_steps) != 1 or len(light_steps) != 1:
+        return False, f"{label}: expected exactly 1 Tier: light and 1 Tier: heavy step"
+    for lbl_s, st in (("Tier: light", light_steps[0]), ("Tier: heavy", heavy_steps[0])):
+        if "continue-on-error" in st and st["continue-on-error"] is not False:
+            return False, f"{label}: {lbl_s} must not set continue-on-error={st['continue-on-error']!r}"
+    h_st = heavy_steps[0]
+    if isinstance(h_st.get("run"), str):
+        h_run = h_st["run"].rstrip("\n")
+        if h_run.strip() == UNCONFIGURED_HEAVY_VERIFY_STUB.strip():
+            if not allow_unconfigured_stub:
+                return False, f"{label}: Tier: heavy still uses unconfigured fail-closed stub"
+        else:
+            try:
+                validate_heavy_verify_cmd(h_run, f"{label} Tier: heavy")
+            except ValueError as exc:
+                return False, str(exc)
+    elif not (isinstance(h_st.get("uses"), str) and h_st["uses"].strip()):
+        return False, f"{label}: Tier: heavy has neither run nor uses"
+    return True, "ok"
 
 
 def _replace_tier_step_run_cmd(step_txt: str, cmd_body: str, tier_name: str) -> str:
@@ -6316,6 +6471,8 @@ def _render_tiered_verify_workflow(
     rendered = _replace_yaml_env_scalar(rendered, "DOCS_SKIP_EXCLUDE_REGEX", docs_skip_exclude_regex)
 
     user_setup = ""
+    user_before_light = ""
+    user_between_lh = ""
     user_post = ""
     sibling_jobs = ""
     heavy_step_override: Optional[str] = None
@@ -6323,6 +6480,8 @@ def _render_tiered_verify_workflow(
 
     if existing_verify.get("exists"):
         user_setup = str(existing_verify.get("user_setup_raw") or "")
+        user_before_light = str(existing_verify.get("user_before_light_raw") or "")
+        user_between_lh = str(existing_verify.get("user_between_light_heavy_raw") or "")
         user_post = str(existing_verify.get("user_post_raw") or "")
         sibling_jobs = str(existing_verify.get("sibling_jobs_raw") or "")
         ex_light_raw = str(existing_verify.get("light_step_raw") or "")
@@ -6338,9 +6497,9 @@ def _render_tiered_verify_workflow(
             else:
                 heavy_step_override = ex_heavy_raw
     elif migrated_parts is not None:
+        # Never copy Bucket 5 sibling_jobs from agent-pr-gate.yml into agent-pr-verify.yml (keeps needs: governance-and-verify intact!)
         user_setup = migrated_parts.get("user_setup", "")
         user_post = migrated_parts.get("user_post", "")
-        sibling_jobs = migrated_parts.get("sibling_jobs", "")
         mig_heavy = migrated_parts.get("heavy_step", "")
         if mig_heavy:
             if explicit_heavy_override:
@@ -6357,6 +6516,12 @@ def _render_tiered_verify_workflow(
         skip_marker = f'      - name: {json.dumps(TIER_STEP_NAMES["skip"], ensure_ascii=False)}\n'
         rendered = rendered.replace(skip_marker, user_setup.rstrip("\n") + "\n\n" + skip_marker, 1)
 
+    light_block_body = light_step_override.rstrip("\n") + "\n"
+    if user_before_light.strip():
+        light_block_body = user_before_light.rstrip("\n") + "\n\n" + light_block_body
+    if user_between_lh.strip():
+        light_block_body = light_block_body + "\n" + user_between_lh.rstrip("\n") + "\n"
+
     light_pat = (
         r"      - name: "
         + re.escape(json.dumps(TIER_STEP_NAMES["light"], ensure_ascii=False))
@@ -6364,7 +6529,7 @@ def _render_tiered_verify_workflow(
         + re.escape(json.dumps(TIER_STEP_NAMES["heavy"], ensure_ascii=False))
         + r"\n)"
     )
-    rendered, l_cnt = re.subn(light_pat, lambda _: light_step_override.rstrip("\n") + "\n", rendered, count=1, flags=re.S)
+    rendered, l_cnt = re.subn(light_pat, lambda _: light_block_body, rendered, count=1, flags=re.S)
     if l_cnt != 1:
         raise ValueError("Failed to substitute Tier: light step in agent-pr-verify.yml template")
 
@@ -6388,23 +6553,24 @@ def _render_tiered_verify_workflow(
     return rendered
 
 
-def _ruleset_targets_trunk(conditions: object, trunk: str) -> bool:
-    if not isinstance(conditions, dict):
-        return False
-    rn = conditions.get("ref_name")
-    if not isinstance(rn, dict):
-        return False
-    inc = rn.get("include")
-    exc = rn.get("exclude")
-    if not isinstance(inc, list):
-        return False
-    trunk_ref = f"refs/heads/{trunk}"
-    matched = any(str(x) in ("~DEFAULT_BRANCH", "~ALL", trunk_ref) for x in inc)
-    if not matched:
-        return False
-    if isinstance(exc, list) and any(str(x) in ("~DEFAULT_BRANCH", trunk_ref) for x in exc):
-        return False
-    return True
+def _make_default_gh_runner() -> Optional[Callable[[List[str]], Tuple[int, str, str]]]:
+    gh_bin = shutil.which("gh", path=build_host_search_path())
+    if not gh_bin:
+        return None
+
+    def _default_runner(gh_args: List[str]) -> Tuple[int, str, str]:
+        try:
+            r = subprocess.run([gh_bin, *gh_args], text=True, capture_output=True, check=False, timeout=15)
+            return r.returncode, r.stdout, r.stderr
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 124, "", str(exc)
+
+    return _default_runner
+
+
+def _is_gh_http_403_or_404(err_text: str) -> bool:
+    low = err_text.lower()
+    return any(tok in low for tok in ("http 403", "http 404", "403 forbidden", "404 not found", "not found", "upgrade to github pro"))
 
 
 def check_remote_dual_enforcement(
@@ -6413,27 +6579,14 @@ def check_remote_dual_enforcement(
     *,
     api_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
 ) -> Tuple[str, str]:
-    """Live readback confirming BOTH governance-and-verify and tiered-verify are actively enforced on trunk."""
+    """Live readback via GitHub effective branch rules API + classic branch protection confirming BOTH required checks."""
     owner, repo = detect_github_remote(target_root, True)
     if not owner or not repo:
         return "offline_or_unauth", "no_github_remote"
     nwo = f"{owner}/{repo}"
-
-    if api_runner is None:
-        gh_bin = shutil.which("gh", path=build_host_search_path())
-        if not gh_bin:
-            return "offline_or_unauth", "gh_not_installed"
-
-        def _default_runner(gh_args: List[str]) -> Tuple[int, str, str]:
-            try:
-                r = subprocess.run([gh_bin, *gh_args], text=True, capture_output=True, check=False, timeout=15)
-                return r.returncode, r.stdout, r.stderr
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                return 124, "", str(exc)
-
-        runner = _default_runner
-    else:
-        runner = api_runner
+    runner = api_runner or _make_default_gh_runner()
+    if runner is None:
+        return "offline_or_unauth", "gh_not_installed"
 
     rc_auth, _, err_auth = runner(["auth", "status"])
     if rc_auth != 0:
@@ -6442,59 +6595,33 @@ def check_remote_dual_enforcement(
     required = set(REQUIRED_DUAL_CHECK_CONTEXTS)
     enforced_contexts: Set[str] = set()
     saw_transient_error = False
+    trunk_enc = urllib.parse.quote(trunk, safe="")
 
-    def _is_http_403_or_404(err_text: str) -> bool:
-        low = err_text.lower()
-        return any(tok in low for tok in ("http 403", "http 404", "403 forbidden", "404 not found", "not found", "upgrade to github pro"))
-
-    rc_rs, out_rs, err_rs = runner(["api", f"repos/{nwo}/rulesets?includes_parents=true"])
-    if rc_rs == 0:
+    # Closed-form effective branch rules endpoint: GitHub evaluates ~DEFAULT_BRANCH, ~ALL, wildcards & excludes server-side!
+    rc_br, out_br, err_br = runner(["api", f"repos/{nwo}/rules/branches/{trunk_enc}"])
+    if rc_br == 0:
         try:
-            rs_list = json.loads(out_rs)
+            rules_list = json.loads(out_br)
         except ValueError:
-            rs_list = None
-        if isinstance(rs_list, list):
-            for rs in rs_list:
-                if not isinstance(rs, dict):
-                    continue
-                if rs.get("target") != "branch" or rs.get("enforcement") != "active":
-                    continue
-                rs_id = rs.get("id")
-                if not isinstance(rs_id, int):
-                    continue
-                rc_det, out_det, err_det = runner(["api", f"repos/{nwo}/rulesets/{rs_id}"])
-                if rc_det != 0:
-                    if not _is_http_403_or_404(err_det):
-                        saw_transient_error = True
-                    continue
-                try:
-                    det = json.loads(out_det)
-                except ValueError:
-                    saw_transient_error = True
-                    continue
-                if not isinstance(det, dict) or det.get("enforcement") != "active":
-                    continue
-                if not _ruleset_targets_trunk(det.get("conditions"), trunk):
-                    continue
-                rules = det.get("rules")
-                if isinstance(rules, list):
-                    for rule in rules:
-                        if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
-                            params = rule.get("parameters")
-                            checks = params.get("required_status_checks") if isinstance(params, dict) else None
-                            if isinstance(checks, list):
-                                for ch in checks:
-                                    if isinstance(ch, dict) and isinstance(ch.get("context"), str):
-                                        enforced_contexts.add(ch["context"].strip())
+            rules_list = None
+        if isinstance(rules_list, list):
+            for rule in rules_list:
+                if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                    params = rule.get("parameters")
+                    checks = params.get("required_status_checks") if isinstance(params, dict) else None
+                    if isinstance(checks, list):
+                        for ch in checks:
+                            if isinstance(ch, dict) and isinstance(ch.get("context"), str):
+                                enforced_contexts.add(ch["context"].strip())
         else:
             saw_transient_error = True
-    elif not _is_http_403_or_404(err_rs):
+    elif not _is_gh_http_403_or_404(err_br):
         saw_transient_error = True
 
     if required <= enforced_contexts:
-        return "confirmed", "rulesets"
+        return "confirmed", "effective_branch_rules"
 
-    rc_bp, out_bp, err_bp = runner(["api", f"repos/{nwo}/branches/{trunk}/protection/required_status_checks"])
+    rc_bp, out_bp, err_bp = runner(["api", f"repos/{nwo}/branches/{trunk_enc}/protection/required_status_checks"])
     if rc_bp == 0:
         try:
             bp = json.loads(out_bp)
@@ -6511,7 +6638,7 @@ def check_remote_dual_enforcement(
                         enforced_contexts.add(ctx.strip())
         else:
             saw_transient_error = True
-    elif not _is_http_403_or_404(err_bp):
+    elif not _is_gh_http_403_or_404(err_bp):
         saw_transient_error = True
 
     if required <= enforced_contexts:
@@ -6519,6 +6646,42 @@ def check_remote_dual_enforcement(
     if saw_transient_error:
         return "offline_or_unauth", "api_transient_or_network_error"
     return "missing_or_forbidden", f"enforced={sorted(enforced_contexts)}"
+
+
+def check_remote_trunk_verify_workflow(
+    target_root: pathlib.Path,
+    trunk: str,
+    *,
+    api_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+) -> Tuple[str, str]:
+    """Verify .github/workflows/agent-pr-verify.yml is actually deployed and valid on remote trunk."""
+    owner, repo = detect_github_remote(target_root, True)
+    if not owner or not repo:
+        return "offline_or_unauth", "no_github_remote"
+    nwo = f"{owner}/{repo}"
+    runner = api_runner or _make_default_gh_runner()
+    if runner is None:
+        return "offline_or_unauth", "gh_not_installed"
+    rc_auth, _, err_auth = runner(["auth", "status"])
+    if rc_auth != 0:
+        return "offline_or_unauth", f"gh_unauthenticated:{err_auth.strip()[:120]}"
+    trunk_enc = urllib.parse.quote(trunk, safe="")
+    rc_c, out_c, err_c = runner(["api", f"repos/{nwo}/contents/.github/workflows/agent-pr-verify.yml?ref={trunk_enc}"])
+    if rc_c != 0:
+        if _is_gh_http_403_or_404(err_c):
+            return "missing_or_invalid", f"remote_verify_workflow_absent_on_{trunk}"
+        return "offline_or_unauth", f"remote_verify_fetch_error:{err_c.strip()[:120]}"
+    try:
+        obj = json.loads(out_c)
+        if not isinstance(obj, dict) or obj.get("encoding") != "base64" or not isinstance(obj.get("content"), str):
+            return "missing_or_invalid", "invalid_contents_api_payload"
+        raw_wf = base64.b64decode(obj["content"].encode("ascii")).decode("utf-8", errors="strict")
+    except Exception as exc:
+        return "missing_or_invalid", f"decode_error:{exc}"
+    ok_wf, wf_msg = validate_verify_workflow_yaml_content(raw_wf, f"remote {trunk}:agent-pr-verify.yml", allow_unconfigured_stub=False)
+    if not ok_wf:
+        return "missing_or_invalid", wf_msg
+    return "confirmed", "remote_trunk_verify_valid"
 
 
 def build_host_search_path() -> str:
@@ -7607,6 +7770,17 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         else ""
     )
     existing_verify_state = _extract_existing_verify_wf_state(existing_verify_text)
+    if existing_verify_state.get("exists"):
+        if not existing_verify_state.get("structure_valid"):
+            raise ValueError(
+                f"Existing {verify_wf_path} is unparseable or missing canonical tiered-verify steps; "
+                "refusing to overwrite or contract without lossless structure."
+            )
+        if existing_verify_state.get("tier_continue_on_error_bad"):
+            raise ValueError(
+                f"Existing {verify_wf_path} declares non-false continue-on-error on "
+                f"{existing_verify_state['tier_continue_on_error_bad']}; remove continue-on-error before upgrading or contracting."
+            )
     existing_split: Optional[Tuple[str, str, str]] = None
     existing_split_ambiguous = False
     existing_buckets: Optional[Dict[str, object]] = None
@@ -7705,10 +7879,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
     )
     target_contracted = False
     if contract_gate5_flag:
-        if not existing_verify_state.get("exists"):
+        if not _has_real_yaml_parser():
+            raise ValueError(
+                "Cannot run --contract-gate5 without a real YAML parser (PyYAML or Ruby); install PyYAML or Ruby first."
+            )
+        if not existing_verify_state.get("exists") or not existing_verify_state.get("structure_valid"):
             raise ValueError(
                 "Cannot run --contract-gate5 before Expanded phase is deployed on trunk: "
-                ".github/workflows/agent-pr-verify.yml does not exist yet. Run 'apply' in Expanded mode first, "
+                "valid .github/workflows/agent-pr-verify.yml does not exist locally yet. Run 'apply' in Expanded mode first, "
                 "merge and verify tiered-verify green, then enable dual-check Ruleset before contracting."
             )
         if heavy_is_unconfigured:
@@ -7716,6 +7894,12 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
         if existing_buckets and not existing_buckets.get("migration_safe"):
             raise ValueError(
                 f"Cannot run --contract-gate5: existing agent-pr-gate.yml migration blocked ({existing_buckets.get('migration_block_reason')})"
+            )
+        rem_wf_status, rem_wf_detail = check_remote_trunk_verify_workflow(target_root, trunk)
+        if rem_wf_status != "confirmed":
+            raise ValueError(
+                f"Refusing --contract-gate5: valid .github/workflows/agent-pr-verify.yml was not confirmed on remote "
+                f"{trunk!r} (status={rem_wf_status}, detail={rem_wf_detail}). Deploy & merge Expand PR first."
             )
         enf_status, enf_detail = check_remote_dual_enforcement(target_root, trunk)
         if enf_status != "confirmed":
@@ -7733,19 +7917,14 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             )
         else:
             enf_status, enf_detail = check_remote_dual_enforcement(target_root, trunk)
-            if enf_status == "confirmed":
-                target_contracted = True
-            elif enf_status == "missing_or_forbidden":
-                target_contracted = False
-                warnings.append(
-                    f"Remote dual-check enforcement is no longer active on {trunk!r} ({enf_detail}); "
-                    "auto-healing agent-pr-gate.yml back to Expanded mode (restoring Gate 5)."
-                )
-            else:
+            if enf_status != "confirmed":
                 raise ValueError(
-                    f"Refusing unverified mutating apply on Contracted repository: live dual-enforcement readback "
-                    f"could not complete (status={enf_status}, detail={enf_detail}). Connect/authenticate gh CLI or run --dry-run."
+                    f"Refusing mutating apply on Contracted repository: active remote dual-check enforcement "
+                    f"(governance-and-verify + tiered-verify) was not confirmed on {trunk!r} "
+                    f"(status={enf_status}, detail={enf_detail}). Refusing disk mutation; restore dual-check Ruleset "
+                    f"or inspect via --dry-run."
                 )
+            target_contracted = True
 
     effective_wt_verify_cmd = full_verify_cmd if not is_noop_verify_cmd(full_verify_cmd) else heavy_verify_cmd
     if "\n" in effective_wt_verify_cmd:
@@ -8062,7 +8241,7 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
                 else:
                     migration_blocked_reason = m_err
         if target_contracted:
-            sibling_tail = str(existing_buckets.get("sibling_jobs") or "") if existing_buckets else ""
+            sibling_tail = _extract_sibling_jobs_after_managed_job(existing_wf_text, "governance-and-verify") if existing_wf_text else ""
             wf_rendered = re.sub(
                 r"\n      - name: Gate 5 — Project Build, Lint and Automated Tests\n.*?\Z",
                 "\n",
@@ -8113,8 +8292,20 @@ def apply_playbook(args: argparse.Namespace) -> Dict[str, object]:
             existing_verify_state,
             migrated_parts=migrated_parts,
             explicit_light_override=(light_arg is not None),
-            explicit_heavy_override=(explicit_heavy_arg is not None or args.full_verify_cmd is not None),
+            explicit_heavy_override=(
+                explicit_heavy_arg is not None
+                or args.full_verify_cmd is not None
+                or heavy_is_unconfigured
+            ),
         )
+        if _has_real_yaml_parser() or target_contracted or contract_gate5_flag:
+            ok_vr, vr_msg = validate_verify_workflow_yaml_content(
+                verify_wf_rendered,
+                "rendered agent-pr-verify.yml",
+                allow_unconfigured_stub=heavy_is_unconfigured,
+            )
+            if not ok_vr:
+                raise ValueError(f"Rendered agent-pr-verify.yml failed verification gate: {vr_msg}")
         record(verify_wf_path, verify_wf_rendered)
 
     # Preflight all destinations and git config target (both dry-run and real apply) before mutating git config or disk
