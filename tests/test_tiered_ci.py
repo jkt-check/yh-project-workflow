@@ -1339,6 +1339,120 @@ class TestCompilerValidatorsRollbackAndLifecycleBarrier(unittest.TestCase):
             self.assertIn("deadline=poll_deadline", pb_g4c, f"[B5] {pb_p.name} missing deadline propagation!")
 
 
+class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
+    """Wave-3 E2E Suite: Per-client-surface skill deduplication (--skills-mode plugin|repo),
+    transactional rollback of pruned files, and repo .github/workflows/verify.yml matrix tiering parity."""
+
+    def test_per_surface_skill_deduplication_and_transactional_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fake_home = td_p / "fake-home"
+            fake_home.mkdir()
+            repo = td_p / "consumer-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            orig_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(fake_home)
+            parser = YH.build_parser()
+            try:
+                # 1. Default --skills-mode repo writes BOTH .agents/skills and .claude/commands copies; --skills-mode plugin fails closed with no global plugin!
+                with self.assertRaises(ValueError):
+                    YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "plugin"]))
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--heavy-verify-cmd", "pytest -q"]))
+                ag_stack = repo / ".agents" / "skills" / "ship-stack" / "SKILL.md"
+                ag_rel = repo / ".agents" / "skills" / "ship-release" / "SKILL.md"
+                cl_stack = repo / ".claude" / "commands" / "ship-stack.md"
+                cl_rel = repo / ".claude" / "commands" / "ship-release.md"
+                self.assertTrue(ag_stack.is_file() and ag_rel.is_file() and cl_stack.is_file() and cl_rel.is_file())
+                ins_none = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertFalse(ins_none["duplicate_skills_detected"])
+                self.assertEqual(ins_none["recommended_skills_mode"], "repo")
+
+                # Add a user-owned sibling skill under .agents/skills/ that MUST NEVER be deleted!
+                user_skill = repo / ".agents" / "skills" / "my-custom-skill" / "SKILL.md"
+                user_skill.parent.mkdir(parents=True, exist_ok=True)
+                user_skill.write_text("# custom user skill\n", encoding="utf-8")
+
+                # 2. Antigravity-ONLY global plugin installed:
+                #    - inspect reports duplicate_skill_surfaces=['agents'], recommended_skills_mode='plugin'
+                #    - apply --skills-mode plugin prunes ONLY .agents/skills/ship-{stack,release} while PRESERVING .claude/commands/* AND user_skill!
+                agy_plug = fake_home / ".gemini" / "config" / "plugins" / "yh-project-workflow" / "skills"
+                for sk in ("ship-stack", "ship-release"):
+                    (agy_plug / sk).mkdir(parents=True, exist_ok=True)
+                    (agy_plug / sk / "SKILL.md").write_text(f"# global {sk}\n", encoding="utf-8")
+                ins_agy = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertTrue(ins_agy["duplicate_skills_detected"])
+                self.assertEqual(ins_agy["duplicate_skill_surfaces"], ["agents"])
+                self.assertEqual(ins_agy["recommended_skills_mode"], "plugin")
+
+                res_agy = YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertEqual(res_agy["skills_mode"], "plugin")
+                self.assertFalse(ag_stack.exists() or ag_rel.exists(), "Antigravity duplicate repo skills were not pruned!")
+                self.assertTrue(cl_stack.is_file() and cl_rel.is_file(), "Antigravity-only plugin mode MUST preserve .claude/commands/ for Claude Code users!")
+                self.assertTrue(user_skill.is_file(), "User-owned sibling skill was deleted!")
+
+                # 3. Both Antigravity AND Claude global plugins installed:
+                #    - Mid-apply OSError during delete phase MUST roll back pruned files byte-for-byte!
+                cl_plug = fake_home / ".claude" / "plugins" / "yh-project-workflow" / "skills"
+                for sk in ("ship-stack", "ship-release"):
+                    (cl_plug / sk).mkdir(parents=True, exist_ok=True)
+                    (cl_plug / sk / "SKILL.md").write_text(f"# claude global {sk}\n", encoding="utf-8")
+                ins_both = YH.inspect_target(str(repo), "auto", include_host_probes=True)
+                self.assertEqual(ins_both["duplicate_skill_surfaces"], ["claude"])
+                orig_cl_stack = cl_stack.read_bytes()
+                orig_cl_rel = cl_rel.read_bytes()
+                real_replace = YH.os.replace
+                del_hits = {"n": 0}
+                def _fail_second_del(src: Any, dst: Any) -> None:
+                    if ".yh-wf-delbak-" in str(dst):
+                        del_hits["n"] += 1
+                        if del_hits["n"] >= 2:
+                            raise OSError("Simulated mid-delete failure")
+                    real_replace(src, dst)
+                YH.os.replace = _fail_second_del
+                try:
+                    with self.assertRaises(OSError):
+                        YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                finally:
+                    YH.os.replace = real_replace
+                self.assertEqual(cl_stack.read_bytes(), orig_cl_stack, "Mid-delete rollback failed to restore .claude/commands/ship-stack.md!")
+                self.assertEqual(cl_rel.read_bytes(), orig_cl_rel, "Mid-delete rollback failed to restore .claude/commands/ship-release.md!")
+
+                # Clean retry prunes .claude/commands/ too while keeping user_skill intact!
+                YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo), "--owner", "acme", "--skills-mode", "plugin"]))
+                self.assertFalse(cl_stack.exists() or cl_rel.exists())
+                self.assertTrue(user_skill.is_file())
+            finally:
+                if orig_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = orig_home
+
+    def test_repo_verify_yml_tiering_and_shared_core_parity(self) -> None:
+        v_txt = (REPO_ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
+        av_txt = (REPO_ROOT / ".github" / "workflows" / "agent-pr-verify.yml").read_text(encoding="utf-8")
+        ok, doc = YH._load_yaml_doc_best_effort(v_txt)
+        self.assertTrue(ok and isinstance(doc, dict))
+        pr_types = doc["on"]["pull_request"]["types"]
+        self.assertEqual(set(pr_types), {"opened", "synchronize", "reopened", "ready_for_review"})
+        self.assertIn("merge_group", doc["on"])
+        self.assertIn("tags", doc["on"]["push"])
+        self.assertIn("!startsWith(github.ref, 'refs/tags/')", str(doc["concurrency"]["cancel-in-progress"]))
+        self.assertIn("tier", doc["jobs"])
+        self.assertIn("verify-light", doc["jobs"])
+        self.assertIn("verify-heavy", doc["jobs"])
+        m1 = re.search(r"# === YH_TIERED_CI_SHARED_CORE_START ===\n(.*?)\n[ \t]*# === YH_TIERED_CI_SHARED_CORE_END ===", v_txt, re.S)
+        m2 = re.search(r"# === YH_TIERED_CI_SHARED_CORE_START ===\n(.*?)\n[ \t]*# === YH_TIERED_CI_SHARED_CORE_END ===", av_txt, re.S)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        self.assertEqual(m1.group(1), m2.group(1), "verify.yml shared tiered-CI core drifted from agent-pr-verify.yml!")
+        al_bin = shutil.which("actionlint")
+        if al_bin:
+            r_al = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(REPO_ROOT / ".github" / "workflows" / "verify.yml")], text=True, capture_output=True)
+            self.assertEqual(r_al.returncode, 0, f"actionlint failed on verify.yml: {r_al.stdout} {r_al.stderr}")
+
+
 def run_all() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     res = unittest.TextTestRunner(verbosity=1).run(suite)

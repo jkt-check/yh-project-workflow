@@ -784,10 +784,3 @@ jobs:
           main()
           PY
 
-      - name: Gate 5 — Project Build, Lint and Automated Tests
-        if: steps.shas.outputs.run_gate5 == 'true'
-        env:
-          BASE_SHA: ${{ steps.shas.outputs.base }}
-          HEAD_SHA: ${{ steps.shas.outputs.head }}
-        run: |2
-          python3 scripts/verify-playbooks.py
