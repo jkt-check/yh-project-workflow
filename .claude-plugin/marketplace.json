@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "yh-project-workflow",
   "description": "Multi-agent parallel development, configurable self/cross 3-tier effort review, 6D contract spine deep-audit, and 4D real-environment verified release workflow skills.",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "owner": {
     "name": "jkt-check"
   },
