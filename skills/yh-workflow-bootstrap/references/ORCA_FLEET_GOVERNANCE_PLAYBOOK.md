@@ -18450,7 +18450,7 @@ for _p in \
   docs/agent-playbooks/05-release-and-versioning.md \
   .github/PULL_REQUEST_TEMPLATE.md .github/release.yml .github/CODEOWNERS \
   .github/workflows/agent-pr-gate.yml .github/workflows/agent-pr-verify.yml \
-  docs/solutions/.gitkeep docs/PROJECT_CONTEXT.md .contract-paths; do
+  docs/solutions/.gitkeep; do
   if [[ -e "$_p" || -L "$_p" ]] || git ls-files --error-unmatch -- "$_p" >/dev/null 2>&1; then
     HARNESS_STAGE_FILES+=("$_p")
   fi
@@ -18458,6 +18458,13 @@ done
 if (( ${#HARNESS_STAGE_FILES[@]} > 0 )); then
   git add -f -- "${HARNESS_STAGE_FILES[@]}"
 fi
+for _opt_p in docs/PROJECT_CONTEXT.md .contract-paths; do
+  if git ls-files --error-unmatch -- "$_opt_p" >/dev/null 2>&1; then
+    git add -- "$_opt_p"
+  elif [[ -e "$_opt_p" || -L "$_opt_p" ]] && ! git check-ignore -q -- "$_opt_p" 2>/dev/null; then
+    git add -- "$_opt_p"
+  fi
+done
 
 HARNESS_BRANCH="$(git symbolic-ref --quiet --short HEAD)"
 if [[ "$HARNESS_BRANCH" == "main" ]] || [[ "$HARNESS_BRANCH" == "master" ]]; then

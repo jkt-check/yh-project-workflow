@@ -1524,12 +1524,13 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
             try:
                 for flavor, pb_path in (("cli", CLI_PB_PATH), ("orca", ORCA_PB_PATH)):
                     s4_script = YH.extract_fenced_blocks_in_section(pb_path.read_text(encoding="utf-8"), r"^#### 4\.3 ")[0]
-                    # Extract the local staging snippet (Step 2) up to HARNESS_BRANCH
-                    m_stage = re.search(r"^(HARNESS_STAGE_FILES=\(\).*?git add -f -- \"\$\{HARNESS_STAGE_FILES\[@\]\}\"\nfi)", s4_script, re.S | re.M)
-                    self.assertIsNotNone(m_stage, f"[B4] Missing dynamic HARNESS_STAGE_FILES staging block in {pb_path.name}")
+                    # Extract the complete local staging snippet (Step 2, including non-forced optional files) up to HARNESS_BRANCH
+                    m_stage = re.search(r"^(HARNESS_STAGE_FILES=\(\).*?for _opt_p in docs/PROJECT_CONTEXT\.md \.contract-paths; do.*?^done)", s4_script, re.S | re.M)
+                    self.assertIsNotNone(m_stage, f"[B4/N1] Missing dynamic HARNESS_STAGE_FILES + optional _opt_p staging block in {pb_path.name}")
                     stage_snippet = "set -euo pipefail\n" + m_stage.group(1) + "\n"
 
                     # (1) Fresh install with --skills-mode plugin (Antigravity-only -> .agents/skills skipped!)
+                    #     AND [N1] ignored untracked docs/PROJECT_CONTEXT.md + .contract-paths MUST NOT be force-staged!
                     repo_fresh = td_p / f"fresh-{flavor}"
                     repo_fresh.mkdir()
                     subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_fresh), check=True, capture_output=True)
@@ -1538,14 +1539,23 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                     YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_fresh), "--flavor", flavor, "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "plugin"]))
                     (repo_fresh / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
                     (repo_fresh / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+                    with (repo_fresh / ".gitignore").open("a", encoding="utf-8") as gi_f:
+                        gi_f.write("\ndocs/PROJECT_CONTEXT.md\n.contract-paths\n")
+                    (repo_fresh / "docs").mkdir(exist_ok=True)
+                    (repo_fresh / "docs" / "PROJECT_CONTEXT.md").write_text("# local-only secret context\n", encoding="utf-8")
+                    (repo_fresh / ".contract-paths").write_text("local-secret/\n", encoding="utf-8")
                     r_fr = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_fresh), text=True, capture_output=True)
-                    self.assertEqual(r_fr.returncode, 0, f"[B4] Fresh {flavor} Stage 4 staging failed: {r_fr.stderr}")
+                    self.assertEqual(r_fr.returncode, 0, f"[B4/N1] Fresh {flavor} Stage 4 staging failed: {r_fr.stderr}")
                     staged_fr = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(repo_fresh), text=True, capture_output=True, check=True).stdout.splitlines()
                     self.assertIn(".github/workflows/agent-pr-gate.yml", staged_fr)
                     self.assertIn(".claude/commands/ship-stack.md", staged_fr)
                     self.assertNotIn(".agents/skills/ship-stack/SKILL.md", staged_fr)
+                    self.assertNotIn("docs/PROJECT_CONTEXT.md", staged_fr, f"[N1] Ignored untracked docs/PROJECT_CONTEXT.md was force-staged in {flavor}!")
+                    self.assertNotIn(".contract-paths", staged_fr, f"[N1] Ignored untracked .contract-paths was force-staged in {flavor}!")
 
-                    # (2) Hot-upgrade repo -> plugin: previously tracked .agents/skills deleted -> MUST be staged as 'D'!
+                    # (2) Hot-upgrade repo -> plugin:
+                    #     - previously tracked .agents/skills deleted -> MUST be staged as 'D'!
+                    #     - non-ignored docs/PROJECT_CONTEXT.md + .contract-paths -> staged normally, and tracked deletion MUST stage as 'D'!
                     repo_up = td_p / f"upgrade-{flavor}"
                     repo_up.mkdir()
                     subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_up), check=True, capture_output=True)
@@ -1554,16 +1564,23 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
                     YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_up), "--flavor", flavor, "--owner", "acme", "--heavy-verify-cmd", "pytest -q", "--skills-mode", "repo"]))
                     (repo_up / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
                     (repo_up / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+                    (repo_up / "docs" / "PROJECT_CONTEXT.md").write_text("# tracked context\n", encoding="utf-8")
+                    (repo_up / ".contract-paths").write_text("api/\n", encoding="utf-8")
                     r_u1 = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_up), text=True, capture_output=True)
-                    self.assertEqual(r_u1.returncode, 0, f"[B4] Upgrade-init {flavor} staging failed: {r_u1.stderr}")
+                    self.assertEqual(r_u1.returncode, 0, f"[B4/N1] Upgrade-init {flavor} staging failed: {r_u1.stderr}")
+                    staged_u1 = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=str(repo_up), text=True, capture_output=True, check=True).stdout.splitlines()
+                    self.assertIn("docs/PROJECT_CONTEXT.md", staged_u1)
+                    self.assertIn(".contract-paths", staged_u1)
                     subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_up), check=True, capture_output=True)
 
+                    (repo_up / "docs" / "PROJECT_CONTEXT.md").unlink()
                     YH.apply_playbook(parser.parse_args(["apply", "--target", str(repo_up), "--flavor", flavor, "--owner", "acme", "--skills-mode", "plugin"]))
                     r_u2 = subprocess.run(["/bin/bash", "-c", stage_snippet], cwd=str(repo_up), text=True, capture_output=True)
-                    self.assertEqual(r_u2.returncode, 0, f"[B4] Hot-upgrade {flavor} Stage 4 staging failed: {r_u2.stderr}")
+                    self.assertEqual(r_u2.returncode, 0, f"[B4/N1] Hot-upgrade {flavor} Stage 4 staging failed: {r_u2.stderr}")
                     staged_del = subprocess.run(["git", "diff", "--cached", "--name-status"], cwd=str(repo_up), text=True, capture_output=True, check=True).stdout
                     self.assertIn("D\t.agents/skills/ship-stack/SKILL.md", staged_del, f"[B4] {flavor} hot-upgrade failed to stage deleted ship-stack!")
                     self.assertIn("D\t.agents/skills/ship-release/SKILL.md", staged_del, f"[B4] {flavor} hot-upgrade failed to stage deleted ship-release!")
+                    self.assertIn("D\tdocs/PROJECT_CONTEXT.md", staged_del, f"[N1] {flavor} hot-upgrade failed to stage tracked deletion of docs/PROJECT_CONTEXT.md!")
             finally:
                 if orig_home is None:
                     os.environ.pop("HOME", None)
