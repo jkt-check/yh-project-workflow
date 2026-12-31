@@ -4750,8 +4750,17 @@ def load_open_entries(cwd, stack_json_path):
                 if not isinstance(raw_state, str) or not raw_state.strip():
                     raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
                 state_up = raw_state.strip().upper()
+                if state_up not in ("OPEN", "MERGED", "CLOSED"):
+                    raise ValueError(f"malformed_stack_entry:{idx}:unknown_pr_state:{state_up}")
         is_merged = br.get("isMerged", False)
-        if is_merged is True or state_up in ("MERGED", "CLOSED"):
+        if is_merged is True and state_up == "OPEN":
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_open_pr")
+        if "isMerged" in br and br["isMerged"] is False and state_up == "MERGED":
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_unmerged_merged_pr")
+        is_terminal = is_merged is True or state_up in ("MERGED", "CLOSED")
+        if is_terminal and br.get("needsRebase") is True:
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_merged_needs_rebase")
+        if is_terminal:
             continue
         entries.append(br)
     return data, entries
@@ -4817,16 +4826,27 @@ def main():
         raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
         if not isinstance(raw_b, dict):
             raise ValueError("--pre-merge-baseline must be a JSON object")
-        pre_oids.update({str(k): str(v) for k, v in raw_b.items()})
+        for rk, rv in raw_b.items():
+            if not isinstance(rk, str) or rk != rk.strip() or not valid_branch(cwd, rk):
+                raise ValueError(f"Invalid --pre-merge-baseline branch name: {rk!r}")
+            if not isinstance(rv, str) or not HEX40_RE.match(rv):
+                raise ValueError(f"Invalid --pre-merge-baseline SHA for {rk!r}: {rv!r}")
+            pre_oids[rk] = rv
     for item in args.pre_merge_oids:
-        for part in str(item).split(","):
-            part = part.strip()
-            if not part:
-                continue
+        raw_parts = str(item).split(",")
+        if not raw_parts or any(not p.strip() for p in raw_parts):
+            raise ValueError(f"Invalid empty --pre-merge-oids entry: {item!r}")
+        for raw_part in raw_parts:
+            part = raw_part.strip()
             if "=" not in part:
                 raise ValueError(f"Invalid --pre-merge-oids entry: {part!r}")
             bn, sha = part.split("=", 1)
-            pre_oids[bn.strip()] = sha.strip()
+            bn_s, sha_s = bn.strip(), sha.strip()
+            if not bn_s or not valid_branch(cwd, bn_s):
+                raise ValueError(f"Invalid --pre-merge-oids branch name: {bn_s!r}")
+            if not HEX40_RE.match(sha_s):
+                raise ValueError(f"Invalid --pre-merge-oids SHA for {bn_s!r}: {sha_s!r}")
+            pre_oids[bn_s] = sha_s
     rc_st, st_out, st_err = git_run(cwd, "status", "--porcelain")
     if rc_st != 0:
         print(json.dumps({"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": st_err or f"git_status_rc_{rc_st}"}, ensure_ascii=False, indent=2))

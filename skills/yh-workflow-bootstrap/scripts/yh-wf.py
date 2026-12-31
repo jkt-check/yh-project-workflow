@@ -5682,8 +5682,43 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
         try:
             import yaml as _yaml  # type: ignore
 
+            class _StrictGhaYamlLoader(_yaml.SafeLoader):
+                pass
+
+            def _construct_strict_mapping(loader: object, node: object, deep: bool = False) -> Dict[str, object]:
+                if not isinstance(node, _yaml.MappingNode):
+                    raise _yaml.constructor.ConstructorError(None, None, "expected mapping", getattr(node, "start_mark", None))
+                mapping: Dict[str, object] = {}
+                merged: Dict[str, object] = {}
+                explicit_keys: Set[str] = set()
+                for key_node, value_node in node.value:
+                    if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                        val = loader.construct_object(value_node, deep=deep)  # type: ignore[attr-defined]
+                        if isinstance(val, dict):
+                            for mk, mv in val.items():
+                                merged.setdefault(str(mk), mv)
+                        elif isinstance(val, list):
+                            for item in val:
+                                if not isinstance(item, dict):
+                                    raise _yaml.constructor.ConstructorError(None, None, "invalid merge item", value_node.start_mark)
+                                for mk, mv in item.items():
+                                    merged.setdefault(str(mk), mv)
+                        else:
+                            raise _yaml.constructor.ConstructorError(None, None, "invalid merge value", value_node.start_mark)
+                        continue
+                    key = key_node.value if isinstance(key_node, _yaml.ScalarNode) else str(loader.construct_object(key_node, deep=deep))  # type: ignore[attr-defined]
+                    if key in explicit_keys:
+                        raise _yaml.constructor.ConstructorError(None, None, f"duplicate mapping key {key!r}", key_node.start_mark)
+                    explicit_keys.add(key)
+                    mapping[key] = loader.construct_object(value_node, deep=deep)  # type: ignore[attr-defined]
+                for mk, mv in merged.items():
+                    if mk not in mapping:
+                        mapping[mk] = mv
+                return mapping
+
+            _StrictGhaYamlLoader.add_constructor(_yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_strict_mapping)
             try:
-                doc = _normalize_workflow_yaml_root(_yaml.safe_load(txt))
+                doc = _normalize_workflow_yaml_root(_yaml.load(txt, Loader=_StrictGhaYamlLoader))
                 try:
                     _YAML_DOC_CACHE[cache_key] = (True, json.dumps(doc))
                 except TypeError:
@@ -5700,9 +5735,30 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
         if ruby_bin:
             try:
                 rb_code = (
-                    "doc = YAML.safe_load(STDIN.read, permitted_classes: [Symbol], aliases: true); "
-                    "if doc.is_a?(Hash) && doc.key?(true) && !doc.key?('on'); doc['on'] = doc.delete(true); end; "
-                    "puts JSON.generate(doc)"
+                    "to_ruby = Psych::Visitors::ToRuby.create; "
+                    "conv = lambda do |node, anchors| "
+                    "  case node "
+                    "  when Psych::Nodes::Document then conv.call(node.root, anchors) "
+                    "  when Psych::Nodes::Alias then (raise 'unknown alias' unless anchors.key?(node.anchor); anchors[node.anchor]) "
+                    "  when Psych::Nodes::Sequence then (arr = []; anchors[node.anchor] = arr if node.anchor; node.children.each { |c| arr << conv.call(c, anchors) }; arr) "
+                    "  when Psych::Nodes::Mapping then ("
+                    "    h = {}; merged = {}; explicit = {}; anchors[node.anchor] = h if node.anchor; "
+                    "    node.children.each_slice(2) do |kn, vn| "
+                    "      if kn.is_a?(Psych::Nodes::Scalar) && kn.value == '<<' && !kn.quoted && (kn.tag.nil? || kn.tag == 'tag:yaml.org,2002:merge'); "
+                    "        mv = conv.call(vn, anchors); "
+                    "        if mv.is_a?(Hash); mv.each { |mk, mval| merged[mk.to_s] = mval unless merged.key?(mk.to_s) }; "
+                    "        elsif mv.is_a?(Array); mv.each { |it| raise 'bad merge' unless it.is_a?(Hash); it.each { |mk, mval| merged[mk.to_s] = mval unless merged.key?(mk.to_s) } }; "
+                    "        else raise 'bad merge'; end; next; "
+                    "      end; "
+                    "      k = kn.is_a?(Psych::Nodes::Scalar) ? kn.value.to_s : conv.call(kn, anchors).to_s; "
+                    "      raise \"dup key #{k}\" if explicit.key?(k); explicit[k] = true; h[k] = conv.call(vn, anchors) "
+                    "    end; "
+                    "    merged.each { |mk, mv| h[mk] = mv unless h.key?(mk) }; h) "
+                    "  when Psych::Nodes::Scalar then (val = to_ruby.accept(node); anchors[node.anchor] = val if node.anchor; val) "
+                    "  else nil end "
+                    "end; "
+                    "tree = Psych.parse(STDIN.read); raise 'empty' unless tree; "
+                    "puts JSON.generate(conv.call(tree, {}))"
                 )
                 r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", rb_code], input=txt, text=True, capture_output=True, timeout=10)
                 if r.returncode == 0 and r.stdout.strip():
@@ -5942,6 +5998,47 @@ def _normalize_job_needs(raw_needs: object) -> List[str]:
     return []
 
 
+def _job_uses_self_hosted(jv: Dict[str, object]) -> bool:
+    ro = jv.get("runs-on")
+    if isinstance(ro, str):
+        return "self-hosted" in ro.lower()
+    if isinstance(ro, list):
+        return any("self-hosted" in str(x).lower() for x in ro)
+    return False
+
+
+def _is_valid_tier_resolver_job(jv: Dict[str, object]) -> bool:
+    if _job_uses_self_hosted(jv):
+        return False
+    outputs = jv.get("outputs")
+    if not isinstance(outputs, dict):
+        return False
+    raw_tier_out = outputs.get("tier")
+    if not isinstance(raw_tier_out, str):
+        return False
+    m_out = re.fullmatch(r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.tier\s*\}\}", raw_tier_out.strip())
+    if not m_out:
+        return False
+    target_step_id = m_out.group(1)
+    steps = jv.get("steps")
+    if not isinstance(steps, list):
+        return False
+    matched_steps = [st for st in steps if isinstance(st, dict) and str(st.get("id") or "").strip() == target_step_id]
+    if len(matched_steps) != 1:
+        return False
+    st = matched_steps[0]
+    if st.get("if") is not None and str(st.get("if")).strip():
+        return False
+    run_s = st.get("run")
+    if not isinstance(run_s, str):
+        return False
+    return (
+        ("YH_TIERED_CI_SHARED_CORE_START" in run_s or "classify_pr_tier(" in run_s)
+        and "GITHUB_OUTPUT" in run_s
+        and bool(re.search(r"tier=(?:\{tier\}|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)", run_s))
+    )
+
+
 def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
@@ -5954,16 +6051,7 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
         if sk in norm_jobs:
             return False
         norm_jobs[sk] = jv
-    tier_job_ids: Set[str] = {
-        jid
-        for jid, jv in norm_jobs.items()
-        if any(
-            isinstance(st, dict)
-            and isinstance(st.get("run"), str)
-            and ("YH_TIERED_CI_SHARED_CORE_START" in st["run"] or "classify_pr_tier(" in st["run"])
-            for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
-        )
-    }
+    tier_job_ids: Set[str] = {jid for jid, jv in norm_jobs.items() if _is_valid_tier_resolver_job(jv)}
     non_resolver_ids = [jid for jid in norm_jobs.keys() if jid not in tier_job_ids]
     if not non_resolver_ids:
         return False
@@ -6070,10 +6158,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                 has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
             has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc) if trig_pr else None
-            uses_self_hosted = any(
-                "self-hosted" in ([str(jv.get("runs-on")).lower()] if isinstance(jv.get("runs-on"), str) else ([str(x).lower() for x in jv.get("runs-on")] if isinstance(jv.get("runs-on"), list) else []))
-                for jv in jobs.values() if isinstance(jv, dict)
-            )
+            uses_self_hosted = any(_job_uses_self_hosted(jv) for jv in jobs.values() if isinstance(jv, dict))
             overlaps_verify = bool(trig_pr and verify_families and bool(verify_families & _workflow_extract_tool_families(doc)))
             findings = [f for cond, f in (
                 (trig_pr and not has_bottom_guard, "missing_bottom_stack_guard"),
@@ -6201,11 +6286,31 @@ def _load_stack_open_entries(
                 if not isinstance(raw_state, str) or not raw_state.strip():
                     raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
                 state_up = raw_state.strip().upper()
+                if state_up not in ("OPEN", "MERGED", "CLOSED"):
+                    raise ValueError(f"malformed_stack_entry:{idx}:unknown_pr_state:{state_up}")
         is_merged = br.get("isMerged", False)
-        if is_merged is True or state_up in ("MERGED", "CLOSED"):
+        if is_merged is True and state_up == "OPEN":
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_open_pr")
+        if "isMerged" in br and br["isMerged"] is False and state_up == "MERGED":
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_unmerged_merged_pr")
+        is_terminal = is_merged is True or state_up in ("MERGED", "CLOSED")
+        if is_terminal and br.get("needsRebase") is True:
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_merged_needs_rebase")
+        if is_terminal:
             continue
         open_entries.append(br)
     return stack_data, open_entries
+
+
+def _validate_pre_merge_oids_map(target_root: pathlib.Path, pre_oids: Dict[str, str]) -> Dict[str, str]:
+    validated: Dict[str, str] = {}
+    for raw_bn, raw_sha in pre_oids.items():
+        if not isinstance(raw_bn, str) or raw_bn != raw_bn.strip() or not _is_valid_branch_name(target_root, raw_bn):
+            raise ValueError(f"Invalid pre-merge OID branch name: {raw_bn!r}")
+        if not isinstance(raw_sha, str) or not _HEX40_OID_RE.match(raw_sha):
+            raise ValueError(f"Invalid pre-merge OID SHA for {raw_bn!r} (expected 40-char lowercase hex): {raw_sha!r}")
+        validated[raw_bn] = raw_sha
+    return validated
 
 
 def snapshot_stack_pre_merge_oids(
@@ -6244,6 +6349,8 @@ def evaluate_post_merge_stack_sync(
 ) -> Dict[str, object]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
+    if pre_merge_oids is not None:
+        pre_merge_oids = _validate_pre_merge_oids_map(target_root, pre_merge_oids)
     rc_st, st_out, st_err = _git_capture(target_root, "status", "--porcelain")
     if rc_st != 0:
         return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": st_err or f"git_status_rc_{rc_st}"}
@@ -9972,16 +10079,27 @@ def main() -> None:
                     raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
                     if not isinstance(raw_b, dict):
                         raise ValueError("--pre-merge-baseline must be a JSON object mapping branch -> sha")
-                    pre_oids.update({str(k): str(v) for k, v in raw_b.items()})
+                    for rk, rv in raw_b.items():
+                        if not isinstance(rk, str) or not isinstance(rv, str):
+                            raise ValueError(f"Invalid --pre-merge-baseline entry (expected string branch -> hex40 sha): {rk!r}={rv!r}")
+                        pre_oids[rk] = rv
                 for item in args.pre_merge_oids:
-                    for part in str(item).split(","):
-                        part = part.strip()
-                        if not part:
-                            continue
+                    raw_parts = str(item).split(",")
+                    if not raw_parts or any(not p.strip() for p in raw_parts):
+                        raise ValueError(f"Invalid empty --pre-merge-oids entry: {item!r}")
+                    for raw_part in raw_parts:
+                        part = raw_part.strip()
                         if "=" not in part:
                             raise ValueError(f"Invalid --pre-merge-oids entry (expected branch=sha): {part!r}")
                         bn, sha = part.split("=", 1)
-                        pre_oids[bn.strip()] = sha.strip()
+                        bn_s, sha_s = bn.strip(), sha.strip()
+                        if not bn_s or not _is_valid_branch_name(target_root, bn_s):
+                            raise ValueError(f"Invalid --pre-merge-oids branch name: {bn_s!r}")
+                        if not _HEX40_OID_RE.match(sha_s):
+                            raise ValueError(f"Invalid --pre-merge-oids SHA (expected 40-char lowercase hex): {bn_s}={sha_s!r}")
+                        pre_oids[bn_s] = sha_s
+                if pre_oids:
+                    pre_oids = _validate_pre_merge_oids_map(target_root, pre_oids)
                 res = evaluate_post_merge_stack_sync(
                     target_root,
                     remote=args.remote,
