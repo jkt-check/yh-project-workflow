@@ -39,10 +39,11 @@ v2.4 在全套 **「分层前置审查（单域 Plan 30s 微审 vs 跨模块脊�
    - **扫描存量 AI 规则文件**：检查根目录及子目录是否已有 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.windsurfrules` 或 `.github/copilot-instructions.md`，盘点其中的业务领域规范与架构约束（准备在阶段 3.1 无损剥离保留至 `docs/PROJECT_CONTEXT.md`，**严禁覆盖丢失**）。
    - **亲自在终端实测三类核心命令**：① 快速校验命令（注入 `local-peer-review.sh`）；② 合入前全量测试命令；③ **发版全量生产构建/打包命令 `RELEASE_BUILD_CMD`**（如 `pnpm test && pnpm build`、`pnpm tauri build --bundles dmg`、`cargo test && cargo build --release`、`go test ./... && go build ./...`）；同时扫描实际存在的 `.env*` 字面量文件列表、版本清单文件（`package.json` 含 `package-lock.json`、`Cargo.toml`、`src-tauri/tauri.conf.json` 及多区域 `src-tauri/tauri.*.conf.json`、`pyproject.toml`，或纯 Go / 纯脚本无清单模式；**严禁将受 `Gate 1` 保护的根 `AGENTS.md` 列为随发版改动的版本号载体**）及存量发版工作流约束（① 是否存在 `scripts/verify-release-ci.*` 等**受控主干分支打标校验**要求 `TAG_POLICY=trunk-first`；② 是否有 `on: push: tags:` 工作流自行创建 GitHub Release；③ **正式二进制资产发布方策略 `DEFAULT_RELEASE_ASSET_PUBLISHER`**——区分独立部署仓 `external-deploy`、本仓 Tag CI `ci-workflow`、纯源码 `source-only` 或显式授权本机分发 `local-explicit`，未明确授权时保持默认留空禁传；④ 是否有 `scripts/release-doc-coverage.*` 等发版文档覆盖门禁且 `ci.yml` 分支条件仅匹配 `v*` 而漏掉 `release/v*`；⑤ 若为 Tauri 2 项目，同步探测 `isolated-test` + `tauri-plugin-wdio-webdriver` 免 TCC 验图底座及远端独立商业签名流）。
 3. **判定新老项目模式（含已建制旧版 v1.x / v2.0 / v2.1 / v2.2 / v2.3 → v2.4 及同版本最新补丁零中断热升级分流）**：
-   - **已建制项目增量热升级模式（在途 Orca Workspace 开发无需中断）**：若仓库已存在 `scripts/local-peer-review.sh` 与 `.github/workflows/agent-pr-gate.yml`（含 `v1.x` / `v2.0` / `v2.1` / `v2.2` / `v2.3` 升级至 `v2.4` 及同版补丁热刷新），直接提取并 100% 保留现存 `DEFAULT_VERIFY_CMD`（及已存在的 `DEFAULT_RELEASE_BUILD_CMD` 与 `DEFAULT_RELEASE_ASSET_PUBLISHER` 分发策略，绝不回退；清空误写死的内置评审客户端（`agy` / `claude` / `codex` / `opencode`）或旧版已退役 `DEFAULT_PEER_CMD`）、`orca.yaml` 依赖安装命令、`AGENTS.md` 第 2 节命令与 `Landmines`（仅增补 `RELEASE_BUILD_CMD` 与发版路由）、`agent-pr-gate.yml` 的 `Gate 5` 脚本以及 `docs/PROJECT_CONTEXT.md` / `.worktreeinclude` / `.contract-paths`（若有） / `CODEOWNERS`；输出 8 行《v2.4 热升级确认单》，获批后先 `git fetch origin` 基于最新 `origin/<主干>` 切出 `chore/upgrade-orca-harness-v24`（主工作区有改动则挂外部临时 Worktree）写入/更新 `local-peer-review.sh`、`scripts/release-preflight.sh`、`/ship-stack`（含 `/ce-compound mode:headless` 封账前同车交付与受保护文件机械防污守卫）与 `/ship-release` 双技能、`docs/agent-playbooks/01..05` 全部 5 份战术手册、`AGENTS.md`（**补齐 `docs/solutions/` 三要素可发现性声明以免疫 `ce-compound` 改写根 `AGENTS.md`；若旧 `AGENTS.md` 或项目发版技能/说明曾将根 `AGENTS.md` 绑入多文件版本号同步清单，必须一并剥离根 `AGENTS.md` 中的动态版本号并核对单测，根除发版 PR 撞 `Gate 1` 冲突**；若存量 `ci.yml` 的发版文档覆盖步骤仅匹配 `HEAD_REF == "v<VERSION>"`，同步拓宽为同时兼容 `v<VERSION>` 与 `release/v<VERSION>`）、`REVIEW.md`、`.github/release.yml` 及升级版 `agent-pr-gate.yml`（含 `Gate 1` 根 `CONCEPTS.md` 防污染保护、`Gate 2` 常规 UTF-8 `100644` `docs/solutions/**/*.md` 伴生放行与 `Gate 3` 文档排除），补齐 10 个治理、契约与发版标签（含 `contract-spine` 与 `breaking-change`），挂 `--label "allow-governance-edit"` 提 PR 定向验绿自动合入主干并下发分支 + `v*` Tag 双 Ruleset。
+   - **已建制项目增量热升级模式（在途 Orca Workspace 开发无需中断）**：若仓库已存在 `scripts/local-peer-review.sh` 与 `.github/workflows/agent-pr-gate.yml`（含 `v1.x` / `v2.0` / `v2.1` / `v2.2` / `v2.3` 升级至 `v2.4` 及同版补丁热刷新），直接提取并 100% 保留现存 `DEFAULT_VERIFY_CMD`（及已存在的 `DEFAULT_RELEASE_BUILD_CMD` 与 `DEFAULT_RELEASE_ASSET_PUBLISHER` 分发策略，绝不回退；清空误写死的内置评审客户端（`agy` / `claude` / `codex` / `opencode`）或旧版已退役 `DEFAULT_PEER_CMD`）、`orca.yaml` 依赖安装命令、`AGENTS.md` 第 2 节命令与 `Landmines`（仅增补 `RELEASE_BUILD_CMD` 与发版路由）、`agent-pr-gate.yml` 的 `Gate 5` 脚本以及 `docs/PROJECT_CONTEXT.md` / `.worktreeinclude` / `.contract-paths`（若有） / `CODEOWNERS`；输出 8 行《v2.4 热升级确认单》（同步汇报 `legacy_ci_audit` 体检结果与 `.contract-paths` 建议，按 **方案 A** 单独征询是否一并代改存量 `ci.yml`），获批后先 `git fetch origin` 基于最新 `origin/<主干>` 切出 `chore/upgrade-orca-harness-v24`（主工作区有改动则挂外部临时 Worktree）写入/更新 `local-peer-review.sh`、`scripts/release-preflight.sh`、`/ship-stack`（含 `/ce-compound mode:headless` 封账前同车交付与受保护文件机械防污守卫）与 `/ship-release` 双技能、`docs/agent-playbooks/01..05` 全部 5 份战术手册、`AGENTS.md`（**补齐 `docs/solutions/` 三要素可发现性声明以免疫 `ce-compound` 改写根 `AGENTS.md`；若旧 `AGENTS.md` 或项目发版技能/说明曾将根 `AGENTS.md` 绑入多文件版本号同步清单，必须一并剥离根 `AGENTS.md` 中的动态版本号并核对单测，根除发版 PR 撞 `Gate 1` 冲突**；若存量 `ci.yml` 命中 `legacy_ci_audit` 问题或其发版文档覆盖步骤仅匹配 `HEAD_REF == "v<VERSION>"`，**仅在人类按方案 A 明确批准时**一并改造并通过 `APPROVED_LEGACY_CI_FILES` 纳入阶段 4.3 精确暂存清单，未获批准则严禁改写原 `ci.yml`）、`REVIEW.md`、`.github/release.yml` 及升级版 `agent-pr-gate.yml`（含 `Gate 1` 根 `CONCEPTS.md` 防污染保护、`Gate 2` 常规 UTF-8 `100644` `docs/solutions/**/*.md` 伴生放行与 `Gate 3` 文档排除），补齐 11 个治理、契约与发版标签（含 `contract-spine`、`breaking-change` 与 `full-ci`），挂 `--label "allow-governance-edit"` 提 PR 定向验绿自动合入主干并下发分支 + `v*` Tag 双 Ruleset。
    - **首次接入模式**：老项目保持主仓库原路径不动；提取存量雷区（Landmines）；若有历史 Lint 旧债，日常 PR 的本地预检与 CI Gate 5 启用 **增量棘轮模式（Diff-Only Ratchet）**（发版 `record-build` 强制跑全量生产构建兜底）；默认启用 **Solo 自动滚动合入 Branch Ruleset** + **正式版本 `v*` Tag 防篡改 Ruleset**。
+   - **扫描存量 CI 与共享契约目录（`legacy_ci_audit` 与 `.contract-paths` 体检）**：读取 `yh-wf.py inspect` 输出的 `legacy_ci_audit.workflows` 与 `suggested_contract_paths`，排查既有 `.github/workflows/*.yml`（如 `ci.yml`）是否存在缺栈底/非 Draft 门控（`missing_bottom_stack_guard`）、监听 `edited`/`labeled` 元数据事件（`triggers_metadata_events`）、`main` 分支禁用并发取消（`main_cancel_disabled`）、单机 `self-hosted` 争抢（`self_hosted_contention_risk`）或与 `agent-pr-verify.yml` 双跑重叠（`overlaps_tiered_verify`）；**绝不擅自改写用户原有 `ci.yml`**，必须在《确认单》列出具体问题与 3 原则改造清单，并按 **方案 A** 明确询问用户是否在本轮治理 PR 中一并代改存量 `ci.yml` 与补建 `.contract-paths`（获同意则在阶段 2–4 同单落地并验绿，否则保持原 `ci.yml` 不动）。
 4. **输出 15 行以内的《Orca 舰队自举体检与改造确认单》并等待回复“确认”**：
-   列出：① 主干名、实测快/慢命令与发版生产打包命令（及版本载体类型）；② 编码插件就绪态与评审 CLI 配置（默认 `self` / 可选 `cross`）；③ **存量 `AGENTS.md`/`CLAUDE.md` 无损融合方案**与 `.worktreeinclude` 字面量清单；④ 即将全自动完成的文件（含 `/ship-stack` 与 `/ship-release`）、10 个标签、基建 PR 与双 Ruleset。**收到“确认”后自动连续执行阶段 2–4！**
+   列出：① 主干名、实测快/慢命令与发版生产打包命令（及版本载体类型）；② 编码插件就绪态与评审 CLI 配置（默认 `self` / 可选 `cross`）；③ **存量 `AGENTS.md`/`CLAUDE.md` 无损融合方案**与 `.worktreeinclude` 字面量清单；④ **存量 CI 审计结果（`legacy_ci_audit`）与 `.contract-paths` 建议**，明确询问是否按方案 A 同单代改原有 `ci.yml`；⑤ 即将全自动完成的文件（含 `/ship-stack` 与 `/ship-release`）、11 个标签、基建 PR 与双 Ruleset。**收到“确认”后自动连续执行阶段 2–4！**
 
 ### 阶段 2：装配 Orca 工作树配置、本地封账单调收敛引擎与发版四维完备性预检引擎
 
@@ -4934,6 +4935,252 @@ EOF
     minor_ledger_run "print" "" "" "" ""
     ;;
 
+  post-merge-sync-check)
+    shift
+    python3 - "$REPO_ROOT" ${@+"$@"} <<'PY'
+import argparse, json, pathlib, re, subprocess, sys
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def git_run(cwd, *args, input_text=None):
+    r = subprocess.run(["git", *args], cwd=str(cwd), input=input_text, text=True, capture_output=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def valid_branch(cwd, bname):
+    if not bname or bname.startswith("-") or any(c.isspace() or ord(c) < 32 for c in bname):
+        return False
+    return git_run(cwd, "check-ref-format", "--branch", bname)[0] == 0
+
+
+def read_ref_oid(cwd, ref_name):
+    rc, out, err = git_run(cwd, "for-each-ref", "--format=%(refname)%09%(objectname)", ref_name)
+    if rc != 0:
+        return "error", err or f"for-each-ref rc={rc}"
+    if not out:
+        return "missing", ""
+    exact = []
+    for ln in out.splitlines():
+        if "\t" not in ln:
+            return "error", f"malformed ref output for {ref_name}"
+        rn, oid = ln.split("\t", 1)
+        if rn.strip() == ref_name:
+            exact.append(oid.strip())
+    if not exact:
+        return "missing", ""
+    if len(exact) != 1 or not HEX40_RE.match(exact[0]):
+        return "error", f"malformed ref output for {ref_name}"
+    return "ok", exact[0]
+
+
+def load_open_entries(cwd, stack_json_path):
+    if stack_json_path:
+        data = json.loads(pathlib.Path(stack_json_path).read_text("utf-8"))
+    else:
+        r = subprocess.run(["gh", "stack", "view", "--json"], cwd=str(cwd), text=True, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
+        data = json.loads(r.stdout)
+    entries = [
+        br for br in (data.get("branches") or [])
+        if isinstance(br, dict) and not br.get("isMerged")
+        and str((br.get("pr") if isinstance(br.get("pr"), dict) else {}).get("state", "")).upper() not in ("MERGED", "CLOSED")
+        and str(br.get("name") or "").strip() and not str(br.get("name") or "").strip().startswith("-")
+    ]
+    return data, entries
+
+
+def detect_trunk(cwd, remote):
+    rc, sym, _ = git_run(cwd, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    if rc == 0 and sym.startswith(f"{remote}/"):
+        return sym[len(remote) + 1:]
+    for cand in ("main", "master"):
+        if read_ref_oid(cwd, f"refs/remotes/{remote}/{cand}")[0] == "ok":
+            return cand
+    return "main"
+
+
+def main():
+    repo_root = pathlib.Path(sys.argv[1])
+    ap = argparse.ArgumentParser(prog="post-merge-sync-check")
+    ap.add_argument("--target", default=str(repo_root))
+    ap.add_argument("--remote", default="origin")
+    ap.add_argument("--trunk", default="")
+    ap.add_argument("--stack-json", default="")
+    ap.add_argument("--pre-merge-oids", action="append", default=[])
+    ap.add_argument("--pre-merge-baseline", default="")
+    ap.add_argument("--no-fetch", action="store_true")
+    ap.add_argument("--align-local", action="store_true")
+    ap.add_argument("--snapshot-baseline", default="")
+    args = ap.parse_args(sys.argv[2:])
+    cwd = pathlib.Path(args.target)
+    if not args.remote or args.remote.startswith("-"):
+        raise ValueError(f"Invalid git remote: {args.remote!r}")
+    if args.snapshot_baseline:
+        _, open_entries = load_open_entries(cwd, args.stack_json)
+        bnames = [str(br["name"]).strip() for br in open_entries]
+        for bn in bnames:
+            if not valid_branch(cwd, bn):
+                raise ValueError(f"Invalid stack branch name: {bn!r}")
+        snap = {}
+        if bnames:
+            rc, out, err = git_run(cwd, "ls-remote", "--heads", "--", args.remote, *[f"refs/heads/{bn}" for bn in bnames])
+            if rc != 0:
+                raise RuntimeError(f"git ls-remote failed for {args.remote}: {err or f'rc={rc}'}")
+            live = {}
+            for ln in out.splitlines():
+                parts = ln.split("\t", 1)
+                if len(parts) == 2 and HEX40_RE.match(parts[0].strip()) and parts[1].startswith("refs/heads/"):
+                    live[parts[1][len("refs/heads/"):]] = parts[0].strip()
+            missing = [bn for bn in bnames if bn not in live]
+            if missing:
+                raise RuntimeError(f"Live remote {args.remote} missing open stack branch(es): {', '.join(missing)}")
+            snap = {bn: live[bn] for bn in bnames}
+        txt = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+        if args.snapshot_baseline == "-":
+            sys.stdout.write(txt)
+        else:
+            p = pathlib.Path(args.snapshot_baseline)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(txt, encoding="utf-8")
+            print(json.dumps({"snapshot_path": args.snapshot_baseline, "branches": snap}, ensure_ascii=False, indent=2))
+        return
+    pre_oids = {}
+    if args.pre_merge_baseline:
+        raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
+        if not isinstance(raw_b, dict):
+            raise ValueError("--pre-merge-baseline must be a JSON object")
+        pre_oids.update({str(k): str(v) for k, v in raw_b.items()})
+    for item in args.pre_merge_oids:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(f"Invalid --pre-merge-oids entry: {part!r}")
+            bn, sha = part.split("=", 1)
+            pre_oids[bn.strip()] = sha.strip()
+    rc_st, st_out, st_err = git_run(cwd, "status", "--porcelain")
+    if rc_st != 0:
+        print(json.dumps({"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": st_err or f"git_status_rc_{rc_st}"}, ensure_ascii=False, indent=2))
+        return
+    if st_out:
+        print(json.dumps({"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}, ensure_ascii=False, indent=2))
+        return
+    if not args.no_fetch:
+        rc_f, _, f_err = git_run(cwd, "fetch", "--", args.remote)
+        if rc_f != 0:
+            print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
+            return
+    data, open_entries = load_open_entries(cwd, args.stack_json)
+    trunk_name = (args.trunk or str(data.get("trunk") or "") or detect_trunk(cwd, args.remote)).strip()
+    if not valid_branch(cwd, trunk_name):
+        raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
+    if not open_entries:
+        print(json.dumps({"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}, ensure_ascii=False, indent=2))
+        return
+    trunk_ref = f"refs/remotes/{args.remote}/{trunk_name}"
+    t_state, t_oid = read_ref_oid(cwd, trunk_ref)
+    if t_state == "error":
+        print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}, ensure_ascii=False, indent=2))
+        return
+    if t_state == "missing":
+        print(json.dumps({"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"missing_remote_trunk:{trunk_ref}"}, ensure_ascii=False, indent=2))
+        return
+    br_reports, prev_oid = [], t_oid
+    for idx, br in enumerate(open_entries):
+        bn = str(br["name"]).strip()
+        if not valid_branch(cwd, bn):
+            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"invalid_branch:{bn}"}, ensure_ascii=False, indent=2))
+            return
+        r_state, rem_oid = read_ref_oid(cwd, f"refs/remotes/{args.remote}/{bn}")
+        if r_state == "error":
+            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}, ensure_ascii=False, indent=2))
+            return
+        if br.get("needsRebase") is not False or r_state == "missing":
+            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
+            prev_oid = rem_oid if r_state == "ok" else ""
+            continue
+        if not prev_oid:
+            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
+            prev_oid = rem_oid
+            continue
+        rc_anc, _, anc_err = git_run(cwd, "merge-base", "--is-ancestor", prev_oid, rem_oid)
+        if rc_anc > 1 or rc_anc < 0:
+            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}, ensure_ascii=False, indent=2))
+            return
+        if rc_anc == 1:
+            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
+            prev_oid = rem_oid
+            continue
+        prev_oid = rem_oid
+        l_state, loc_oid = read_ref_oid(cwd, f"refs/heads/{bn}")
+        if l_state == "error":
+            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}, ensure_ascii=False, indent=2))
+            return
+        if l_state == "missing":
+            br_reports.append({"branch": bn, "status": "local_missing", "remote_oid": rem_oid})
+        elif loc_oid == rem_oid:
+            br_reports.append({"branch": bn, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
+        else:
+            rc_lt, loc_tree, lt_err = git_run(cwd, "rev-parse", "--verify", "--quiet", f"{loc_oid}^{{tree}}")
+            rc_rt, rem_tree, rt_err = git_run(cwd, "rev-parse", "--verify", "--quiet", f"{rem_oid}^{{tree}}")
+            if rc_lt != 0 or rc_rt != 0 or not HEX40_RE.match(loc_tree) or not HEX40_RE.match(rem_tree):
+                print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": lt_err or rt_err or "tree_read_failed"}, ensure_ascii=False, indent=2))
+                return
+            pre_oid = str(pre_oids.get(bn, "")).strip()
+            if not HEX40_RE.match(pre_oid):
+                br_reports.append({"branch": bn, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": rem_oid})
+            elif loc_oid != pre_oid:
+                br_reports.append({"branch": bn, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
+            elif loc_tree != rem_tree:
+                br_reports.append({"branch": bn, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
+            else:
+                br_reports.append({"branch": bn, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
+    if any(b["status"] == "needs_sync" for b in br_reports):
+        res = {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    elif any(b["status"] == "unverified_local" for b in br_reports):
+        res = {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    elif all(b["status"] == "already_aligned" for b in br_reports):
+        res = {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
+    else:
+        aligned = []
+        if args.align_local:
+            rc_st2, st_out2, st_err2 = git_run(cwd, "status", "--porcelain")
+            if rc_st2 != 0:
+                print(json.dumps({"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": st_err2 or f"git_status_recheck_rc_{rc_st2}"}, ensure_ascii=False, indent=2))
+                return
+            if st_out2:
+                print(json.dumps({"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}, ensure_ascii=False, indent=2))
+                return
+            tx = ["start"]
+            to_align = []
+            for b in br_reports:
+                if b["status"] == "safe_align_non_ff":
+                    tx.append(f"update refs/heads/{b['branch']} {b['remote_oid']} {b['local_oid']}")
+                    to_align.append(str(b["branch"]))
+                elif b["status"] == "local_missing":
+                    tx.append(f"create refs/heads/{b['branch']} {b['remote_oid']}")
+                    to_align.append(str(b["branch"]))
+            tx.extend(["prepare", "commit"])
+            rc_tx, _, tx_err = git_run(cwd, "update-ref", "--stdin", input_text="\n".join(tx) + "\n")
+            if rc_tx != 0:
+                print(json.dumps({"action": "abort_concurrent_update", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": tx_err or f"update_ref_rc_{rc_tx}"}, ensure_ascii=False, indent=2))
+                return
+            aligned = to_align
+        res = {"action": "align_local_skip_sync", "safe_to_skip_sync": True, "aligned_branches": aligned, "branches": br_reports}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+try:
+    main()
+except (OSError, ValueError, RuntimeError) as exc:
+    sys.stderr.write(f"[ERROR] {exc}\n")
+    sys.exit(1)
+PY
+    ;;
+
   reset)
     ensure_safe_state_dir "$STATE_DIR"
     ensure_safe_state_dir "$SPEC_STATE_ROOT"
@@ -4966,7 +5213,7 @@ EOF
     ;;
 
   *)
-    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [--decision \"<text>\" | --decision-file <path>] [spec.md] | status | minors | reset}"
+    echo "用法: scripts/local-peer-review.sh {plan <plan.md> | contract-spec <design.md> [ctx...] | contract-spec-r2 <design.md> | contract-spec-r3 <design.md> | contract-r1 [parent-branch] | r1 [parent-branch] | r2 | r3 | continue-sealed --human-approved [--decision \"<text>\" | --decision-file <path>] [spec.md] | status | minors | post-merge-sync-check [opts...] | reset}"
     exit 1
     ;;
 esac
@@ -16858,7 +17105,7 @@ esac
    - **① 分层前置审查与需求指北针封存（自主 `plan` 封账 vs 脊柱契约深审）**：常规单域需求先在 `<计划路径>` 固化用户需求指北针与可执行落地项，由 Agent 自主运行 `scripts/local-peer-review.sh plan <计划路径>` 交对端模型交叉评审（无需打扰人类审方案；获批后封存 `plan-state.json` 并在 `r1` 自动强制 Plan-to-Diff P1 对账，仅 `< 30 行` 小修可豁免）；**跨 Workspace 共享契约或 `docs/specs/<module>/design.md` 架构蓝图严禁跑微审，必须运行 `scripts/local-peer-review.sh contract-spec <蓝图路径>`（及 `contract-spec-r2`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章后方可编码**。
    - **② TDD、契约黄金单测与本地封账单调收敛（补测零请示铁律）**：先 `source .wt-meta/env.sh`；提审前自检双态分支单测、并发锁释放前计数断言，**凡属 `contract-spine` / `Wave 1` 或触碰共享 Schema/Migration/IPC 路径必须附带序列化往返与缺省兼容黄金单测并跑 `contract-r1`（`r1` 检测到契约路径亦会自动升档六维深审）**；**严禁跳过 `scripts/local-peer-review.sh` 手拉自由子 Agent 评审**；单层跑 `r1`，`>= 2` 层小栈（**硬上限 ≤ 5 层，推荐 1–3 层，严禁本地攒满 10+ 层再统一提交**）先 `gh stack init "$(git rev-parse --abbrev-ref HEAD)"` 再 `gh stack add` 对父分支跑 `r1 <父分支>`。遇退出码 `1` 必须静默补修推进；仅在 `exit 42`（含同类正则/安全启发式连续 2 轮触发 `ISOMORPHIC_STOP_LOSS` 架构止损）、破坏已发布公共契约或申诉被驳回时停机等人类在 Orca 用 Annotate AI Diff 裁决。
    - **③ 小步实时建单与绑定看板**：每完成 1 层（或 2–5 层紧耦合小栈）即刻提交并落袋——单层 `git push -u origin HEAD && gh pr create`；小栈 `gh stack submit --auto --open` 并填妥各层 `Declared File Bounds`（非栈底 PR 由 CI 自动跳过重型 Gate 5，无需手动切 Draft 阻塞 Babysitter）；随后调用 Orca CLI（Linux 为 `orca-ide`，macOS 为 `orca`）执行 `<orca_bin> worktree set --worktree active --pr <底PR纯数字号> --workspace-status in-review --json`。
-   - **④ 双挡位云端绿灯自动合入与 P0/P1 唯一阻断线**：高危变更（`contract-spine` / `Gate 4b` / 鉴权计费）挂 `contract-spine` 标签用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停绿灯交人类拍板；常规小栈用 `gh stack bottom` + `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 逐层滚入主干后再开下一波，单层 PR 盯绿后 `gh pr merge <PR号> --squash` 并标记卡片 `completed`。**【云端 Review 覆盖铁律（对 `ce-babysit-pr` / `ce-resolve-pr-feedback` 生效）】**：PR 落地门禁期间**仅 P0/P1 缺陷允许改代码并推送**；一切 P2/P3 / nitpick / 非阻断防御性建议严禁触发代码 commit/push 与重跑 CI，统一记入 Minor 台账（`.git/yh-workflow/minor-ledger.md` 或仓库 `[Ledger] Minor Review Backlog` Issue）、线程回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve；同类正则/启发式安全问题严禁第 3 轮叠补丁（切换闭式机制或声明 Defense-in-Depth 边界降级 P2 台账）。
+   - **④ 双挡位云端绿灯自动合入、P0/P1 唯一阻断线与合后防重推**：高危变更（`contract-spine` / `Gate 4b` / 鉴权计费）挂 `contract-spine` 标签用 `/ce-babysit-pr #<底PR> posture:stack-ready mode:pipeline` 停绿灯交人类拍板；常规小栈合并前快照实时远端 OID 基线，用 `gh stack bottom` + `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline` 逐层滚入，**每次 `gh stack merge` 完成后先跑 `scripts/local-peer-review.sh post-merge-sync-check` 核验服务端是否已完成等树级联更新（已同步且 `local_oid == pre_merge_oid` + `local_tree == remote_tree` 时通过原子引用事务仅本地对齐并禁跑 `gh stack sync` 重推打断 CI）**，单层 PR 盯绿后 `gh pr merge <PR号> --squash` 并标记卡片 `completed`。**【云端 Review 覆盖铁律（对 `ce-babysit-pr` / `ce-resolve-pr-feedback` 生效）】**：PR 落地门禁期间**仅 P0/P1 缺陷允许改代码并推送**；一切 P2/P3 / nitpick / 非阻断防御性建议严禁触发代码 commit/push 与重跑 CI，统一记入 Minor 台账（`.git/yh-workflow/minor-ledger.md` 或仓库 `[Ledger] Minor Review Backlog` Issue）、线程回复 `Deferred to minor backlog (non-blocking P2/P3)` 并直接 resolve；同类正则/启发式安全问题严禁第 3 轮叠补丁（切换闭式机制或声明 Defense-in-Depth 边界降级 P2 台账）。
 3. **封版硬化分支态自动闭环（等同于内置 `/ship-release` 技能）**：当 `HEAD` 位于 `release/v*` 分支或触发发版时，严格读取 `.agents/skills/ship-release/SKILL.md` 执行瞬态快照隔离、四维完备性实机「一图一测」、最多 3 轮带独立封账评审的自愈修复、自适应双路径打标回流与按分发策略协同发布（区分 Release 创建方与资产发布方）。
 
 ## 2. 项目业务上下文与已验证命令（由 Initializer 实测填入）
@@ -16897,8 +17144,8 @@ description: 在 Orca Workspace 中将业务需求按 Plan 前置微审、单层
 > **【补测试与确定性修复零请示铁律】**：在流水线推进期间，凡属**「补充/强化单测与回归断言、对齐已有开关/空值/并发门禁边界、修复编译/Lint/类型错误、拆层满足 Gate 4 行数预算」**，均属于无需人类决策的确定性工程义务——**绝对禁止暂停输出 A/B/1/2 选择题等待人类拍板，必须静默直接修完并继续推进下一栈层**！全流程仅允许在以下 3 种法定情形停机呼叫人类：① `local-peer-review.sh` 返回退出码 `42` 点亮 Orca 未读提醒需 Annotate AI Diff 裁决（严禁 Agent 擅自运行 `reset` 或 `continue-sealed --human-approved` 绕过熔断）；② 修复必须破坏已合入的 `contract-spine` 公共契约、外部 API 签名或生产 DB 表结构；③ 编码方认定评审意见违背明确业务需求、写入 `rebuttal.md` 申诉后仍被驳回（或远端 CI 遭遇不可自愈的外部阻塞）。
 
 1. **上下文加载与分层前置审查（单域 30s 微审 vs 脊柱契约 `contract-spec` 六维深审）**：
-   - 先读取根 `AGENTS.md`（及其中引用的 `docs/PROJECT_CONTEXT.md`）与 `docs/solutions/`；若当前仍在 `main`/`master` 主工作树，立即停止并提示用户在 Orca 中点击 `New Workspace`。
-   - 使用 Superpowers 评估体量与**默认 1-PR 做完即合波次**：优先规划为**独立单层 PR**（`<= 250` 行核心逻辑），每做完 1 个可独立编译测试的 PR 就立刻推云端合入主干再拉新主干做下一个；仅当存在不可拆分的强耦合依赖时才使用 **`2–3` 层紧耦合微栈（硬上限 ≤ 5 层）**，每层 150–250 行（上限 400 行且可独立绿灯合入；`tests/`、`*.test.*`、`*_test.*` 免计入 Gate 4）。**严禁把上万行大项目一次性本地攒出 10–45 层巨栈再统一提交**：必须拆成多个小波次，每完成 1 层或 2–3 层小栈立刻走完 `stack-land` 合入主干后再基于最新主干开下一波；若属特性开关隔离的全新独立 Crate/子域且已完成本地逐模块封账评审，按架构子域合并为里程碑 PR（挂 `allow-large-pr`）而非切出数十个串行重型 CI 碎片。**分层前置门禁**：若仅属单域常规功能/修复（不改跨模块共享接口、DB 表结构或 Tauri IPC 权限），在 `<plan.md>` 顶部固化用户需求指北针与可执行落地项并由 Agent 自主运行 `scripts/local-peer-review.sh plan <plan.md>` 交对端模型交叉评审（无需打扰人类审方案；获批后封存 `plan-state.json` 并在 `r1` 自动执行 Plan-to-Diff P1 对账，仅 `< 30` 行明确小修可豁免）；**若涉及跨 Worktree 公共契约、`Wave 0` 模块架构蓝图（`docs/specs/<module>/design.md`）或共享 Schema 设计，严禁使用 `plan` 微审，必须运行 `scripts/local-peer-review.sh contract-spec <design.md>`（需修订时跑 `contract-spec-r2` / `contract-spec-r3`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章**！
+   - 先读取根 `AGENTS.md`（及其中引用的 `docs/PROJECT_CONTEXT.md`）与 `docs/solutions/`；若当前仍在 `main`/`master` 主工作树，立即停止并提示用户在 Orca 中点击 `New Workspace`。**复用已合入旧 Workspace 继续修 Bug 时**：严禁继续在已 squash 合入 `main` 的旧分支名上续写（会触发历史分叉、旧 `plan-state.json` 对账串台与 `sticky.env` 粘滞），必须先执行 `gh stack unstack --local 2>/dev/null || true && git fetch origin && git checkout -b fix/<bug-slug> origin/<主干>` 切出干净新分支后再进入编码。
+   - 使用 Superpowers 评估体量与**默认 1-PR 做完即合波次**：优先规划为**独立单层 PR**（`<= 250` 行核心逻辑），每做完 1 个可独立编译测试的 PR 就立刻推云端合入主干再拉新主干做下一个；仅当存在不可拆分的强耦合依赖时才使用 **`2–3` 层紧耦合微栈（硬上限 ≤ 5 层）**，每层 150–250 行（上限 400 行且可独立绿灯合入；`tests/`、`*.test.*`、`*_test.*` 免计入 Gate 4）。**契约瘦身先入干**：避免把多层 `contract-spine` 与大段业务实现混叠在同一条 4–5 层长栈中；先单提 1 个薄契约 PR（50–150 行，并在 `.contract-paths` 登记共享契约目录避免先跑 `light` 再重跑 `heavy`）经人类确认入干，再以 1-PR 即做即合或 2–3 层非契约微栈交付业务层。**严禁把上万行大项目一次性本地攒出 10–45 层巨栈再统一提交**：必须拆成多个小波次，每完成 1 层或 2–3 层小栈立刻走完 `stack-land` 合入主干后再基于最新主干开下一波；若属特性开关隔离的全新独立 Crate/子域且已完成本地逐模块封账评审，按架构子域合并为里程碑 PR（挂 `allow-large-pr`）而非切出数十个串行重型 CI 碎片。**分层前置门禁**：若仅属单域常规功能/修复（不改跨模块共享接口、DB 表结构或 Tauri IPC 权限），在 `<plan.md>` 顶部固化用户需求指北针与可执行落地项并由 Agent 自主运行 `scripts/local-peer-review.sh plan <plan.md>` 交对端模型交叉评审（无需打扰人类审方案；获批后封存 `plan-state.json` 并在 `r1` 自动执行 Plan-to-Diff P1 对账，仅 `< 30` 行明确小修可豁免）；**若涉及跨 Worktree 公共契约、`Wave 0` 模块架构蓝图（`docs/specs/<module>/design.md`）或共享 Schema 设计，严禁使用 `plan` 微审，必须运行 `scripts/local-peer-review.sh contract-spec <design.md>`（需修订时跑 `contract-spec-r2` / `contract-spec-r3`）挂载存量上下文完成六维深审并拿到 `SPEC_APPROVED` 印章**！
 2. **红绿 TDD、提审前 4 项左移测试自检与本地封账单调收敛（自动更新 Orca 卡片）**：
    - 加载 `source .wt-meta/env.sh`（若存在），记录当前分支 `BASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"`。
    - **提审前 4 项左移单测硬自检**（从源头消灭漏补测试与空壳契约漏审）：① **双态覆盖**：新增/修改布尔开关、枚举或 `Option`/`null` 参数时，单测必须同时覆盖开启与关闭（非空与 `null`）正反双路径；② **并发确定性计数断言**：锁、原子忙碌槽与去重轮询必须在释放阻塞点**之前**断言精确调用计数，严禁靠 `sleep` 猜时序；③ **契约线级黄金单测（严禁纯接口/Stub 零测试裸提）**：凡定义或修改跨模块/跨进程 DTO、IPC 命令、Proto/OpenAPI Schema、契约强类型（Newtype）或 DB Migration，**必须同单编写序列化往返黄金快照单测、旧版缺省字段反序列化兼容单测及强类型不变量单测**，并显式运行 `scripts/local-peer-review.sh contract-r1`（触碰共享契约路径时普通 `r1` 亦会自动升档六维契约深审）；④ **评审修复连坐补测**：修复 `r1`/`r2` 指出的任何逻辑或契约边界项时，**必须同 commit 绑定对应的回归/契约测试**。
@@ -16913,9 +17160,9 @@ description: 在 Orca Workspace 中将业务需求按 Plan 前置微审、单层
    - **云端评审边界覆盖**：调用 `/ce-babysit-pr` 处理远端评论时严格遵循根 `AGENTS.md` / `REVIEW.md` 的落地门禁——**仅 P0/P1 允许在本地收敛修复后单次 push**；P2/P3 / nitpick 一律登记 Minor 台账（`.git/yh-workflow/minor-ledger.md` 或仓库 `[Ledger] Minor Review Backlog` Issue）并在 PR 线程回复 `Deferred to minor backlog (non-blocking P2/P3)` 后 resolve，严禁为此触发代码 push 与重跑 CI；同类正则/启发式规则严禁超过 2 轮修补。
    - 若属 `contract-spine` 公共契约（含一切命中 CI `Gate 4b` 的 `migrations/`、`schema.prisma`、`proto/`、`openapi*`、`contracts/`、Tauri `capabilities/` 及 `.contract-paths` 变更）、破坏性 DB 迁移或核心鉴权计费修改：**必须先通过 `gh pr edit --add-label "contract-spine"` 挂载契约标签**，再调用 `/ce-babysit-pr #<底PR号> posture:stack-ready mode:pipeline` 盯修至 CI 绿灯稳态后**立即停驻交人类终审拍板（单层契约 PR 亦严禁自动执行 `gh pr merge`）**。
    - 若属常规功能/修复：
-     - **多层堆叠模式**：先运行 `gh stack bottom` 切回栈底分支并通过 `gh stack view --json` 读取栈编号与栈底 PR 纯数字号 `<栈底PR纯数字号>`，再调用 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`，自动盯栈底 CI 绿灯 → 执行显式指定栈底目标且不带 `#` 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（注意：Bash 中裸 `#123` 会被截断为注释导致无参合入整栈；若 `<栈底PR纯数字号>` 恰好与某 `stack` 编号相同，改用 `gh pr merge <栈底PR纯数字号> --squash` 规避 `gh-stack` 优先按栈编号解析的歧义）→ `gh stack sync --prune` 级联 Rebase 上层并重推 → 逐层循环直至整栈 `MERGED` 入主干。
+     - **多层堆叠模式**：先运行 `gh stack bottom` 切回栈底分支并通过 `gh stack view --json` 读取栈编号与栈底 PR 纯数字号 `<栈底PR纯数字号>`，同时通过实时远端查询快照合并前 OID 基线（`scripts/local-peer-review.sh post-merge-sync-check --snapshot-baseline .wt-meta/pre-merge-oids.json`），再调用 `/ce-babysit-pr #<栈底PR号> posture:stack-land mode:pipeline`，自动盯栈底 CI 绿灯 → 执行显式指定栈底目标且不带 `#` 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（注意：Bash 中裸 `#123` 会被截断为注释导致无参合入整栈；若 `<栈底PR纯数字号>` 恰好与某 `stack` 编号相同，改用 `gh pr merge <栈底PR纯数字号> --squash` 规避 `gh-stack` 优先按栈编号解析的歧义）→ **合后防重推核验（云端覆盖铁律）**：先执行 `scripts/local-peer-review.sh post-merge-sync-check --pre-merge-baseline .wt-meta/pre-merge-oids.json --align-local` 核查服务端是否已自动级联更新上层（需同时满足工作区干净、`needsRebase == false`、远端祖先链成立、`local_oid == pre_merge_oid` 且 `local_tree == remote_tree`）；若返回 `align_local_skip_sync` 或 `skip_sync_already_aligned`，已通过原子 CAS 引用事务安全对齐非快进本地分支并**跳过 `gh stack sync`**（绝不二次改写 SHA 重推打断远端刚启动的 CI），仅在 `run_stack_sync` 时执行 `gh stack sync`，无法证明本地无未推送改动（`abort_unverified_local`/`abort_dirty`/`abort_concurrent_update`/`abort_ref_read_error`）时严禁覆写本地分支 → 逐层循环直至整栈 `MERGED` 入主干。
      - **单层模式**：调用 `/ce-babysit-pr #<PR号> mode:pipeline` 盯修至 CI `governance-and-verify` 绿灯稳态后，执行 `gh pr merge <PR号> --squash` 合入主干（远端分支由仓库 `delete_branch_on_merge` 自动清理；外部 Worktree 内勿传 `--delete-branch` 以免触发本地切回主干冲突）。
-5. **收尾归档（严禁合入后再写文件另开 PR）**：合入完成后（多层栈先跑 `gh stack sync --prune`），保持工作区干净，调用 `<orca_bin> worktree set --worktree active --workspace-status completed --comment "已自动绿灯合入主干" --unread --json`，并输出已合入 PR 列表（及已随车归档的 `docs/solutions/` 路径，若有）。
+5. **收尾归档（严禁合入后再写文件另开 PR）**：全部层合入完成后（多层栈仅在末层落袋后跑一次 `gh stack sync --prune` 清理已合入本地分支），保持工作区干净，调用 `<orca_bin> worktree set --worktree active --workspace-status completed --comment "已自动绿灯合入主干" --unread --json`，并输出已合入 PR 列表（及已随车归档的 `docs/solutions/` 路径，若有）。
 ~~~~
 
 #### 3.3 生成仓库内置全自动发版与实机「一图一测」技能 `/ship-release`
@@ -17035,13 +17282,14 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 # 01 · Orca 舰队常规并行功能与分级 Bug 修复 SOP
 
 ## 一、 常规多 Workspace 并行 Feature（契约先行 + 一句话自动合入）
-1. **Step 0 脊柱契约先行（强制六维深审 + 契约黄金单测）**：多 Orca Workspace 并行开发同一特性的不同切面时，先独立提交 50–150 行 `contract-spine` PR（冻结共享接口/强类型不变量/DB 表结构 + 默认关闭的 Feature Flag + **序列化往返与缺省兼容黄金单测**），本地跑通 `scripts/local-peer-review.sh contract-r1` 六维契约深审，挂载 `--label "contract-spine"` 并走 `posture:stack-ready` 由人类终审确认后先合入主干（严禁混入普通 `feat` 栈静默合入）。
+1. **Step 0 脊柱契约先行（薄契约先入干 + 六维深审 + 契约黄金单测）**：多 Orca Workspace 并行开发同一特性的不同切面时，先独立提交 1 个薄 `contract-spine` PR（50–150 行，冻结共享接口/强类型不变量/DB 表结构 + 默认关闭的 Feature Flag + **序列化往返与缺省兼容黄金单测**，并在 `.contract-paths` 登记共享契约目录），本地跑通 `scripts/local-peer-review.sh contract-r1` 六维契约深审，挂载 `--label "contract-spine"` 并走 `posture:stack-ready` 由人类终审确认后先合入主干（严禁把多层契约与大段业务实现混叠进同一条 4–5 层长栈或普通 `feat` 栈静默合入）。
 2. **Step 1 Orca 新建 Workspace 与一句话启动**：点击 `New Workspace` 创建本地或远程 SSH 工作树，直接输入业务需求（或 `/ship-stack <需求>`），自动跑完 `local-peer-review.sh plan` 微审、双态单测自检 TDD 与 `r1/r2(/r3)` 零请示本地封账收敛。
 3. **Step 2 小步实时推云端绿灯自动合入（单栈 ≤ 5 层，严禁攒巨栈）**：单层需求直接 `gh pr create` + `/ce-babysit-pr #<PR号> mode:pipeline` 盯绿后 `gh pr merge --squash` 立即入主干；紧耦合多层需求（`2–5` 层，推荐 `2–3` 层）每写完一小批即刻 `gh stack submit --auto --open` + `gh stack bottom` + `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline` 落袋后再基于新主干开下一批，在 Orca 归档 Workspace。落地门禁期间 P2/P3 一律记台账不推新 commit。
 
-## 二、 Bug Fix 三级分流（Red-Test First）
+## 二、 Bug Fix 原 Workspace 续修规范与三级分流（Red-Test First）
 1. **四步铁律**（Superpowers `systematic-debugging`）：定位根因 → 先写红灯复现单测 → 最小修复变绿 → 零顺手重构。
-2. **三级通道**：P0 紧急止血（`< 30 行`，声明 `quick fix, skip brainstorming`，经验沉淀直接封账前跑 `/ce-compound mode:headless` 配防污守卫同车带入 `docs/solutions/` 或并入紧随其后的加固 PR，严禁合入后为改 `AGENTS.md` 单开文档 PR）；常规缺陷（`< 100 行`，免写 Plan 直接红灯复现 + `local-peer-review.sh r1` + 单 PR 自动合入）；跨模块缺陷（拆为人工确认契约补丁 PR + 自动合入业务修复 PR）。
+2. **已合入旧 Workspace 原地续修规范**：若前序 PR / Stack 已全部 `--squash` 合入主干后发现新 Bug 且想复用原 Workspace 目录（免重建缓存），**严禁继续在已合入的旧分支名上续写**（会触发 squash 分叉、旧 `plan-state.json` 对账串台与 `sticky.env` 粘滞），必须先执行 `gh stack unstack --local 2>/dev/null || true && git fetch origin && git checkout -b fix/<bug-slug> origin/<主干>` 切出干净新分支，再按常规单 PR 或微栈流程推进。
+3. **三级通道**：P0 紧急止血（`< 30 行`，声明 `quick fix, skip brainstorming`，经验沉淀直接封账前跑 `/ce-compound mode:headless` 配防污守卫同车带入 `docs/solutions/` 或并入紧随其后的加固 PR，严禁合入后为改 `AGENTS.md` 单开文档 PR）；常规缺陷（`< 100 行`，免写 Plan 直接红灯复现 + `local-peer-review.sh r1` + 单 PR 自动合入）；跨模块缺陷（拆为人工确认契约补丁 PR + 自动合入业务修复 PR）。
 ~~~~
 
 2. **`docs/agent-playbooks/02-large-module-waves.md`**：
@@ -17088,7 +17336,7 @@ description: 在 Orca 瞬态 release/vX.Y.Z Workspace 中锚定 FREEZE_SHA，全
 1. **Gate 0 · 分层前置审查与需求指北针封存（单域自主 `plan` 封账 vs 跨模块 `contract-spec` 六维深审）**：常规单域任务先在 `<plan.md>` 写明用户需求指北针与可执行落地项，由 Agent 自主运行 `scripts/local-peer-review.sh plan <plan.md>` 交对端模型交叉评审（无需打扰人类审方案），获批后原子封存至 `plan-state.json` 并在后续 `r1` 自动挂载执行 Plan-to-Diff P1 强制对账（`>= 30` 行非锁文件变更禁止无计划或借 `reset` 绕过）；跨 Workspace 架构蓝图（`docs/specs/<module>/design.md`）强制跑 `scripts/local-peer-review.sh contract-spec <design.md>` 拿 `SPEC_APPROVED` 印章。
 2. **默认 1-PR 做完即合优先 + 微栈滚动排水**：能独立编译测试的增量默认按 **单 PR 做完即推即合**（`/ce-babysit-pr #<PR> mode:pipeline` 盯绿即 `gh pr merge <PR> --squash`），再拉最新主干开下一个 PR；仅不可拆分的强耦合依赖采用 `2–3` 层微栈（硬上限 `<= 5` 层）走 `posture:stack-land` 滚入。
 2. **Gate 1 · 本地无状态封账单调收敛（常规 5 条 vs 脊柱契约六维深审 8 条，自动同步 Orca 卡片）**：常规层跑 `local-peer-review.sh r1 <父分支>`，脊柱契约层跑 `contract-r1`（或触碰契约路径自动升档并强验序列化黄金单测），需修复则独立 commit（同提交绑定回归单测）后跑 `r2`；若账单单调收敛剩局部边界或单测尾项，自动静默进入封账态 `r3` 免重置收口（不误亮未读圆点，补单测与确定性修复全程零请示；CLI 限流退出码 `3` 免扣轮次）；仅在发散死锁、纯申诉驳回、契约冲突或 `r3` 满轮未过返回码 `42` 时，Orca 侧边栏点亮未读圆点，人类直接在 Orca Diff 界面用 **Annotate AI Diff** 一句话拍板（授权续修用 `continue-sealed --human-approved`，严禁 Agent 擅自调用或 `reset`）。
-3. **Gate 2 · 云端 `Gate 4b` 契约防夹带与双挡位自动排水**：严禁在 Orca `Automations` 重复开启每次 Push 的云端全量审单；契约变更由 CI `Gate 4b` 强验 `contract-spine` 标签并以 `posture:stack-ready` 停绿灯交人类拍板；常规业务变更自动排水：`>= 2` 层受管栈通过 `gh stack submit --auto --open` + `gh stack bottom` + `gh stack view --json` 核实编号后启动 `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline`，每层栈底绿灯后执行显式指定目标且**不带 `#`** 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（严禁无参调用或带 `#` 导致误合整栈；若与栈编号重号则用 `gh pr merge <栈底PR纯数字号> --squash`）+ `gh stack sync --prune` 逐层滚入 `main`；单层独立 PR 由 `/ce-babysit-pr #<PR> mode:pipeline` 盯绿后执行 `gh pr merge <PR纯数字号> --squash`。
+3. **Gate 2 · 云端 `Gate 4b` 契约防夹带与双挡位自动排水**：严禁在 Orca `Automations` 重复开启每次 Push 的云端全量审单；契约变更由 CI `Gate 4b` 强验 `contract-spine` 标签并以 `posture:stack-ready` 停绿灯交人类拍板；常规业务变更自动排水：`>= 2` 层受管栈通过 `gh stack submit --auto --open` + `gh stack bottom` + `gh stack view --json` 核实编号并快照合并前实时远端 OID（`scripts/local-peer-review.sh post-merge-sync-check --snapshot-baseline .wt-meta/pre-merge-oids.json`）后启动 `/ce-babysit-pr #<栈底PR> posture:stack-land mode:pipeline`，每层栈底绿灯后执行显式指定目标且**不带 `#`** 的 `gh stack merge <栈底PR纯数字号> --yes --squash`（严禁无参调用或带 `#` 导致误合整栈；若与栈编号重号则用 `gh pr merge <栈底PR纯数字号> --squash`）；**合后先跑 `scripts/local-peer-review.sh post-merge-sync-check --pre-merge-baseline .wt-meta/pre-merge-oids.json --align-local`**：若服务端已自动级联更新上层（`needsRebase == false`、`local_oid == pre_merge_oid` 且 `local_tree == remote_tree`），通过原子 CAS 引用事务安全对齐非快进本地分支并**跳过 `gh stack sync`**（避免改写 SHA 重推打断刚启动的 CI），仅在 `run_stack_sync` 时执行 `gh stack sync`，逐层滚入 `main` 且末层落袋后再跑一次 `gh stack sync --prune`；单层独立 PR 由 `/ce-babysit-pr #<PR> mode:pipeline` 盯绿后执行 `gh pr merge <PR纯数字号> --squash`。
 4. **Gate 3 · 防雪崩急停**：遇 CI 门禁红灯无法自愈或并行冲突时服务端物理拒止合入，挂起 `escalate:human` 标签通知人类。
 
 ## 二、 堆叠 PR 的三级 CI 分层与防雪崩规范（并非每层都要跑全量重型 CI）
@@ -18424,6 +18672,13 @@ jobs:
           echo "<Initializer Agent 替换为阶段 1 实测通过的全量构建与测试脚本（Heavy CI）>"
 ```
 
+#### 4.2c 方案 A 可选步骤：仅在阶段 1 获人类明确批准时改造存量项目 CI 与落盘 `.contract-paths`
+
+仅当人类在阶段 1《确认单》中**显式批准**存量 CI 改造建议（否则严禁修改任何既有 `.github/workflows/*.yml`，保持其字节原封不动）：
+1. 按 `docs/agent-playbooks/04-pr-governance-and-rework.md` 三原则改造获批的存量工作流（如 `.github/workflows/ci.yml`）：① `on.pull_request.types` 仅保留 `[opened, synchronize, reopened, ready_for_review]`；② 为重型测试 job 增加完整栈底非 Draft 门控（`if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft)`）、前后端路径分流并与 `agent-pr-verify.yml` 去重；③ 开启主干并发取消（`cancel-in-progress: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/') }}`）；若原发版文档覆盖条件仅匹配 `v<VERSION>`，同期拓宽为兼容 `release/v<VERSION>`。
+2. **保留既有必过检查名称**：不得擅自改名已被分支保护或 Ruleset 引用的 Required Status Check job 名称；修改后对每个改动的工作流执行 YAML 语法校验（`python3` / `ruby` YAML 解析及可选 `actionlint`）。
+3. 将获批修改的精确工作流路径通过环境变量 `APPROVED_LEGACY_CI_FILES`（如 `APPROVED_LEGACY_CI_FILES=".github/workflows/ci.yml"`）传入下方阶段 4.3 脚本随同单提交（未获批准的存量工作流严禁列入）；若人类同时批准创建 `.contract-paths`，写入确认后的共享契约目录前缀。
+
 #### 4.3 由 Initializer Agent 直接在终端自动执行标签初始化、精确暂存、验绿合入与分支/Tag 双 Ruleset 锁仓
 
 **Initializer Agent 必须亲自调用 Bash 工具依次跑完以下自动化交付脚本**（仅当 `governance-and-verify` 与 `tiered-verify` 双门禁均在当前 `HEAD` 真实跑绿时才允许合入主干）：
@@ -18465,6 +18720,20 @@ for _opt_p in docs/PROJECT_CONTEXT.md .contract-paths; do
     git add -- "$_opt_p"
   fi
 done
+# 仅暂存阶段 1 按方案 A 获人类明确批准改造的存量 CI 工作流（未传 APPROVED_LEGACY_CI_FILES 时绝不暂存任何存量 ci.yml）
+if [[ -n "${APPROVED_LEGACY_CI_FILES:-}" ]]; then
+  while IFS= read -r _ci_p; do
+    [[ -z "$_ci_p" ]] && continue
+    _ci_p="${_ci_p#./}"
+    _ci_p="${_ci_p#/}"
+    if [[ "$_ci_p" == .github/workflows/*.yml || "$_ci_p" == .github/workflows/*.yaml ]] && [[ "$_ci_p" != *..* ]] && [[ -f "$_ci_p" && ! -L "$_ci_p" ]]; then
+      git add -- "$_ci_p"
+    else
+      echo "ERROR: APPROVED_LEGACY_CI_FILES 包含非法或不存在的工作流路径: ${_ci_p}" >&2
+      exit 1
+    fi
+  done <<< "$(printf '%s\n' "$APPROVED_LEGACY_CI_FILES" | tr ',:' '\n\n')"
+fi
 
 HARNESS_BRANCH="$(git symbolic-ref --quiet --short HEAD)"
 if [[ "$HARNESS_BRANCH" == "main" ]] || [[ "$HARNESS_BRANCH" == "master" ]]; then
