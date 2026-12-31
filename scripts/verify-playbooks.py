@@ -668,8 +668,8 @@ def verify_plugin_and_skills() -> None:
 
     check(root_pj["name"] == "yh-project-workflow" == claude_pj["name"], "Plugin name mismatch across manifests")
     check(
-        root_pj["version"] == claude_pj["version"] == mp_j["version"] == "3.4.1",
-        f"Expected plugin version 3.4.1 across manifests, got {root_pj['version']} / {claude_pj['version']} / {mp_j['version']}",
+        root_pj["version"] == claude_pj["version"] == mp_j["version"] == "3.4.2",
+        f"Expected plugin version 3.4.2 across manifests, got {root_pj['version']} / {claude_pj['version']} / {mp_j['version']}",
     )
     check("version" not in mp_j["plugins"][0], "marketplace.json plugins[0] must omit duplicate version when plugin.json defines version")
     check(root_pj.get("logo") == "assets/icon.png" and claude_pj.get("icon") == "assets/icon.png", "Icon path mismatch in manifests")
@@ -678,8 +678,13 @@ def verify_plugin_and_skills() -> None:
     check(changelog.is_file(), "Missing root CHANGELOG.md")
     cl_txt = changelog.read_text(encoding="utf-8")
     check(
-        "## [3.4.1]" in cl_txt and "## [3.4.0]" in cl_txt and "## [3.3.0]" in cl_txt and "v3.4" in cl_txt and "v2.4" in cl_txt,
-        "CHANGELOG.md missing [3.4.1] / [3.4.0] / [3.3.0] release sections or Playbook v3.4/v2.4 mapping",
+        "## [3.4.2]" in cl_txt
+        and "## [3.4.1]" in cl_txt
+        and "## [3.4.0]" in cl_txt
+        and "## [3.3.0]" in cl_txt
+        and "v3.4" in cl_txt
+        and "v2.4" in cl_txt,
+        "CHANGELOG.md missing [3.4.2] / [3.4.1] / [3.4.0] / [3.3.0] release sections or Playbook v3.4/v2.4 mapping",
     )
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     check(
@@ -853,7 +858,7 @@ def verify_plugin_and_skills() -> None:
         check(agy_data.get("components", {}).get("skills") == 3, f"agy expected 3 skills, got {agy_data}")
         check(agy_data.get("findings") == [], f"agy plugin validate reported findings: {agy_data.get('findings')}")
 
-    print("[OK] Multi-client plugin manifests (v3.4.1), standalone skill bundle & SKILL.md quality checks passed")
+    print("[OK] Multi-client plugin manifests (v3.4.2), standalone skill bundle & SKILL.md quality checks passed")
 
 
 def write_mock_cli(bin_dir: pathlib.Path, cli_name: str, log_file: pathlib.Path) -> None:

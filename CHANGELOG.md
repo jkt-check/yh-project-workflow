@@ -2,6 +2,26 @@
 
 本文件记录 `yh-project-workflow` 套件（含跨客户端 `skills/`、`scripts/yh-wf.py` 确定性编译器以及 `Pure-CLI` / `Orca Fleet` 双同构自举母版）的所有重要变更。版本号遵循 [Semantic Versioning 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [3.4.2] - 2026-12-31
+
+对应母版版本：`MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` **`v3.4`** / `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` **`v2.4`**（100% 向后兼容 `v3.4.1`，支持一键无损热升级）。
+
+### Added
+
+- **存量 CI 深度体检与 Option A 显式授权同单代改（PR #10）**：
+  - 升级 `scripts/yh-wf.py` `audit_legacy_ci_workflows`（PyYAML 与 Ruby YAML AST 双后端同构实现），内置闭式栈底非 Draft 门控白名单与闭式主干 `cancel-in-progress` 白名单，精准检出存量 `ci.yml` 的五类高频隐患：缺少完整栈底/非 Draft 门控、监听元数据事件（`edited` / `labeled` / `unlabeled`）、主干分支缺少或禁用并发取消、`self-hosted` Runner 争抢风险、以及与 `agent-pr-verify.yml` 的测试双跑重叠，并输出可执行的整改建议。
+  - 新增 `detect_contract_path_candidates`（`inspect` 上报 `suggested_contract_paths`），主动识别架构契约核心路径并建议写入 `.contract-paths`，减少 `contract-spine` PR 先跑 `light` 后再重跑 `heavy` 的等待开销。
+  - 贯穿 `skills/yh-workflow-bootstrap/SKILL.md` 与两份同构母版 Stage 1 体检确认单及 Stage 4.2c / 4.3 流程：默认严禁静默改写存量 `ci.yml`，在用户明确勾选 Option A 授权后通过 `APPROVED_LEGACY_CI_FILES` 精确暂存并随同单治理 PR 一并落地。
+- **闭式合后栈同步守卫 `post-merge-sync-check`（PR #10）**：
+  - 在 `scripts/local-peer-review.sh` 与独立 `scripts/yh-wf.py` 中同步新增 `post-merge-sync-check` 子命令：在 `gh stack merge` 前实时通过 `git ls-remote` 采集远端 OID 基线，合后闭式核验工作区干净、`needsRebase == false`、精确 `refname` 匹配（`for-each-ref`）、`merge-base --is-ancestor` 退出码三态分离（`0`/`1`/`>1`）、`local_oid == pre_merge_oid` 与不可变 OID `local_tree == remote_tree`。
+  - 满足全部等价条件时通过原子 CAS `git update-ref --stdin` 安全对齐非 FF 本地引用（零 `reset --hard`，彻底避免冗余 `gh stack sync` 强推取消刚启动的 GitHub CI）；遇到并发修改、缺失基线或读取异常立即 Fail-Closed 拦截。
+
+### Changed
+
+- **合后复用同 Worktree 排障 SOP 与薄 `contract-spine` 分层规范（PR #10）**：
+  - 在 `skills/ship-stack/SKILL.md`、`docs/agent-playbooks/01-daily-feature-and-bugfix.md`、`docs/agent-playbooks/04-pr-governance-and-rework.md` 及两份母版中补充合后同 Worktree 切分支安全步骤（`gh stack unstack --local && git fetch origin && git checkout -b fix/<slug> origin/<trunk>`），并强化先合 1 个薄 `contract-spine` PR 再展开大实现的微栈实践。
+- 同步更新全套内置离线包与回归测试（`tests/test_tiered_ci.py` 增补双后端存量 CI 审计、真实 Git CAS / 双克隆 / 前缀引用 / Option A 新装与热升级回归用例）。
+
 ## [3.4.1] - 2026-12-30
 
 对应母版版本：`MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` **`v3.4`** / `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` **`v2.4`**（100% 向后兼容 `v3.4.0`，支持一键无损热升级）。
