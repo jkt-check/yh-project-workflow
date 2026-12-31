@@ -4679,15 +4679,23 @@ def valid_branch(cwd, bname):
 
 
 def read_ref_oid(cwd, ref_name):
-    rc, out, err = git_run(cwd, "for-each-ref", "--format=%(objectname)", ref_name)
+    rc, out, err = git_run(cwd, "for-each-ref", "--format=%(refname)%09%(objectname)", ref_name)
     if rc != 0:
         return "error", err or f"for-each-ref rc={rc}"
     if not out:
         return "missing", ""
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    if len(lines) != 1 or not HEX40_RE.match(lines[0]):
+    exact = []
+    for ln in out.splitlines():
+        if "\t" not in ln:
+            return "error", f"malformed ref output for {ref_name}"
+        rn, oid = ln.split("\t", 1)
+        if rn.strip() == ref_name:
+            exact.append(oid.strip())
+    if not exact:
+        return "missing", ""
+    if len(exact) != 1 or not HEX40_RE.match(exact[0]):
         return "error", f"malformed ref output for {ref_name}"
-    return "ok", lines[0]
+    return "ok", exact[0]
 
 
 def load_open_entries(cwd, stack_json_path):
@@ -4818,7 +4826,15 @@ def main():
             br_reports.append({"branch": bn, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
             prev_oid = rem_oid if r_state == "ok" else ""
             continue
-        if not prev_oid or git_run(cwd, "merge-base", "--is-ancestor", prev_oid, rem_oid)[0] != 0:
+        if not prev_oid:
+            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
+            prev_oid = rem_oid
+            continue
+        rc_anc, _, anc_err = git_run(cwd, "merge-base", "--is-ancestor", prev_oid, rem_oid)
+        if rc_anc > 1 or rc_anc < 0:
+            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}, ensure_ascii=False, indent=2))
+            return
+        if rc_anc == 1:
             br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
             prev_oid = rem_oid
             continue

@@ -5833,6 +5833,71 @@ def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
     return fams
 
 
+_GUARD_NON_PR_ATOMS = frozenset({"github.event_name != 'pull_request'"})
+_GUARD_BASE_ATOMS = frozenset({
+    "github.base_ref == github.event.repository.default_branch",
+    "github.base_ref == 'main'",
+    "github.base_ref == 'master'",
+    "github.event.pull_request.base.ref == github.event.repository.default_branch",
+    "github.event.pull_request.base.ref == 'main'",
+    "github.event.pull_request.base.ref == 'master'",
+})
+_GUARD_NON_DRAFT_ATOMS = frozenset({
+    "!github.event.pull_request.draft",
+    "github.event.pull_request.draft == false",
+    "github.event.pull_request.draft != true",
+})
+_GUARD_PR_BOTTOM_CONJUNCTIONS = frozenset(
+    {f"{b} && {d}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
+    | {f"{d} && {b}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
+)
+
+
+def _split_top_level_or(expr: str) -> List[str]:
+    parts, buf, depth, i, n = [], [], 0, 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and expr[i:i + 4] == " || ":
+            parts.append("".join(buf).strip())
+            buf = []
+            i += 4
+        else:
+            buf.append(ch)
+            i += 1
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
+    s = re.sub(r"\s+", " ", raw_if.strip().lower())
+    if not s:
+        return False
+    m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s)
+    if m_expr:
+        s = m_expr.group(1)
+    norm = _strip_outer_parens(s.replace('"', "'"))
+    norm = re.sub(r"!\s+(?=github\.)", "!", norm)
+    norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
+    norm = _strip_outer_parens(re.sub(r"\s+", " ", norm).strip())
+    if norm in _GUARD_PR_BOTTOM_CONJUNCTIONS:
+        return True
+    branches = [_strip_outer_parens(p) for p in _split_top_level_or(norm)]
+    if len(branches) == 2:
+        a, b = branches[0], branches[1]
+        return (a in _GUARD_NON_PR_ATOMS and b in _GUARD_PR_BOTTOM_CONJUNCTIONS) or (
+            b in _GUARD_NON_PR_ATOMS and a in _GUARD_PR_BOTTOM_CONJUNCTIONS
+        )
+    return False
+
+
 def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
@@ -5848,9 +5913,7 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
         if not isinstance(jv, dict):
             continue
         j_if = str(jv.get("if") or "")
-        has_base = bool(re.search(r"\bgithub\.(?:base_ref|event\.pull_request\.base\.ref)\s*==\s*(?:github\.event\.repository\.default_branch|['\"](?:main|master)['\"])", j_if))
-        has_non_draft = bool(re.search(r"(?:!\s*github\.event\.pull_request\.draft\b|github\.event\.pull_request\.draft\s*==\s*false\b)", j_if, re.I))
-        if has_base and has_non_draft:
+        if _is_canonical_bottom_stack_guard_if(j_if):
             guarded_any = True
         elif "always()" in j_if and jv.get("needs"):
             continue
@@ -5972,16 +6035,24 @@ def _is_valid_branch_name(cwd: pathlib.Path, bname: str) -> bool:
 
 
 def _read_exact_ref_oid(cwd: pathlib.Path, ref_name: str) -> Tuple[str, str]:
-    """Return ('ok', oid), ('missing', ''), or ('error', detail). Never conflates read errors with missing refs."""
-    rc, out, err = _git_capture(cwd, "for-each-ref", "--format=%(objectname)", ref_name)
+    """Return ('ok', oid), ('missing', ''), or ('error', detail). Requires exact refname match (never prefix-matches child refs)."""
+    rc, out, err = _git_capture(cwd, "for-each-ref", "--format=%(refname)%09%(objectname)", ref_name)
     if rc != 0:
         return "error", err or f"for-each-ref failed (rc={rc})"
     if not out:
         return "missing", ""
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    if len(lines) != 1 or not _HEX40_OID_RE.match(lines[0]):
+    exact: List[str] = []
+    for ln in out.splitlines():
+        if "\t" not in ln:
+            return "error", f"malformed ref output for {ref_name}: {ln!r}"
+        rn, oid = ln.split("\t", 1)
+        if rn.strip() == ref_name:
+            exact.append(oid.strip())
+    if not exact:
+        return "missing", ""
+    if len(exact) != 1 or not _HEX40_OID_RE.match(exact[0]):
         return "error", f"malformed ref output for {ref_name}: {out!r}"
-    return "ok", lines[0]
+    return "ok", exact[0]
 
 
 def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dict[str, object]]) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
@@ -6067,7 +6138,14 @@ def evaluate_post_merge_stack_sync(
             br_reports.append({"branch": bname, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
             prev_remote_oid = rem_oid if r_state == "ok" else ""
             continue
-        if not prev_remote_oid or _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)[0] != 0:
+        if not prev_remote_oid:
+            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
+            prev_remote_oid = rem_oid
+            continue
+        rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
+        if rc_anc > 1 or rc_anc < 0:
+            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}
+        if rc_anc == 1:
             br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
             prev_remote_oid = rem_oid
             continue

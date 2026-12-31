@@ -648,6 +648,14 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: g\n  cancel-in-progress: ${{ github.actor != 'bot' && !startsWith(github.ref, 'refs/tags/') }}\njobs:\n  j:\n    runs-on: ubuntu-latest\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-or-broken-guard.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  j:\n    if: github.base_ref == 'main' || !github.event.pull_request.draft\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-pr-only-valid-guard.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  j:\n    if: ${{ !github.event.pull_request.draft && github.base_ref == 'main' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
 
             results_by_backend: Dict[str, dict] = {}
             for bk in backends:
@@ -722,8 +730,16 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIsNone(uc_e["cancels_main_push"])
                 self.assertNotIn("main_cancel_disabled", uc_e["findings"])
 
+                # [B5] Closed-form allowlist: OR between base_ref and !draft MUST fail; valid PR-only conjunction MUST pass
+                or_e = by_f[".github/workflows/ci-or-broken-guard.yml"]
+                self.assertFalse(or_e["has_bottom_stack_guard"], f"[{bk}] base_ref || !draft must NOT pass bottom-stack guard!")
+                self.assertIn("missing_bottom_stack_guard", or_e["findings"])
+                ok_pr_e = by_f[".github/workflows/ci-pr-only-valid-guard.yml"]
+                self.assertTrue(ok_pr_e["has_bottom_stack_guard"], f"[{bk}] valid PR-only !draft && base_ref guard must pass!")
+                self.assertEqual(ok_pr_e["findings"], [])
+
                 self.assertEqual(res["unfiltered_pr_ci_count"], 4)
-                self.assertEqual(res["actionable_workflows_count"], 9)
+                self.assertEqual(res["actionable_workflows_count"], 10)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2109,7 +2125,7 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
             # [B1.1] Simulated local ref read failure -> abort_ref_read_error (NEVER local_missing!)
             orig_cap = YH._git_capture
             def fake_ref_err(cwd, *args, input_text=None):
-                if args[:2] == ("for-each-ref", "--format=%(objectname)") and len(args) > 2 and args[2] == "refs/heads/feat/l2":
+                if len(args) >= 3 and args[0] == "for-each-ref" and args[-1] == "refs/heads/feat/l2":
                     return 128, "", "simulated I/O read failure"
                 return orig_cap(cwd, *args, input_text=input_text)
             YH._git_capture = fake_ref_err
@@ -2124,6 +2140,36 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
             self.assertFalse(r_err["safe_to_skip_sync"])
             self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2)
             self.assertEqual(self._git(local, "rev-parse", "feat/l3"), pre_l3)
+
+            # [B1.1b] merge-base --is-ancestor rc=128 (corrupt/missing object) -> abort_ref_read_error (NEVER run_stack_sync!)
+            def fake_mb_128(cwd, *args, input_text=None):
+                if args[:2] == ("merge-base", "--is-ancestor"):
+                    return 128, "", "fatal: Not a valid commit name"
+                return orig_cap(cwd, *args, input_text=input_text)
+            YH._git_capture = fake_mb_128
+            try:
+                r_mb128 = YH.evaluate_post_merge_stack_sync(
+                    local, trunk="main", stack_data=fx["stack_data"],
+                    pre_merge_oids={"feat/l2": pre_l2, "feat/l3": pre_l3}, fetch_remote=False, align_local=True,
+                )
+            finally:
+                YH._git_capture = orig_cap
+            self.assertEqual(r_mb128["action"], "abort_ref_read_error")
+            self.assertFalse(r_mb128["safe_to_skip_sync"])
+
+            # [N1] Missing exact ref 'feat' when unique prefix-child 'feat/l2' exists -> MUST NOT match child OID!
+            sd_prefix = {
+                "trunk": "main",
+                "branches": [{"name": "feat", "isMerged": False, "needsRebase": False, "pr": {"number": 999, "state": "OPEN"}}],
+            }
+            # Remove feat/l3 remote ref temporarily so ONLY one child ref (feat/l2) exists under refs/remotes/origin/feat
+            self._git(local, "update-ref", "-d", "refs/remotes/origin/feat/l1")
+            self._git(local, "update-ref", "-d", "refs/remotes/origin/feat/l3")
+            r_pref = YH.evaluate_post_merge_stack_sync(local, trunk="main", stack_data=sd_prefix, fetch_remote=False, align_local=True)
+            self.assertEqual(r_pref["action"], "run_stack_sync")
+            self.assertEqual(r_pref["branches"][0]["reason"], "remote_branch_missing")
+            self.assertEqual(YH._read_exact_ref_oid(local, "refs/heads/feat")[0], "missing")
+            self._git(local, "fetch", "origin")
 
             # [B1.2] Simulated second git status failure (rc!=0 with empty stdout) -> abort_status_error, zero mutations
             status_calls = [0]
@@ -2234,12 +2280,17 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                     self._git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
 
                     if mode == "hot_upgrade":
-                        # Pre-install first so second apply exercises real hot-upgrade path
+                        # Pre-install an older harness (without agent-pr-verify.yml and with older local-peer-review.sh) so hot-upgrade produces real governance diffs
                         subprocess.run(
                             [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "apply", "--target", str(repo), "--flavor", flavor,
                              "--owner", "demo", "--verify-cmd", "npm test", "--full-verify-cmd", "npm test && npm run build", "--release-build-cmd", "npm run build"],
                             text=True, capture_output=True, check=True,
                         )
+                        (repo / "scripts" / "local-peer-review.sh").write_text(
+                            (repo / "scripts" / "local-peer-review.sh").read_text(encoding="utf-8") + "\n# legacy pre-upgrade marker\n",
+                            encoding="utf-8",
+                        )
+                        (wf_dir / "agent-pr-verify.yml").unlink()
                         self._git(repo, "add", "-A")
                         self._git(repo, "commit", "-m", "pre-upgrade harness")
                         self._git(repo, "push", "origin", "main")
@@ -2252,33 +2303,41 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                     # [B4] Declined Option A: ci.yml MUST stay byte-identical after apply
                     self.assertEqual((wf_dir / "ci.yml").read_text(encoding="utf-8"), orig_ci)
 
-                    # Extract Stage 4.3 local staging + commit block from render-stage4-script (stop right before step # 3 remote gh check)
+                    # [B4] Test Declined vs Approved Option A in TWO separate isolated branch states from the same clean apply!
                     r_s4 = subprocess.run(
                         [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "render-stage4-script", "--target", str(repo), "--flavor", flavor],
                         text=True, capture_output=True, check=True,
                     )
                     stage4_local = r_s4.stdout.split("# 3. 远端 GitHub 标签", 1)[0]
-                    # Simulate declined Option A with an unapproved modification to other.yml: must NOT be staged!
-                    (wf_dir / "other.yml").write_text(orig_other + "# unapproved edit\n", encoding="utf-8")
-                    self._git(repo, "checkout", "-b", "chore/test-declined")
                     env_git = dict(os.environ, GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@e.com", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@e.com")
-                    subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", stage4_local], cwd=str(repo), env=env_git, text=True, capture_output=True, check=True)
-                    committed_declined = self._git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+
+                    # (a) Declined Option A in isolated copy: ci.yml stays byte-identical & unstaged, unapproved other.yml unstaged
+                    repo_declined = td_p / "consumer_declined"
+                    shutil.copytree(repo, repo_declined)
+                    (repo_declined / ".github" / "workflows" / "other.yml").write_text(orig_other + "# unapproved edit\n", encoding="utf-8")
+                    self._git(repo_declined, "checkout", "-b", "chore/test-declined")
+                    subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", stage4_local], cwd=str(repo_declined), env=env_git, text=True, capture_output=True, check=True)
+                    committed_declined = set(self._git(repo_declined, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines())
+                    self.assertIn("scripts/local-peer-review.sh", committed_declined)
                     self.assertNotIn(".github/workflows/ci.yml", committed_declined)
                     self.assertNotIn(".github/workflows/other.yml", committed_declined)
-                    self.assertEqual((wf_dir / "ci.yml").read_text(encoding="utf-8"), orig_ci)
+                    self.assertEqual((repo_declined / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), orig_ci)
 
-                    # Now test Approved Option A: APPROVED_LEGACY_CI_FILES=".github/workflows/ci.yml" lands ci.yml in same commit while leaving other.yml unstaged!
+                    # (b) Approved Option A on clean applied repo: governance files AND approved ci.yml land in the EXACT SAME commit, while unapproved other.yml is NOT staged!
                     (wf_dir / "ci.yml").write_text(orig_ci + "# approved option-a edit\n", encoding="utf-8")
+                    (wf_dir / "other.yml").write_text(orig_other + "# unapproved edit\n", encoding="utf-8")
+                    self._git(repo, "checkout", "-b", "chore/test-approved")
                     env_approved = dict(env_git, APPROVED_LEGACY_CI_FILES=".github/workflows/ci.yml")
                     subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", stage4_local], cwd=str(repo), env=env_approved, text=True, capture_output=True, check=True)
-                    committed_approved = self._git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()
+                    committed_approved = set(self._git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines())
+                    self.assertIn("scripts/local-peer-review.sh", committed_approved)
+                    self.assertIn(".github/workflows/agent-pr-verify.yml", committed_approved)
                     self.assertIn(".github/workflows/ci.yml", committed_approved)
                     self.assertNotIn(".github/workflows/other.yml", committed_approved)
                     # Clean up unapproved edit & push main so consumer repo can run [B3] template guard commands!
                     self._git(repo, "checkout", "--", ".github/workflows/other.yml")
                     self._git(repo, "checkout", "main")
-                    self._git(repo, "merge", "--ff-only", "chore/test-declined")
+                    self._git(repo, "merge", "--ff-only", "chore/test-approved")
                     self._git(repo, "push", "origin", "main")
 
                     # [B3] Execute deployed scripts/local-peer-review.sh post-merge-sync-check in ordinary consumer repo (NO scripts/yh-wf.py present!)
