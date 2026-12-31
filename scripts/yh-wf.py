@@ -5716,8 +5716,133 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
     return False, None
 
 
+_LEGACY_CI_TOOL_FAMILIES: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("js_test", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:vitest|jest)\b|\btsc\b[^\n]*--noemit", re.I)),
+    ("rust_check", re.compile(r"\bcargo\s+(?:test|clippy|check|build)\b|\brustfmt\b", re.I)),
+    ("python_test", re.compile(r"\bpytest\b|\bpython3?\s+-m\s+unittest\b|verify-playbooks\.py", re.I)),
+    ("go_test", re.compile(r"\bgo\s+test\b", re.I)),
+)
+_LEGACY_CI_RECOMMENDATIONS: Dict[str, str] = {
+    "parse_error": "Fix invalid YAML syntax before relying on automated CI governance.",
+    "missing_bottom_stack_guard": "Gate PR test jobs with: if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft) (or a tier pre-job).",
+    "triggers_metadata_events": "Restrict on.pull_request.types to [opened, synchronize, reopened, ready_for_review] so PR body/label edits never re-run heavy CI.",
+    "main_cancel_disabled": "Enable trunk push cancellation (cancel-in-progress: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/') }}).",
+    "unfiltered_pr_ci": "Add frontend/backend path filters or tier routing so unrelated PRs skip unaffected suites.",
+    "self_hosted_contention_risk": "Protect self-hosted runner capacity by gating non-bottom PRs and cancelling superseded trunk runs.",
+    "overlaps_tiered_verify": "Deduplicate overlapping test commands between this workflow and agent-pr-verify.yml.",
+}
+_CONTRACT_CAND_SKIP_DIRS = frozenset({".git", "node_modules", "target", "dist", "build", ".wt-meta", ".venv", "venv", "__pycache__", "docs", "tests", "__tests__", "e2e", "testdata", "vendor"})
+_CONTRACT_CAND_BASENAME_RE = re.compile(r"^(?:contracts|api-contracts|shared-types|ipc-contracts|proto|openapi|migrations|capabilities|permissions|.*-(?:contracts?|protocol|shared-types))$", re.I)
+_CONTRACT_CAND_REL_RE = re.compile(r"^(?:(?:packages|crates|libs)/shared(?:-[^/]+)?|src-tauri/(?:capabilities|permissions)|alembic/versions)$", re.I)
+_HEX40_OID_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
+    if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
+        return False, False
+    val = conc_obj.get("cancel-in-progress")
+    if isinstance(val, bool):
+        return val, val
+    if not isinstance(val, str):
+        return False, False
+    sl = re.sub(r"\s+", " ", val.strip().lower())
+    if sl in ("", "false", "0"):
+        return False, False
+    if sl == "true":
+        return True, True
+    if "${{" not in sl:
+        return False, False
+    if (
+        re.search(r"github\.ref\s*!=\s*['\"]refs/heads/(?:main|master)['\"]", sl)
+        or re.search(r"github\.ref_name\s*!=\s*['\"](?:main|master)['\"]", sl)
+        or (re.search(r"github\.event_name\s*!=\s*['\"]push['\"]", sl) and "refs/tags/" not in sl and "ref_type" not in sl)
+    ):
+        return True, False
+    if "!startswith(github.ref, 'refs/tags/')" in sl or '!startswith(github.ref, "refs/tags/")' in sl or "github.ref_type != 'tag'" in sl or 'github.ref_type != "tag"' in sl:
+        return True, True
+    return True, None
+
+
+def _workflow_triggers_push_trunk(on_val: object) -> bool:
+    if on_val == "push" or (isinstance(on_val, list) and "push" in on_val):
+        return True
+    if not (isinstance(on_val, dict) and "push" in on_val):
+        return False
+    pcfg = on_val.get("push")
+    if not isinstance(pcfg, dict):
+        return True
+    branches, tags, b_ign = pcfg.get("branches"), pcfg.get("tags"), pcfg.get("branches-ignore")
+    if tags and not branches:
+        return False
+    if branches is None:
+        ign = [str(b_ign)] if isinstance(b_ign, str) else ([str(b) for b in b_ign] if isinstance(b_ign, list) else [])
+        return not any(b in ("main", "master", "*", "**") for b in ign)
+    blist = [str(branches)] if isinstance(branches, str) else ([str(b) for b in branches] if isinstance(branches, list) else [])
+    return (not blist) or any(b in ("main", "master", "*", "**") or b.startswith("*") for b in blist)
+
+
+def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
+    fams: Set[str] = set()
+    for jv in (doc.get("jobs").values() if isinstance(doc.get("jobs"), dict) else ()):
+        for st in (jv.get("steps") if isinstance(jv, dict) and isinstance(jv.get("steps"), list) else ()):
+            if isinstance(st, dict) and isinstance(st.get("run"), str):
+                fams.update(fn for fn, pat in _LEGACY_CI_TOOL_FAMILIES if pat.search(st["run"]))
+    return fams
+
+
+def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        return False
+    has_tier_core = any(
+        isinstance(st, dict) and isinstance(st.get("run"), str) and ("YH_TIERED_CI_SHARED_CORE_START" in st["run"] or "classify_pr_tier(" in st["run"])
+        for jv in jobs.values() if isinstance(jv, dict) for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
+    )
+    if has_tier_core and any(isinstance(jv, dict) and re.search(r"needs\.[A-Za-z0-9_-]+\.outputs\.tier\b", str(jv.get("if") or "")) for jv in jobs.values()):
+        return True
+    guarded_any = False
+    for jv in jobs.values():
+        if not isinstance(jv, dict):
+            continue
+        j_if = str(jv.get("if") or "")
+        if re.search(r"\bbase_ref\b", j_if) and re.search(r"(?:default_branch|['\"](?:main|master)['\"])", j_if):
+            guarded_any = True
+        elif "always()" in j_if and jv.get("needs"):
+            continue
+        else:
+            return False
+    return guarded_any
+
+
+def detect_contract_path_candidates(target_root: pathlib.Path) -> List[str]:
+    found: List[str] = []
+    if not is_safe_repo_dir(target_root, target_root):
+        return found
+    for cur_dir, dirnames, _ in os.walk(target_root, followlinks=False):
+        cur_p = pathlib.Path(cur_dir)
+        rel_cur = "" if cur_p == target_root else cur_p.relative_to(target_root).as_posix()
+        depth = 0 if not rel_cur else rel_cur.count("/") + 1
+        kept: List[str] = []
+        for dn in sorted(dirnames):
+            cand_p = cur_p / dn
+            if dn in _CONTRACT_CAND_SKIP_DIRS or dn.startswith(".") or cand_p.is_symlink() or not is_safe_repo_dir(target_root, cand_p):
+                continue
+            rel = f"{rel_cur}/{dn}" if rel_cur else dn
+            if _CONTRACT_CAND_BASENAME_RE.match(dn) or _CONTRACT_CAND_REL_RE.match(rel):
+                found.append(f"{rel}/")
+            elif depth + 1 < 3:
+                kept.append(dn)
+        dirnames[:] = kept
+    return sorted(set(found))
+
+
 def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optional[str] = None) -> Dict[str, object]:
-    wf_dir, entries = target_root / ".github" / "workflows", []
+    wf_dir, entries, verify_families = target_root / ".github" / "workflows", [], set()
+    av_path = wf_dir / "agent-pr-verify.yml"
+    if is_safe_repo_file(target_root, av_path):
+        av_ok, av_doc = _load_yaml_doc_best_effort(av_path.read_text(encoding="utf-8", errors="replace"), force_backend=force_backend)
+        if av_ok and isinstance(av_doc, dict):
+            verify_families = _workflow_extract_tool_families(av_doc)
     if is_safe_repo_dir(target_root, wf_dir):
         try:
             wf_names = sorted(os.listdir(wf_dir))
@@ -5732,18 +5857,46 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
             rel = f".github/workflows/{fn}"
             ok, doc = _load_yaml_doc_best_effort(wf.read_text(encoding="utf-8", errors="replace"), force_backend=force_backend)
             if not ok or not isinstance(doc, dict):
-                entries.append({"file": rel, "triggers_pull_request": False, "has_paths_filter": False, "has_cancel_in_progress": False, "parse_status": "error", "risk_flag": "parse_error"})
+                entries.append({"file": rel, "triggers_pull_request": False, "triggers_push_trunk": False, "triggers_metadata_events": False, "has_paths_filter": False, "has_bottom_stack_guard": None, "has_cancel_in_progress": False, "cancels_main_push": None, "uses_self_hosted_runner": False, "overlaps_tiered_verify": False, "parse_status": "error", "risk_flag": "parse_error", "findings": ["parse_error"], "recommendations": [_LEGACY_CI_RECOMMENDATIONS["parse_error"]]})
                 continue
             on_val = doc.get("on")
             trig_pr = (on_val == "pull_request") if isinstance(on_val, str) else (("pull_request" in on_val) if isinstance(on_val, (list, dict)) else False)
+            trig_push_trunk = _workflow_triggers_push_trunk(on_val)
             pr_cfg = on_val.get("pull_request") if isinstance(on_val, dict) else None
             has_paths = isinstance(pr_cfg, dict) and bool(pr_cfg.get("paths") or pr_cfg.get("paths-ignore"))
-            conc = doc.get("concurrency")
-            has_cancel = (isinstance(conc, dict) and bool(conc.get("cancel-in-progress"))) or (
-                isinstance(doc.get("jobs"), dict) and any(isinstance(jv, dict) and isinstance(jv.get("concurrency"), dict) and bool(jv["concurrency"].get("cancel-in-progress")) for jv in doc["jobs"].values())
+            pr_t = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
+            pr_types = [str(pr_t).lower()] if isinstance(pr_t, str) else ([str(t).lower() for t in pr_t] if isinstance(pr_t, list) else [])
+            trig_meta = bool(trig_pr and any(t in ("edited", "labeled", "unlabeled") for t in pr_types))
+            jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
+            if isinstance(doc.get("concurrency"), dict):
+                has_cancel, cancels_main_raw = _eval_cancel_in_progress_expr(doc["concurrency"])
+            else:
+                j_evals = [_eval_cancel_in_progress_expr(jv.get("concurrency")) for jv in jobs.values() if isinstance(jv, dict) and isinstance(jv.get("concurrency"), dict)]
+                has_cancel = any(x[0] for x in j_evals)
+                cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if j_evals and all(x[1] is True for x in j_evals) else (None if j_evals else False))
+            cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
+            has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc) if trig_pr else None
+            uses_self_hosted = any(
+                "self-hosted" in ([str(jv.get("runs-on")).lower()] if isinstance(jv.get("runs-on"), str) else ([str(x).lower() for x in jv.get("runs-on")] if isinstance(jv.get("runs-on"), list) else []))
+                for jv in jobs.values() if isinstance(jv, dict)
             )
-            entries.append({"file": rel, "triggers_pull_request": trig_pr, "has_paths_filter": has_paths, "has_cancel_in_progress": has_cancel, "parse_status": "ok", "risk_flag": "unfiltered_pr_ci" if (trig_pr and not has_paths) else "none"})
-    return {"workflows": entries, "unfiltered_pr_ci_count": sum(1 for e in entries if e["risk_flag"] == "unfiltered_pr_ci")}
+            overlaps_verify = bool(trig_pr and verify_families and bool(verify_families & _workflow_extract_tool_families(doc)))
+            findings = [f for cond, f in (
+                (trig_pr and not has_bottom_guard, "missing_bottom_stack_guard"),
+                (trig_meta, "triggers_metadata_events"),
+                (trig_push_trunk and cancels_main_push is False, "main_cancel_disabled"),
+                (trig_pr and not has_paths and not has_bottom_guard, "unfiltered_pr_ci"),
+                (uses_self_hosted and ((trig_pr and not has_bottom_guard) or (trig_push_trunk and cancels_main_push is False)), "self_hosted_contention_risk"),
+                (overlaps_verify, "overlaps_tiered_verify"),
+            ) if cond]
+            entries.append({
+                "file": rel, "triggers_pull_request": trig_pr, "triggers_push_trunk": trig_push_trunk, "triggers_metadata_events": trig_meta,
+                "has_paths_filter": has_paths, "has_bottom_stack_guard": has_bottom_guard, "has_cancel_in_progress": has_cancel,
+                "cancels_main_push": cancels_main_push, "uses_self_hosted_runner": uses_self_hosted, "overlaps_tiered_verify": overlaps_verify,
+                "parse_status": "ok", "risk_flag": "unfiltered_pr_ci" if (trig_pr and not has_paths) else "none",
+                "findings": findings, "recommendations": [_LEGACY_CI_RECOMMENDATIONS[f] for f in findings],
+            })
+    return {"workflows": entries, "unfiltered_pr_ci_count": sum(1 for e in entries if e["risk_flag"] == "unfiltered_pr_ci"), "actionable_workflows_count": sum(1 for e in entries if e["findings"])}
 
 
 def summarize_legacy_ci_audit(payload: Optional[Dict[str, object]]) -> Dict[str, object]:
@@ -5754,10 +5907,123 @@ def summarize_legacy_ci_audit(payload: Optional[Dict[str, object]]) -> Dict[str,
             "has_paths_filter": bool(it.get("has_paths_filter", False)), "has_cancel_in_progress": bool(it.get("has_cancel_in_progress", False)),
             "parse_status": it["parse_status"] if isinstance(it.get("parse_status"), str) and it["parse_status"] in ("ok", "error") else "unknown",
             "risk_flag": it["risk_flag"] if isinstance(it.get("risk_flag"), str) and it["risk_flag"] in ("none", "unfiltered_pr_ci", "parse_error") else "unknown_risk",
+            "findings": [str(f) for f in it.get("findings", [])] if isinstance(it.get("findings"), list) else [],
+            "recommendations": [str(r) for r in it.get("recommendations", [])] if isinstance(it.get("recommendations"), list) else [],
         }
         for it in (raw_wfs if isinstance(raw_wfs, list) else []) if isinstance(it, dict)
     ]
-    return {"workflows": norm, "unfiltered_pr_ci_count": sum(1 for x in norm if x["risk_flag"] == "unfiltered_pr_ci"), "parse_error_count": sum(1 for x in norm if x["risk_flag"] == "parse_error"), "unknown_risk_count": sum(1 for x in norm if x["risk_flag"] == "unknown_risk")}
+    return {"workflows": norm, "unfiltered_pr_ci_count": sum(1 for x in norm if x["risk_flag"] == "unfiltered_pr_ci"), "parse_error_count": sum(1 for x in norm if x["risk_flag"] == "parse_error"), "unknown_risk_count": sum(1 for x in norm if x["risk_flag"] == "unknown_risk"), "actionable_workflows_count": sum(1 for x in norm if x["findings"])}
+
+
+def _git_capture(cwd: pathlib.Path, *args: str) -> Tuple[int, str, str]:
+    r = subprocess.run(["git", *args], cwd=str(cwd), text=True, capture_output=True)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dict[str, object]]) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    if stack_data is None:
+        r = subprocess.run(["gh", "stack", "view", "--json"], cwd=str(target_root), text=True, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
+        stack_data = json.loads(r.stdout)
+    open_entries = [
+        br for br in (stack_data.get("branches") or [])
+        if isinstance(br, dict) and not br.get("isMerged")
+        and str((br.get("pr") if isinstance(br.get("pr"), dict) else {}).get("state", "")).upper() not in ("MERGED", "CLOSED")
+        and str(br.get("name") or "").strip() and not str(br.get("name") or "").strip().startswith("-")
+    ]
+    return stack_data, open_entries
+
+
+def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "origin", stack_data: Optional[Dict[str, object]] = None) -> Dict[str, str]:
+    if not remote or remote.startswith("-"):
+        raise ValueError(f"Invalid git remote name: {remote!r}")
+    _, open_entries = _load_stack_open_entries(target_root, stack_data)
+    out: Dict[str, str] = {}
+    for br in open_entries:
+        bname = str(br["name"]).strip()
+        rc, oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{bname}")
+        if rc == 0 and _HEX40_OID_RE.match(oid):
+            out[bname] = oid
+    return out
+
+
+def evaluate_post_merge_stack_sync(
+    target_root: pathlib.Path, *, remote: str = "origin", trunk: str = "",
+    stack_data: Optional[Dict[str, object]] = None, pre_merge_oids: Optional[Dict[str, str]] = None,
+    fetch_remote: bool = True, align_local: bool = False,
+) -> Dict[str, object]:
+    if not remote or remote.startswith("-"):
+        raise ValueError(f"Invalid git remote name: {remote!r}")
+    rc_st, st_out, st_err = _git_capture(target_root, "status", "--porcelain")
+    if rc_st != 0:
+        raise RuntimeError(f"git status failed: {st_err}")
+    if st_out:
+        return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}
+    if fetch_remote:
+        rc_f, _, f_err = _git_capture(target_root, "fetch", "--", remote)
+        if rc_f != 0:
+            return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
+    stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
+    trunk_name = (trunk or str(stack_data.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
+    if not trunk_name or trunk_name.startswith("-"):
+        raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
+    if not open_entries:
+        return {"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}
+    trunk_ref = f"refs/remotes/{remote}/{trunk_name}"
+    if _git_capture(target_root, "rev-parse", "--verify", "--quiet", trunk_ref)[0] != 0:
+        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"missing_remote_trunk:{trunk_ref}"}
+    br_reports, prev_remote_ref = [], trunk_ref
+    for idx, br in enumerate(open_entries):
+        bname = str(br["name"]).strip()
+        rem_ref, loc_ref = f"refs/remotes/{remote}/{bname}", f"refs/heads/{bname}"
+        rc_ro, rem_oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", rem_ref)
+        if br.get("needsRebase") is not False or rc_ro != 0 or not _HEX40_OID_RE.match(rem_oid):
+            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
+            prev_remote_ref = rem_ref
+            continue
+        if _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_ref, rem_ref)[0] != 0:
+            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
+            prev_remote_ref = rem_ref
+            continue
+        prev_remote_ref = rem_ref
+        rc_lo, loc_oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", loc_ref)
+        if rc_lo != 0 or not _HEX40_OID_RE.match(loc_oid):
+            br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
+        elif loc_oid == rem_oid:
+            br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
+        else:
+            rc_lt, loc_tree, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{loc_ref}^{{tree}}")
+            rc_rt, rem_tree, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{rem_ref}^{{tree}}")
+            pre_oid = str((pre_merge_oids or {}).get(bname, "")).strip()
+            if not _HEX40_OID_RE.match(pre_oid):
+                br_reports.append({"branch": bname, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": rem_oid})
+            elif loc_oid != pre_oid:
+                br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
+            elif rc_lt != 0 or rc_rt != 0 or not _HEX40_OID_RE.match(loc_tree) or loc_tree != rem_tree:
+                br_reports.append({"branch": bname, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
+            else:
+                br_reports.append({"branch": bname, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
+    if any(b["status"] == "needs_sync" for b in br_reports):
+        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    if any(b["status"] == "unverified_local" for b in br_reports):
+        return {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    if all(b["status"] == "already_aligned" for b in br_reports):
+        return {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
+    aligned: List[str] = []
+    if align_local:
+        if _git_capture(target_root, "status", "--porcelain")[1]:
+            return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}
+        _, cur_br, _ = _git_capture(target_root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        for b in br_reports:
+            if b["status"] not in ("safe_align_non_ff", "local_missing"):
+                continue
+            bn, roid = str(b["branch"]), str(b["remote_oid"])
+            rc_al, _, al_err = _git_capture(target_root, "reset", "--hard", roid) if bn == cur_br else _git_capture(target_root, "branch", "-f", "--", bn, roid)
+            if rc_al != 0:
+                raise RuntimeError(f"Failed to align local branch {bn} to {roid}: {al_err}")
+            aligned.append(bn)
+    return {"action": "align_local_skip_sync", "safe_to_skip_sync": True, "aligned_branches": aligned, "branches": br_reports}
 
 
 def _collect_yaml_anchors_and_aliases(txt: str) -> Tuple[Set[str], Set[str]]:
@@ -7587,6 +7853,7 @@ def inspect_target(
         "ci_creates_release": ci_creates_rel,
         "ci_release_workflows": ci_release_files,
         "legacy_ci_audit": audit_legacy_ci_workflows(target_root),
+        "suggested_contract_paths": [] if is_safe_repo_file(target_root, target_root / ".contract-paths") else detect_contract_path_candidates(target_root),
         "repo_skill_copies": repo_skill_copies,
         "duplicate_skill_surfaces": dup_surfaces,
         "duplicate_skills_detected": len(dup_surfaces) > 0,
@@ -9331,6 +9598,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--dest", default="~/.agents/skills", help="Destination skills directory")
     p_sk.add_argument("--claude-commands", default="", help="Optional ~/.claude/commands directory")
 
+    p_pm = sub.add_parser(
+        "post-merge-sync-check",
+        help="Closed-form post-merge stack sync check (skip redundant gh stack sync push when server already cascaded with matching tree and pre-merge OID)",
+    )
+    p_pm.add_argument("--target", default=".", help="Target repository path (default: current directory)")
+    p_pm.add_argument("--remote", default="origin", help="Git tracking remote (default: origin)")
+    p_pm.add_argument("--trunk", default="", help="Trunk branch name (auto-detected if omitted)")
+    p_pm.add_argument("--stack-json", default="", help="Optional JSON file from gh stack view --json")
+    p_pm.add_argument("--pre-merge-oids", action="append", default=[], help="Pre-merge branch=sha pair(s), comma-separated or repeatable")
+    p_pm.add_argument("--pre-merge-baseline", default="", help="Optional JSON file mapping branch -> pre-merge OID")
+    p_pm.add_argument("--no-fetch", action="store_true", help="Skip git fetch before checking")
+    p_pm.add_argument("--align-local", action="store_true", help="Safely align non-FF local branches ONLY when all closed-form proofs pass")
+    p_pm.add_argument("--snapshot-baseline", default="", help="Capture pre-merge branch -> OID JSON to path (or '-' for stdout) before gh stack merge")
+
     return p
 
 
@@ -9371,6 +9652,43 @@ def main() -> None:
         elif args.subcmd == "install-skills":
             res = install_local_skills(args.dest, args.claude_commands or None)
             print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "post-merge-sync-check":
+            target_root, _ = resolve_target_root(args.target)
+            stack_data = json.loads(pathlib.Path(args.stack_json).read_text("utf-8")) if args.stack_json else None
+            if args.snapshot_baseline:
+                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, stack_data=stack_data)
+                txt = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+                if args.snapshot_baseline == "-":
+                    sys.stdout.write(txt)
+                else:
+                    pathlib.Path(args.snapshot_baseline).write_text(txt, encoding="utf-8")
+                    print(json.dumps({"snapshot_path": args.snapshot_baseline, "branches": snap}, ensure_ascii=False, indent=2))
+            else:
+                pre_oids: Dict[str, str] = {}
+                if args.pre_merge_baseline:
+                    raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
+                    if not isinstance(raw_b, dict):
+                        raise ValueError("--pre-merge-baseline must be a JSON object mapping branch -> sha")
+                    pre_oids.update({str(k): str(v) for k, v in raw_b.items()})
+                for item in args.pre_merge_oids:
+                    for part in str(item).split(","):
+                        part = part.strip()
+                        if not part:
+                            continue
+                        if "=" not in part:
+                            raise ValueError(f"Invalid --pre-merge-oids entry (expected branch=sha): {part!r}")
+                        bn, sha = part.split("=", 1)
+                        pre_oids[bn.strip()] = sha.strip()
+                res = evaluate_post_merge_stack_sync(
+                    target_root,
+                    remote=args.remote,
+                    trunk=args.trunk,
+                    stack_data=stack_data,
+                    pre_merge_oids=pre_oids or None,
+                    fetch_remote=not args.no_fetch,
+                    align_local=args.align_local,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
     except (OSError, ValueError, RuntimeError) as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")
         sys.exit(1)

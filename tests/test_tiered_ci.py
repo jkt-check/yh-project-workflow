@@ -593,17 +593,42 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            self.assertEqual(YH.audit_legacy_ci_workflows(root), {"workflows": [], "unfiltered_pr_ci_count": 0})
+            empty_res = YH.audit_legacy_ci_workflows(root)
+            self.assertEqual(empty_res["workflows"], [])
+            self.assertEqual(empty_res["unfiltered_pr_ci_count"], 0)
+            self.assertEqual(empty_res["actionable_workflows_count"], 0)
             wfd = root / ".github" / "workflows"
             wfd.mkdir(parents=True)
             (wfd / "agent-pr-gate.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
-            (wfd / "agent-pr-verify.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
+            (wfd / "agent-pr-verify.yml").write_text(
+                "on:\n  pull_request:\n    types: [opened, synchronize]\njobs:\n  tiered-verify:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - name: Tier light\n        run: npm ci && npx tsc --noEmit && npm test\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-str.yml").write_text("on: pull_request\njobs: {}\n", encoding="utf-8")
             (wfd / "ci-arr.yml").write_text("on: [push, pull_request]\njobs: {t: {runs-on: ubuntu-latest}}\n", encoding="utf-8")
             (wfd / "ci-map-unfiltered.yml").write_text("on:\n  push:\n    branches: [main]\n  pull_request:\njobs: {}\n", encoding="utf-8")
-            (wfd / "ci-map-filtered.yml").write_text("on:\n  pull_request:\n    paths: ['src/**']\nconcurrency:\n  group: g\n  cancel-in-progress: true\njobs: {}\n", encoding="utf-8")
-            (wfd / "ci-push-only.yaml").write_text("on: push\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-map-filtered.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\nconcurrency:\n  group: g\n  cancel-in-progress: true\n"
+                "jobs:\n  test:\n    if: github.event_name != 'pull_request' || (github.base_ref == github.event.repository.default_branch && !github.event.pull_request.draft)\n"
+                "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-only.yaml").write_text("on:\n  push:\n    tags: ['v*']\njobs: {}\n", encoding="utf-8")
+            (wfd / "ci-push-ignore-main.yml").write_text("on:\n  push:\n    branches-ignore: [main]\njobs: {}\n", encoding="utf-8")
             (wfd / "ci-broken.yml").write_text("on: [broken\n", encoding="utf-8")
+            (wfd / "ci-manan.yml").write_text(
+                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: ci-${{ github.ref }}\n"
+                "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\njobs:\n  gateway:\n    runs-on: [self-hosted, macOS, ARM64]\n"
+                "    steps:\n      - run: npm test\n      - run: cargo test --workspace\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-metadata-and-dyn.yml").write_text(
+                "on:\n  push:\n    branches: [main]\n  pull_request:\n    types: [opened, edited]\n    paths: ['api/**']\n"
+                "concurrency:\n  group: g\n  cancel-in-progress: ${{ vars.CUSTOM_CANCEL == '1' }}\n"
+                "jobs:\n  check:\n    if: github.event_name != 'pull_request' || github.base_ref == 'main'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
 
             results_by_backend: Dict[str, dict] = {}
             for bk in backends:
@@ -618,26 +643,90 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertEqual(by_f[".github/workflows/ci-map-filtered.yml"]["risk_flag"], "none")
                 self.assertTrue(by_f[".github/workflows/ci-map-filtered.yml"]["has_paths_filter"])
                 self.assertTrue(by_f[".github/workflows/ci-map-filtered.yml"]["has_cancel_in_progress"])
+                self.assertTrue(by_f[".github/workflows/ci-map-filtered.yml"]["has_bottom_stack_guard"])
+                self.assertEqual(by_f[".github/workflows/ci-map-filtered.yml"]["findings"], [])
                 self.assertEqual(by_f[".github/workflows/ci-push-only.yaml"]["risk_flag"], "none")
+                self.assertFalse(by_f[".github/workflows/ci-push-only.yaml"]["triggers_push_trunk"])
+                self.assertIsNone(by_f[".github/workflows/ci-push-only.yaml"]["cancels_main_push"])
+                self.assertEqual(by_f[".github/workflows/ci-push-only.yaml"]["findings"], [])
+                self.assertFalse(by_f[".github/workflows/ci-push-ignore-main.yml"]["triggers_push_trunk"])
+                self.assertIsNone(by_f[".github/workflows/ci-push-ignore-main.yml"]["cancels_main_push"])
+                self.assertEqual(by_f[".github/workflows/ci-push-ignore-main.yml"]["findings"], [])
                 self.assertEqual(by_f[".github/workflows/ci-broken.yml"]["risk_flag"], "parse_error")
-                self.assertEqual(res["unfiltered_pr_ci_count"], 3)
+                self.assertIn("parse_error", by_f[".github/workflows/ci-broken.yml"]["findings"])
+
+                # Exact manan-style legacy CI audit verification
+                manan_e = by_f[".github/workflows/ci-manan.yml"]
+                self.assertTrue(manan_e["triggers_pull_request"])
+                self.assertTrue(manan_e["triggers_push_trunk"])
+                self.assertFalse(manan_e["has_bottom_stack_guard"])
+                self.assertIs(manan_e["cancels_main_push"], False)
+                self.assertTrue(manan_e["uses_self_hosted_runner"])
+                self.assertTrue(manan_e["overlaps_tiered_verify"])
+                for req_f in (
+                    "missing_bottom_stack_guard",
+                    "main_cancel_disabled",
+                    "unfiltered_pr_ci",
+                    "self_hosted_contention_risk",
+                    "overlaps_tiered_verify",
+                ):
+                    self.assertIn(req_f, manan_e["findings"], f"[{bk}] manan ci.yml missing finding {req_f}")
+                self.assertTrue(len(manan_e["recommendations"]) >= 4)
+
+                # Metadata edited trigger + unknown dynamic cancel expression
+                meta_e = by_f[".github/workflows/ci-metadata-and-dyn.yml"]
+                self.assertTrue(meta_e["triggers_metadata_events"])
+                self.assertIn("triggers_metadata_events", meta_e["findings"])
+                self.assertIsNone(meta_e["cancels_main_push"])
+                self.assertNotIn("main_cancel_disabled", meta_e["findings"])
+                self.assertTrue(meta_e["has_bottom_stack_guard"])
+
+                self.assertEqual(res["unfiltered_pr_ci_count"], 4)
+                self.assertEqual(res["actionable_workflows_count"], 6)
+
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
                 self.assertEqual(real_res["unfiltered_pr_ci_count"], 1, f"[{bk}] missed real verify.yml unfiltered_pr_ci!")
+                real_v = {x["file"]: x for x in real_res["workflows"]}[".github/workflows/verify.yml"]
+                self.assertTrue(real_v["has_bottom_stack_guard"], f"[{bk}] tiered verify.yml should pass bottom-stack guard!")
+                self.assertIs(real_v["cancels_main_push"], True, f"[{bk}] verify.yml tag-exempt cancel expression should cancel main push!")
+                self.assertNotIn("missing_bottom_stack_guard", real_v["findings"])
+                self.assertNotIn("main_cancel_disabled", real_v["findings"])
             if len(backends) == 2:
                 self.assertEqual(results_by_backend["pyyaml"], results_by_backend["ruby"])
+
+            # detect_contract_path_candidates positive, negative & symlink safety
+            (root / "crates" / "gateway-protocol").mkdir(parents=True)
+            (root / "packages" / "shared-types").mkdir(parents=True)
+            (root / "src" / "contracts").mkdir(parents=True)
+            (root / "node_modules" / "contracts").mkdir(parents=True)
+            (root / "docs" / "contracts").mkdir(parents=True)
+            ext_dir = pathlib.Path(tempfile.mkdtemp())
+            try:
+                os.symlink(ext_dir, root / "proto")
+                cands = YH.detect_contract_path_candidates(root)
+                self.assertIn("crates/gateway-protocol/", cands)
+                self.assertIn("packages/shared-types/", cands)
+                self.assertIn("src/contracts/", cands)
+                self.assertNotIn("node_modules/contracts/", cands)
+                self.assertNotIn("docs/contracts/", cands)
+                self.assertNotIn("proto/", cands)
+            finally:
+                shutil.rmtree(ext_dir, ignore_errors=True)
 
         # Consumer compatibility: missing legacy_ci_audit, missing fields, unknown future enums
         self.assertEqual(YH.summarize_legacy_ci_audit({})["workflows"], [])
         s_future = YH.summarize_legacy_ci_audit({
             "legacy_ci_audit": {"workflows": [
-                {"file": ".github/workflows/new.yml", "risk_flag": "future_v9_risk", "parse_status": "partial"},
+                {"file": ".github/workflows/new.yml", "risk_flag": "future_v9_risk", "parse_status": "partial", "findings": ["missing_bottom_stack_guard", "future_finding"]},
                 {"file": ".github/workflows/minimal.yml"},
             ]}
         })
         self.assertEqual(s_future["unknown_risk_count"], 2)
         self.assertEqual(s_future["workflows"][0]["risk_flag"], "unknown_risk")
         self.assertEqual(s_future["workflows"][0]["parse_status"], "unknown")
+        self.assertEqual(s_future["workflows"][0]["findings"], ["missing_bottom_stack_guard", "future_finding"])
+        self.assertEqual(s_future["actionable_workflows_count"], 1)
 
 
 class TestDualPlaybookAndFiveBucketMigrationGolden(unittest.TestCase):
@@ -1689,6 +1778,243 @@ class TestSkillDeduplicationAndVerifyMatrixTiering(unittest.TestCase):
         if al_bin:
             r_al = subprocess.run([al_bin, "-shellcheck=", "-pyflakes=", str(REPO_ROOT / ".github" / "workflows" / "verify.yml")], text=True, capture_output=True)
             self.assertEqual(r_al.returncode, 0, f"actionlint failed on verify.yml: {r_al.stdout} {r_al.stderr}")
+
+
+class TestPostMergeStackSyncGuard(unittest.TestCase):
+    """Real Git repo golden tests for closed-form post-merge stack sync guard (zero heuristic fallback)."""
+
+    @staticmethod
+    def _git(cwd: pathlib.Path, *args: str, env: Optional[Dict[str, str]] = None) -> str:
+        full_env = dict(os.environ)
+        full_env.update({
+            "GIT_AUTHOR_NAME": "Tester",
+            "GIT_AUTHOR_EMAIL": "tester@example.com",
+            "GIT_COMMITTER_NAME": "Tester",
+            "GIT_COMMITTER_EMAIL": "tester@example.com",
+        })
+        if env:
+            full_env.update(env)
+        r = subprocess.run(["git", *args], cwd=str(cwd), env=full_env, text=True, capture_output=True, check=True)
+        return r.stdout.strip()
+
+    def _build_server_rebased_stack_fixture(self, td_path: pathlib.Path, *, concurrent_trunk_file: bool = False) -> Dict[str, object]:
+        bare = td_path / "remote.git"
+        local = td_path / "local"
+        server = td_path / "server"
+        self._git(td_path, "init", "--bare", str(bare))
+        self._git(td_path, "clone", str(bare), str(local))
+        self._git(local, "checkout", "-b", "main")
+        (local / "base.txt").write_text("v0\n", encoding="utf-8")
+        self._git(local, "add", "base.txt")
+        self._git(local, "commit", "-m", "init", env={"GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"})
+        self._git(local, "push", "-u", "origin", "main")
+        self._git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+
+        # Layer 1 (2 commits) + Layer 2 (1 commit) pushed to origin
+        self._git(local, "checkout", "-b", "feat/l1")
+        (local / "l1.txt").write_text("a\n", encoding="utf-8")
+        self._git(local, "add", "l1.txt")
+        self._git(local, "commit", "-m", "l1 part 1", env={"GIT_COMMITTER_DATE": "2026-01-01T00:01:00Z"})
+        (local / "l1.txt").write_text("a\nb\n", encoding="utf-8")
+        self._git(local, "add", "l1.txt")
+        self._git(local, "commit", "-m", "l1 part 2", env={"GIT_COMMITTER_DATE": "2026-01-01T00:02:00Z"})
+        self._git(local, "push", "-u", "origin", "feat/l1")
+
+        self._git(local, "checkout", "-b", "feat/l2")
+        (local / "l2.txt").write_text("layer2\n", encoding="utf-8")
+        self._git(local, "add", "l2.txt")
+        self._git(local, "commit", "-m", "l2 impl", env={"GIT_COMMITTER_DATE": "2026-01-01T00:03:00Z"})
+        self._git(local, "push", "-u", "origin", "feat/l2")
+        pre_l2_oid = self._git(local, "rev-parse", "feat/l2")
+
+        # Simulate GitHub server-side squash merge of feat/l1 onto main + automatic cascade rebase of feat/l2
+        self._git(td_path, "clone", str(bare), str(server))
+        self._git(server, "checkout", "main")
+        if concurrent_trunk_file:
+            (server / "concurrent.txt").write_text("other dev\n", encoding="utf-8")
+            self._git(server, "add", "concurrent.txt")
+            self._git(server, "commit", "-m", "other trunk commit", env={"GIT_COMMITTER_DATE": "2026-01-01T00:04:00Z"})
+        self._git(server, "merge", "--squash", "origin/feat/l1")
+        self._git(server, "commit", "-m", "feat: l1 (#222)", env={"GIT_COMMITTER_DATE": "2026-01-01T00:05:00Z"})
+        self._git(server, "push", "origin", "main")
+
+        # Server rebases feat/l2 onto new main with a NEW committer timestamp (diverged non-FF SHA, same tree unless concurrent_trunk_file!)
+        self._git(server, "checkout", "-b", "feat/l2", "origin/feat/l2")
+        self._git(server, "rebase", "--onto", "main", "origin/feat/l1", "feat/l2", env={"GIT_COMMITTER_DATE": "2026-01-01T00:06:00Z"})
+        self._git(server, "push", "--force", "origin", "feat/l2")
+        server_l2_oid = self._git(server, "rev-parse", "feat/l2")
+
+        stack_data = {
+            "trunk": "main",
+            "branches": [
+                {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"number": 223, "state": "OPEN"}},
+            ],
+        }
+        return {
+            "bare": bare,
+            "local": local,
+            "pre_l2_oid": pre_l2_oid,
+            "server_l2_oid": server_l2_oid,
+            "stack_data": stack_data,
+        }
+
+    def test_diverged_server_rebase_identical_tree_aligns_locally_without_push(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_server_rebased_stack_fixture(pathlib.Path(td))
+            local = fx["local"]
+            pre_l2_oid = str(fx["pre_l2_oid"])
+            server_l2_oid = str(fx["server_l2_oid"])
+            self.assertNotEqual(pre_l2_oid, server_l2_oid)
+
+            # Confirm non-FF diverged history (ahead >= 1) even though zero local edits exist!
+            self._git(local, "fetch", "origin")
+            ahead = int(self._git(local, "rev-list", "--count", "origin/feat/l2..feat/l2"))
+            self.assertGreaterEqual(ahead, 1)
+
+            # Dry check returns align_local_skip_sync
+            res_chk = YH.evaluate_post_merge_stack_sync(
+                local,
+                trunk="main",
+                stack_data=fx["stack_data"],
+                pre_merge_oids={"feat/l2": pre_l2_oid},
+                fetch_remote=False,
+                align_local=False,
+            )
+            self.assertEqual(res_chk["action"], "align_local_skip_sync")
+            self.assertTrue(res_chk["safe_to_skip_sync"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2_oid)
+
+            # Applying --align-local updates non-FF local branch cleanly WITHOUT modifying remote ref!
+            res_apply = YH.evaluate_post_merge_stack_sync(
+                local,
+                trunk="main",
+                stack_data=fx["stack_data"],
+                pre_merge_oids={"feat/l2": pre_l2_oid},
+                fetch_remote=False,
+                align_local=True,
+            )
+            self.assertEqual(res_apply["action"], "align_local_skip_sync")
+            self.assertEqual(res_apply["aligned_branches"], ["feat/l2"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), server_l2_oid)
+            self.assertEqual(self._git(fx["bare"], "rev-parse", "refs/heads/feat/l2"), server_l2_oid)
+
+            # Subsequent check sees already aligned
+            res_after = YH.evaluate_post_merge_stack_sync(
+                local,
+                trunk="main",
+                stack_data=fx["stack_data"],
+                pre_merge_oids={"feat/l2": pre_l2_oid},
+                fetch_remote=False,
+                align_local=False,
+            )
+            self.assertEqual(res_after["action"], "skip_sync_already_aligned")
+            self.assertTrue(res_after["safe_to_skip_sync"])
+
+    def test_fail_closed_on_missing_baseline_amend_unpushed_dirty_and_concurrent_trunk(self) -> None:
+        # 1. Missing pre_merge_oids -> strictly abort_unverified_local even when tree is identical
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_server_rebased_stack_fixture(pathlib.Path(td))
+            local = fx["local"]
+            pre_l2_oid = str(fx["pre_l2_oid"])
+            res_no_base = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=fx["stack_data"], pre_merge_oids=None, align_local=True
+            )
+            self.assertEqual(res_no_base["action"], "abort_unverified_local")
+            self.assertFalse(res_no_base["safe_to_skip_sync"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2_oid)
+
+            # 2. Local commit-message amend only (identical tree & patch-id, different OID) -> abort_unverified_local
+            self._git(local, "commit", "--amend", "-m", "amended local message only")
+            amended_oid = self._git(local, "rev-parse", "feat/l2")
+            self.assertNotEqual(amended_oid, pre_l2_oid)
+            res_amend = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=fx["stack_data"], pre_merge_oids={"feat/l2": pre_l2_oid}, align_local=True
+            )
+            self.assertEqual(res_amend["action"], "abort_unverified_local")
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), amended_oid)
+
+            # 3. Dirty working tree -> abort_dirty
+            (local / "l2.txt").write_text("dirty local edit\n", encoding="utf-8")
+            res_dirty = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=fx["stack_data"], pre_merge_oids={"feat/l2": pre_l2_oid}, align_local=True
+            )
+            self.assertEqual(res_dirty["action"], "abort_dirty")
+            self.assertFalse(res_dirty["safe_to_skip_sync"])
+
+        # 4. Concurrent trunk commit causes local_tree != remote_tree -> abort_unverified_local
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_server_rebased_stack_fixture(pathlib.Path(td), concurrent_trunk_file=True)
+            local = fx["local"]
+            pre_l2_oid = str(fx["pre_l2_oid"])
+            res_conc = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=fx["stack_data"], pre_merge_oids={"feat/l2": pre_l2_oid}, align_local=True
+            )
+            self.assertEqual(res_conc["action"], "abort_unverified_local")
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2_oid)
+
+        # 5. Snapshot pre-merge remote OID before fetch, then test needsRebase=True, all-merged, and CLI end-to-end
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_server_rebased_stack_fixture(pathlib.Path(td))
+            local = fx["local"]
+            pre_l2_oid = str(fx["pre_l2_oid"])
+            sj = pathlib.Path(td) / "stack.json"
+            sj.write_text(json.dumps(fx["stack_data"]), encoding="utf-8")
+            snap_file = pathlib.Path(td) / "pre-merge-oids.json"
+            # Verify --snapshot-baseline captures pre-merge remote tracking OID cleanly before merge/fetch
+            r_snap = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check", "--target", str(local), "--stack-json", str(sj), "--snapshot-baseline", str(snap_file)],
+                text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(json.loads(r_snap.stdout)["branches"]["feat/l2"], pre_l2_oid)
+
+            sd_rebase = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": True, "pr": {"number": 223, "state": "OPEN"}},
+                ],
+            }
+            res_sync = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_rebase, pre_merge_oids={"feat/l2": pre_l2_oid}, align_local=True
+            )
+            self.assertEqual(res_sync["action"], "run_stack_sync")
+            self.assertFalse(res_sync["safe_to_skip_sync"])
+
+            sd_done = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": True, "needsRebase": False, "pr": {"number": 223, "state": "MERGED"}},
+                ],
+            }
+            res_done = YH.evaluate_post_merge_stack_sync(local, trunk="main", stack_data=sd_done, fetch_remote=False)
+            self.assertEqual(res_done["action"], "stack_complete_prune")
+            self.assertTrue(res_done["safe_to_skip_sync"])
+
+            # Now run CLI with saved --pre-merge-baseline + --align-local
+            r_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "yh-wf.py"),
+                    "post-merge-sync-check",
+                    "--target",
+                    str(local),
+                    "--trunk",
+                    "main",
+                    "--stack-json",
+                    str(sj),
+                    "--pre-merge-baseline",
+                    str(snap_file),
+                    "--align-local",
+                ],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            out = json.loads(r_cli.stdout)
+            self.assertEqual(out["action"], "align_local_skip_sync")
+            self.assertEqual(out["aligned_branches"], ["feat/l2"])
 
 
 def run_all() -> None:

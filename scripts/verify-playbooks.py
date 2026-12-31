@@ -703,15 +703,31 @@ def verify_plugin_and_skills() -> None:
         "--allow-self-dogfood" in bs_skill_txt and "is_source_repository" in bs_skill_txt,
         "yh-workflow-bootstrap/SKILL.md missing self-dogfood documentation",
     )
+    check(
+        "legacy_ci_audit" in bs_skill_txt
+        and "suggested_contract_paths" in bs_skill_txt
+        and "Option A" in bs_skill_txt
+        and "missing_bottom_stack_guard" in bs_skill_txt,
+        "yh-workflow-bootstrap/SKILL.md missing Stage 1 legacy_ci_audit / Option A remediation guidance",
+    )
     ss_skill_txt = (REPO_ROOT / "skills" / "ship-stack" / "SKILL.md").read_text(encoding="utf-8")
     check(
         "minor-ledger.md" in ss_skill_txt
         and "ISOMORPHIC_STOP_LOSS" in ss_skill_txt
         and "2-5" in ss_skill_txt
         and "--decision" in ss_skill_txt
-        and "human-decisions.md" in ss_skill_txt,
-        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, ISOMORPHIC_STOP_LOSS, or --decision rules",
+        and "human-decisions.md" in ss_skill_txt
+        and "post-merge-sync-check" in ss_skill_txt
+        and "gh stack unstack --local" in ss_skill_txt
+        and ".contract-paths" in ss_skill_txt,
+        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, ISOMORPHIC_STOP_LOSS, --decision, post-merge-sync-check, or worktree reuse rules",
     )
+    for pb_p in (CLI_PB, ORCA_PB):
+        pb_s = pb_p.read_text(encoding="utf-8")
+        check(
+            "post-merge-sync-check" in pb_s and "gh stack unstack --local" in pb_s and "legacy_ci_audit" in pb_s,
+            f"{pb_p.name} missing post-merge-sync-check, worktree reuse SOP, or Stage 1 legacy_ci_audit guidance",
+        )
     if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
         r_sd_chk = subprocess.run(
             [
