@@ -5737,6 +5737,45 @@ _CONTRACT_CAND_REL_RE = re.compile(r"^(?:(?:packages|crates|libs)/shared(?:-[^/]
 _HEX40_OID_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+_CANCEL_MAIN_TRUE_EXPRS = frozenset({
+    "true",
+    "github.event_name != 'push' || !startswith(github.ref, 'refs/tags/')",
+    "!startswith(github.ref, 'refs/tags/') || github.event_name != 'push'",
+    "!startswith(github.ref, 'refs/tags/')",
+    "github.ref_type != 'tag'",
+    "github.event_name != 'push' || github.ref_type != 'tag'",
+    "github.ref_type != 'tag' || github.event_name != 'push'",
+})
+_CANCEL_MAIN_FALSE_ATOMS = frozenset({
+    "false",
+    "github.ref != 'refs/heads/main'",
+    "github.ref != 'refs/heads/master'",
+    "github.ref_name != 'main'",
+    "github.ref_name != 'master'",
+    "github.event_name != 'push'",
+    "github.event_name == 'pull_request'",
+})
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth, bal = 0, True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    bal = False
+                    break
+        if bal and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
 def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
         return False, False
@@ -5750,16 +5789,20 @@ def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool
         return False, False
     if sl == "true":
         return True, True
-    if "${{" not in sl:
+    m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", sl)
+    if not m_expr:
         return False, False
-    if (
-        re.search(r"github\.ref\s*!=\s*['\"]refs/heads/(?:main|master)['\"]", sl)
-        or re.search(r"github\.ref_name\s*!=\s*['\"](?:main|master)['\"]", sl)
-        or (re.search(r"github\.event_name\s*!=\s*['\"]push['\"]", sl) and "refs/tags/" not in sl and "ref_type" not in sl)
-    ):
-        return True, False
-    if "!startswith(github.ref, 'refs/tags/')" in sl or '!startswith(github.ref, "refs/tags/")' in sl or "github.ref_type != 'tag'" in sl or 'github.ref_type != "tag"' in sl:
+    norm = _strip_outer_parens(m_expr.group(1).replace('"', "'"))
+    norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if norm in _CANCEL_MAIN_TRUE_EXPRS:
         return True, True
+    if norm in _CANCEL_MAIN_FALSE_ATOMS:
+        return True, False
+    if " || " not in norm:
+        conjuncts = [_strip_outer_parens(p) for p in norm.split(" && ")]
+        if any(c in _CANCEL_MAIN_FALSE_ATOMS for c in conjuncts):
+            return True, False
     return True, None
 
 
@@ -5805,7 +5848,9 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
         if not isinstance(jv, dict):
             continue
         j_if = str(jv.get("if") or "")
-        if re.search(r"\bbase_ref\b", j_if) and re.search(r"(?:default_branch|['\"](?:main|master)['\"])", j_if):
+        has_base = bool(re.search(r"\bgithub\.(?:base_ref|event\.pull_request\.base\.ref)\s*==\s*(?:github\.event\.repository\.default_branch|['\"](?:main|master)['\"])", j_if))
+        has_non_draft = bool(re.search(r"(?:!\s*github\.event\.pull_request\.draft\b|github\.event\.pull_request\.draft\s*==\s*false\b)", j_if, re.I))
+        if has_base and has_non_draft:
             guarded_any = True
         elif "always()" in j_if and jv.get("needs"):
             continue
@@ -5915,9 +5960,28 @@ def summarize_legacy_ci_audit(payload: Optional[Dict[str, object]]) -> Dict[str,
     return {"workflows": norm, "unfiltered_pr_ci_count": sum(1 for x in norm if x["risk_flag"] == "unfiltered_pr_ci"), "parse_error_count": sum(1 for x in norm if x["risk_flag"] == "parse_error"), "unknown_risk_count": sum(1 for x in norm if x["risk_flag"] == "unknown_risk"), "actionable_workflows_count": sum(1 for x in norm if x["findings"])}
 
 
-def _git_capture(cwd: pathlib.Path, *args: str) -> Tuple[int, str, str]:
-    r = subprocess.run(["git", *args], cwd=str(cwd), text=True, capture_output=True)
+def _git_capture(cwd: pathlib.Path, *args: str, input_text: Optional[str] = None) -> Tuple[int, str, str]:
+    r = subprocess.run(["git", *args], cwd=str(cwd), input=input_text, text=True, capture_output=True)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def _is_valid_branch_name(cwd: pathlib.Path, bname: str) -> bool:
+    if not bname or bname.startswith("-") or any(c.isspace() or ord(c) < 32 for c in bname):
+        return False
+    return _git_capture(cwd, "check-ref-format", "--branch", bname)[0] == 0
+
+
+def _read_exact_ref_oid(cwd: pathlib.Path, ref_name: str) -> Tuple[str, str]:
+    """Return ('ok', oid), ('missing', ''), or ('error', detail). Never conflates read errors with missing refs."""
+    rc, out, err = _git_capture(cwd, "for-each-ref", "--format=%(objectname)", ref_name)
+    if rc != 0:
+        return "error", err or f"for-each-ref failed (rc={rc})"
+    if not out:
+        return "missing", ""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if len(lines) != 1 or not _HEX40_OID_RE.match(lines[0]):
+        return "error", f"malformed ref output for {ref_name}: {out!r}"
+    return "ok", lines[0]
 
 
 def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dict[str, object]]) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
@@ -5939,13 +6003,27 @@ def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "o
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
     _, open_entries = _load_stack_open_entries(target_root, stack_data)
-    out: Dict[str, str] = {}
+    if not open_entries:
+        return {}
+    bnames: List[str] = []
     for br in open_entries:
-        bname = str(br["name"]).strip()
-        rc, oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{bname}")
-        if rc == 0 and _HEX40_OID_RE.match(oid):
-            out[bname] = oid
-    return out
+        bn = str(br["name"]).strip()
+        if not _is_valid_branch_name(target_root, bn):
+            raise ValueError(f"Invalid stack branch name: {bn!r}")
+        bnames.append(bn)
+    ref_args = [f"refs/heads/{bn}" for bn in bnames]
+    rc, out, err = _git_capture(target_root, "ls-remote", "--heads", "--", remote, *ref_args)
+    if rc != 0:
+        raise RuntimeError(f"git ls-remote failed for {remote}: {err or f'rc={rc}'}")
+    live_map: Dict[str, str] = {}
+    for ln in out.splitlines():
+        parts = ln.split("\t", 1)
+        if len(parts) == 2 and _HEX40_OID_RE.match(parts[0].strip()) and parts[1].startswith("refs/heads/"):
+            live_map[parts[1][len("refs/heads/"):]] = parts[0].strip()
+    missing = [bn for bn in bnames if bn not in live_map]
+    if missing:
+        raise RuntimeError(f"Live remote {remote} is missing open stack branch(es): {', '.join(missing)}")
+    return {bn: live_map[bn] for bn in bnames}
 
 
 def evaluate_post_merge_stack_sync(
@@ -5957,7 +6035,7 @@ def evaluate_post_merge_stack_sync(
         raise ValueError(f"Invalid git remote name: {remote!r}")
     rc_st, st_out, st_err = _git_capture(target_root, "status", "--porcelain")
     if rc_st != 0:
-        raise RuntimeError(f"git status failed: {st_err}")
+        return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": st_err or f"git_status_rc_{rc_st}"}
     if st_out:
         return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}
     if fetch_remote:
@@ -5966,41 +6044,52 @@ def evaluate_post_merge_stack_sync(
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
     trunk_name = (trunk or str(stack_data.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
-    if not trunk_name or trunk_name.startswith("-"):
+    if not _is_valid_branch_name(target_root, trunk_name):
         raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
     if not open_entries:
         return {"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}
     trunk_ref = f"refs/remotes/{remote}/{trunk_name}"
-    if _git_capture(target_root, "rev-parse", "--verify", "--quiet", trunk_ref)[0] != 0:
+    t_state, t_oid = _read_exact_ref_oid(target_root, trunk_ref)
+    if t_state == "error":
+        return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}
+    if t_state == "missing":
         return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"missing_remote_trunk:{trunk_ref}"}
-    br_reports, prev_remote_ref = [], trunk_ref
+    br_reports, prev_remote_oid = [], t_oid
     for idx, br in enumerate(open_entries):
         bname = str(br["name"]).strip()
+        if not _is_valid_branch_name(target_root, bname):
+            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"invalid_branch:{bname}"}
         rem_ref, loc_ref = f"refs/remotes/{remote}/{bname}", f"refs/heads/{bname}"
-        rc_ro, rem_oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", rem_ref)
-        if br.get("needsRebase") is not False or rc_ro != 0 or not _HEX40_OID_RE.match(rem_oid):
+        r_state, rem_oid = _read_exact_ref_oid(target_root, rem_ref)
+        if r_state == "error":
+            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}
+        if br.get("needsRebase") is not False or r_state == "missing":
             br_reports.append({"branch": bname, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
-            prev_remote_ref = rem_ref
+            prev_remote_oid = rem_oid if r_state == "ok" else ""
             continue
-        if _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_ref, rem_ref)[0] != 0:
+        if not prev_remote_oid or _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)[0] != 0:
             br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_remote_ref = rem_ref
+            prev_remote_oid = rem_oid
             continue
-        prev_remote_ref = rem_ref
-        rc_lo, loc_oid, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", loc_ref)
-        if rc_lo != 0 or not _HEX40_OID_RE.match(loc_oid):
+        prev_remote_oid = rem_oid
+        l_state, loc_oid = _read_exact_ref_oid(target_root, loc_ref)
+        if l_state == "error":
+            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}
+        if l_state == "missing":
             br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
         elif loc_oid == rem_oid:
             br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
         else:
-            rc_lt, loc_tree, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{loc_ref}^{{tree}}")
-            rc_rt, rem_tree, _ = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{rem_ref}^{{tree}}")
+            rc_lt, loc_tree, lt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{loc_oid}^{{tree}}")
+            rc_rt, rem_tree, rt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{rem_oid}^{{tree}}")
+            if rc_lt != 0 or rc_rt != 0 or not _HEX40_OID_RE.match(loc_tree) or not _HEX40_OID_RE.match(rem_tree):
+                return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": lt_err or rt_err or "tree_read_failed"}
             pre_oid = str((pre_merge_oids or {}).get(bname, "")).strip()
             if not _HEX40_OID_RE.match(pre_oid):
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": rem_oid})
             elif loc_oid != pre_oid:
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
-            elif rc_lt != 0 or rc_rt != 0 or not _HEX40_OID_RE.match(loc_tree) or loc_tree != rem_tree:
+            elif loc_tree != rem_tree:
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
             else:
                 br_reports.append({"branch": bname, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
@@ -6012,17 +6101,25 @@ def evaluate_post_merge_stack_sync(
         return {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
     aligned: List[str] = []
     if align_local:
-        if _git_capture(target_root, "status", "--porcelain")[1]:
+        rc_st2, st_out2, st_err2 = _git_capture(target_root, "status", "--porcelain")
+        if rc_st2 != 0:
+            return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": st_err2 or f"git_status_recheck_rc_{rc_st2}"}
+        if st_out2:
             return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}
-        _, cur_br, _ = _git_capture(target_root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        tx_lines = ["start"]
+        to_align: List[str] = []
         for b in br_reports:
-            if b["status"] not in ("safe_align_non_ff", "local_missing"):
-                continue
-            bn, roid = str(b["branch"]), str(b["remote_oid"])
-            rc_al, _, al_err = _git_capture(target_root, "reset", "--hard", roid) if bn == cur_br else _git_capture(target_root, "branch", "-f", "--", bn, roid)
-            if rc_al != 0:
-                raise RuntimeError(f"Failed to align local branch {bn} to {roid}: {al_err}")
-            aligned.append(bn)
+            if b["status"] == "safe_align_non_ff":
+                tx_lines.append(f"update refs/heads/{b['branch']} {b['remote_oid']} {b['local_oid']}")
+                to_align.append(str(b["branch"]))
+            elif b["status"] == "local_missing":
+                tx_lines.append(f"create refs/heads/{b['branch']} {b['remote_oid']}")
+                to_align.append(str(b["branch"]))
+        tx_lines.extend(["prepare", "commit"])
+        rc_tx, _, tx_err = _git_capture(target_root, "update-ref", "--stdin", input_text="\n".join(tx_lines) + "\n")
+        if rc_tx != 0:
+            return {"action": "abort_concurrent_update", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": tx_err or f"update_ref_rc_{rc_tx}"}
+        aligned = to_align
     return {"action": "align_local_skip_sync", "safe_to_skip_sync": True, "aligned_branches": aligned, "branches": br_reports}
 
 
@@ -9627,32 +9724,7 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     try:
-        bundle_root = resolve_bundle_root()
-        if args.subcmd == "inspect":
-            res = inspect_target(args.target, args.flavor, target_tag=args.tag)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.subcmd == "apply":
-            res = apply_playbook(args)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.subcmd == "configure-reviewer":
-            res = configure_reviewer(args)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.subcmd == "render-stage2-script":
-            flv = resolve_render_flavor(args.flavor, args.target)
-            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
-            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 2\.0 ")[0])
-        elif args.subcmd == "render-agents-template":
-            flv = resolve_render_flavor(args.flavor, args.target)
-            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
-            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 3\.1 ")[0])
-        elif args.subcmd == "render-stage4-script":
-            flv = resolve_render_flavor(args.flavor, args.target)
-            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
-            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 4\.3 ")[0])
-        elif args.subcmd == "install-skills":
-            res = install_local_skills(args.dest, args.claude_commands or None)
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.subcmd == "post-merge-sync-check":
+        if args.subcmd == "post-merge-sync-check":
             target_root, _ = resolve_target_root(args.target)
             stack_data = json.loads(pathlib.Path(args.stack_json).read_text("utf-8")) if args.stack_json else None
             if args.snapshot_baseline:
@@ -9689,6 +9761,32 @@ def main() -> None:
                     align_local=args.align_local,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        bundle_root = resolve_bundle_root()
+        if args.subcmd == "inspect":
+            res = inspect_target(args.target, args.flavor, target_tag=args.tag)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "apply":
+            res = apply_playbook(args)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "configure-reviewer":
+            res = configure_reviewer(args)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.subcmd == "render-stage2-script":
+            flv = resolve_render_flavor(args.flavor, args.target)
+            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
+            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 2\.0 ")[0])
+        elif args.subcmd == "render-agents-template":
+            flv = resolve_render_flavor(args.flavor, args.target)
+            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
+            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 3\.1 ")[0])
+        elif args.subcmd == "render-stage4-script":
+            flv = resolve_render_flavor(args.flavor, args.target)
+            pb = (bundle_root / (ORCA_PLAYBOOK_NAME if flv == "orca" else CLI_PLAYBOOK_NAME)).read_text("utf-8")
+            sys.stdout.write(extract_fenced_blocks_in_section(pb, r"^#### 4\.3 ")[0])
+        elif args.subcmd == "install-skills":
+            res = install_local_skills(args.dest, args.claude_commands or None)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
     except (OSError, ValueError, RuntimeError) as exc:
         sys.stderr.write(f"[ERROR] {exc}\n")
         sys.exit(1)

@@ -111,7 +111,7 @@ python3 "<yh_wf_py_path>" render-agents-template --target "<target_repo_dir>" --
 python3 "<yh_wf_py_path>" render-stage4-script --target "<target_repo_dir>" --flavor auto
 ```
 
-2. Run `/bin/bash -n scripts/local-peer-review.sh && /bin/bash -n scripts/release-preflight.sh` and `scripts/local-peer-review.sh status`, stage only the governance files, and commit them cleanly to the bootstrap/upgrade branch.
+2. Run `/bin/bash -n scripts/local-peer-review.sh && /bin/bash -n scripts/release-preflight.sh` and `scripts/local-peer-review.sh status`, stage only the governance files (plus the exact user-approved legacy workflow paths passed via `APPROVED_LEGACY_CI_FILES` when Option A remediation was explicitly approved in Stage 1; never stage unapproved workflows), and commit them cleanly to the bootstrap/upgrade branch.
 
 3. Check `gh auth status`:
 

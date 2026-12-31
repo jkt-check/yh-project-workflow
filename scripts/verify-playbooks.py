@@ -474,7 +474,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [textwrap.dedent(m.group(1)) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n[ \t]*PY\b", txt, re.S)]
-    check(len(py_blocks) == 20, f"{name}: expected 20 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 21, f"{name}: expected 21 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -707,8 +707,9 @@ def verify_plugin_and_skills() -> None:
         "legacy_ci_audit" in bs_skill_txt
         and "suggested_contract_paths" in bs_skill_txt
         and "Option A" in bs_skill_txt
-        and "missing_bottom_stack_guard" in bs_skill_txt,
-        "yh-workflow-bootstrap/SKILL.md missing Stage 1 legacy_ci_audit / Option A remediation guidance",
+        and "missing_bottom_stack_guard" in bs_skill_txt
+        and "APPROVED_LEGACY_CI_FILES" in bs_skill_txt,
+        "yh-workflow-bootstrap/SKILL.md missing Stage 1 legacy_ci_audit / Option A / APPROVED_LEGACY_CI_FILES guidance",
     )
     ss_skill_txt = (REPO_ROOT / "skills" / "ship-stack" / "SKILL.md").read_text(encoding="utf-8")
     check(
@@ -717,16 +718,20 @@ def verify_plugin_and_skills() -> None:
         and "2-5" in ss_skill_txt
         and "--decision" in ss_skill_txt
         and "human-decisions.md" in ss_skill_txt
-        and "post-merge-sync-check" in ss_skill_txt
+        and "scripts/local-peer-review.sh post-merge-sync-check" in ss_skill_txt
         and "gh stack unstack --local" in ss_skill_txt
         and ".contract-paths" in ss_skill_txt,
-        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, ISOMORPHIC_STOP_LOSS, --decision, post-merge-sync-check, or worktree reuse rules",
+        "skills/ship-stack/SKILL.md missing streaming stack cap, minor ledger, ISOMORPHIC_STOP_LOSS, --decision, local-peer-review.sh post-merge-sync-check, or worktree reuse rules",
     )
     for pb_p in (CLI_PB, ORCA_PB):
         pb_s = pb_p.read_text(encoding="utf-8")
         check(
-            "post-merge-sync-check" in pb_s and "gh stack unstack --local" in pb_s and "legacy_ci_audit" in pb_s,
-            f"{pb_p.name} missing post-merge-sync-check, worktree reuse SOP, or Stage 1 legacy_ci_audit guidance",
+            "scripts/local-peer-review.sh post-merge-sync-check" in pb_s
+            and "gh stack unstack --local" in pb_s
+            and "legacy_ci_audit" in pb_s
+            and "APPROVED_LEGACY_CI_FILES" in pb_s
+            and "#### 4.2c " in pb_s,
+            f"{pb_p.name} missing local-peer-review.sh post-merge-sync-check, worktree reuse SOP, Stage 1 legacy_ci_audit, Stage 4.2c, or APPROVED_LEGACY_CI_FILES guidance",
         )
     if (REPO_ROOT / "scripts" / "local-peer-review.sh").is_file():
         r_sd_chk = subprocess.run(
