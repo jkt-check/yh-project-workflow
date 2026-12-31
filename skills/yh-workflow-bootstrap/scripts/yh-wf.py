@@ -6075,7 +6075,12 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
             jv = norm_jobs[jid]
             j_if = str(jv.get("if") or "").strip()
             j_needs = _normalize_job_needs(jv.get("needs"))
-            if not j_if and j_needs and all(dep in guarded_ids for dep in j_needs):
+            if (
+                not j_if
+                and j_needs
+                and any(dep in guarded_ids for dep in j_needs)
+                and all(dep in guarded_ids or dep in tier_job_ids for dep in j_needs)
+            ):
                 guarded_ids.add(jid)
                 changed = True
     if tier_job_ids and not used_tier_gate:

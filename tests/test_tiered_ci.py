@@ -706,6 +706,18 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier == 'heavy'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo heavy\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-tiered-mixed-needs-ok.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  post-light:\n    needs: [tier, verify-light]\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo post\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-resolver-only-downstream.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  unguarded-post:\n    needs: tier\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo runs-on-skip\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-mixed-needs-always.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  always-post:\n    needs: [tier, verify-light]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo always-runs\n",
+                encoding="utf-8",
+            )
 
             results_by_backend: Dict[str, dict] = {}
             for bk in backends:
@@ -846,8 +858,19 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertTrue(valid_t["has_bottom_stack_guard"], f"[{bk}] valid wired tier workflow must pass!")
                 self.assertEqual(valid_t["findings"], [])
 
+                # [B1] Implicit success() downstream with mixed [tier, verify-light] passes; resolver-only & always() fail!
+                mix_ok = by_f[".github/workflows/ci-tiered-mixed-needs-ok.yml"]
+                self.assertTrue(mix_ok["has_bottom_stack_guard"], f"[{bk}] implicit downstream with needs:[tier, verify-light] must pass!")
+                self.assertEqual(mix_ok["findings"], [])
+                res_only = by_f[".github/workflows/ci-tiered-resolver-only-downstream.yml"]
+                self.assertFalse(res_only["has_bottom_stack_guard"], f"[{bk}] downstream needing only tier resolver must fail!")
+                self.assertIn("missing_bottom_stack_guard", res_only["findings"])
+                mix_alw = by_f[".github/workflows/ci-tiered-mixed-needs-always.yml"]
+                self.assertFalse(mix_alw["has_bottom_stack_guard"], f"[{bk}] mixed needs with if:always() must fail!")
+                self.assertIn("missing_bottom_stack_guard", mix_alw["findings"])
+
                 self.assertEqual(res["unfiltered_pr_ci_count"], 6)
-                self.assertEqual(res["actionable_workflows_count"], 20)
+                self.assertEqual(res["actionable_workflows_count"], 22)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2618,6 +2641,31 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 local, trunk="main", stack_data=sd_a_rebase_b_amend, pre_merge_oids={"feat/l2": pre_l2, "feat/l3": pre_l3}, fetch_remote=False, align_local=True
             )
             self.assertEqual(r_q2b["action"], "abort_unverified_local", r_q2b)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), amended_l3)
+
+            # [B2] Same single branch simultaneously has needsRebase=True AND local amend -> MUST abort_unverified_local (both Python & Bash)!
+            sd_same_branch_rebase_amend = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l3", "isMerged": False, "needsRebase": True, "pr": {"number": 224, "state": "OPEN"}},
+                ],
+            }
+            r_b2_same = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_same_branch_rebase_amend, pre_merge_oids={"feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_b2_same["action"], "abort_unverified_local", r_b2_same)
+            self.assertFalse(r_b2_same["safe_to_skip_sync"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), amended_l3)
+            sj_b2_same = td_p / "b2_same_branch.json"
+            sj_b2_same.write_text(json.dumps(sd_same_branch_rebase_amend), encoding="utf-8")
+            r_lpr_b2_same = subprocess.run(
+                ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--no-fetch", "--stack-json", str(sj_b2_same), "--pre-merge-oids", f"feat/l3={pre_l3}", "--align-local"],
+                cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+            )
+            lpr_b2_out = json.loads(r_lpr_b2_same.stdout)
+            self.assertEqual(lpr_b2_out["action"], "abort_unverified_local", lpr_b2_out)
+            self.assertFalse(lpr_b2_out["safe_to_skip_sync"])
             self.assertEqual(self._git(local, "rev-parse", "feat/l3"), amended_l3)
 
             # [Q2.c] Branch A remote_branch_missing + Branch B locally unpushed commit -> MUST abort_unverified_local!
