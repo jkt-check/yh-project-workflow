@@ -656,6 +656,26 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  j:\n    if: ${{ !github.event.pull_request.draft && github.base_ref == 'main' }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-always-needs-bypass.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  gate:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n  test:\n    needs: gate\n    if: always()\n    runs-on: [self-hosted, macOS]\n    steps:\n      - run: echo test\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-rogue-job.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 'classify_pr_tier('\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  rogue:\n    needs: tier\n    if: always()\n    runs-on: self-hosted\n    steps:\n      - run: echo rogue\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-partial-job-concurrency.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  j1:\n    concurrency:\n      group: j1-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j1\n  j2:\n    runs-on: self-hosted\n    steps:\n      - run: echo j2\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-job-override-cancel-false.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: top-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  j1:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j1\n  j2:\n    concurrency:\n      group: j2-${{ github.ref }}\n      cancel-in-progress: false\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j2\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-guarded-downstream-implicit.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  gate:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n  deploy:\n    needs: gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo deploy\n",
+                encoding="utf-8",
+            )
 
             results_by_backend: Dict[str, dict] = {}
             for bk in backends:
@@ -738,8 +758,32 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertTrue(ok_pr_e["has_bottom_stack_guard"], f"[{bk}] valid PR-only !draft && base_ref guard must pass!")
                 self.assertEqual(ok_pr_e["findings"], [])
 
+                # [Q3] Partial job coverage: needs+always(), tiered+rogue job, partial job concurrency, job cancel override, and valid implicit downstream skip
+                alw_e = by_f[".github/workflows/ci-always-needs-bypass.yml"]
+                self.assertFalse(alw_e["has_bottom_stack_guard"], f"[{bk}] needs + if: always() must NOT pass bottom-stack guard!")
+                self.assertIn("missing_bottom_stack_guard", alw_e["findings"])
+                self.assertIn("self_hosted_contention_risk", alw_e["findings"])
+
+                rogue_e = by_f[".github/workflows/ci-tiered-rogue-job.yml"]
+                self.assertFalse(rogue_e["has_bottom_stack_guard"], f"[{bk}] tiered workflow with rogue always() job must NOT pass!")
+                self.assertIn("missing_bottom_stack_guard", rogue_e["findings"])
+                self.assertIn("self_hosted_contention_risk", rogue_e["findings"])
+
+                pconc_e = by_f[".github/workflows/ci-partial-job-concurrency.yml"]
+                self.assertIs(pconc_e["cancels_main_push"], False, f"[{bk}] unguarded job without concurrency must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pconc_e["findings"])
+                self.assertIn("self_hosted_contention_risk", pconc_e["findings"])
+
+                jover_e = by_f[".github/workflows/ci-job-override-cancel-false.yml"]
+                self.assertIs(jover_e["cancels_main_push"], False, f"[{bk}] job-level cancel-in-progress:false override must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", jover_e["findings"])
+
+                imp_e = by_f[".github/workflows/ci-guarded-downstream-implicit.yml"]
+                self.assertTrue(imp_e["has_bottom_stack_guard"], f"[{bk}] implicit success() downstream job of guarded upstream should pass!")
+                self.assertEqual(imp_e["findings"], [])
+
                 self.assertEqual(res["unfiltered_pr_ci_count"], 4)
-                self.assertEqual(res["actionable_workflows_count"], 10)
+                self.assertEqual(res["actionable_workflows_count"], 14)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2383,6 +2427,113 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                     self.assertEqual(al_out["aligned_branches"], ["feat/l2"])
                     self.assertEqual(self._git(repo, "rev-parse", "feat/l2"), server_l2_oid)
                     self.assertEqual(self._git(repo, "status", "--porcelain"), "")
+
+    def test_q1_q2_malformed_stack_and_mixed_anomaly_precedence(self) -> None:
+        # [Q1] Malformed stack JSON or missing/invalid branch entries MUST abort_invalid_stack (NEVER stack_complete_prune!)
+        lpr_sh = REPO_ROOT / "scripts" / "local-peer-review.sh"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fx = self._build_server_rebased_stack_fixture(td_p, with_layer3=True)
+            local = fx["local"]
+            pre_l2, pre_l3 = str(fx["pre_l2_oid"]), str(fx["pre_l3_oid"])
+            self._git(local, "fetch", "origin")
+
+            malformed_payloads = [
+                {"trunk": "main", "branches": [{"isMerged": False, "pr": {"state": "OPEN"}, "needsRebase": True}]},
+                {"trunk": "main", "branches": []},
+                {"trunk": "main", "branches": None},
+                {"trunk": "main", "branches": ["not-a-dict"]},
+                {"trunk": "main", "branches": [{"name": "-evil", "isMerged": False, "pr": {"state": "OPEN"}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [
+                    {"name": "feat/l2", "isMerged": False, "pr": {"state": "OPEN"}, "needsRebase": False},
+                    {"name": "feat/l2", "isMerged": False, "pr": {"state": "OPEN"}, "needsRebase": False},
+                ]},
+                {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": "false", "pr": {"state": "OPEN"}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "pr": "OPEN", "needsRebase": False}]},
+            ]
+            for idx, bad_sd in enumerate(malformed_payloads):
+                res_bad = YH.evaluate_post_merge_stack_sync(local, trunk="main", stack_data=bad_sd, fetch_remote=False, align_local=True)
+                self.assertEqual(res_bad["action"], "abort_invalid_stack", f"yh-wf payload #{idx}: {res_bad}")
+                self.assertFalse(res_bad["safe_to_skip_sync"])
+                if bad_sd.get("branches") != []:
+                    with self.assertRaises(ValueError):
+                        YH.snapshot_stack_pre_merge_oids(local, stack_data=bad_sd)
+                sj_p = td_p / f"bad_{idx}.json"
+                sj_p.write_text(json.dumps(bad_sd), encoding="utf-8")
+                r_lpr = subprocess.run(
+                    ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--no-fetch", "--stack-json", str(sj_p)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                lpr_out = json.loads(r_lpr.stdout)
+                self.assertEqual(lpr_out["action"], "abort_invalid_stack", f"lpr payload #{idx}: {lpr_out}")
+                self.assertFalse(lpr_out["safe_to_skip_sync"])
+
+            # [Q2.a] Branch A missing baseline + Branch B needsRebase=True -> MUST abort_unverified_local (NEVER run_stack_sync!)
+            sd_a_unv_b_rebase = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"number": 223, "state": "OPEN"}},
+                    {"name": "feat/l3", "isMerged": False, "needsRebase": True, "pr": {"number": 224, "state": "OPEN"}},
+                ],
+            }
+            r_q2a = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_a_unv_b_rebase, pre_merge_oids={"feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_q2a["action"], "abort_unverified_local", r_q2a)
+            self.assertFalse(r_q2a["safe_to_skip_sync"])
+            sj_q2a = td_p / "q2a.json"
+            sj_q2a.write_text(json.dumps(sd_a_unv_b_rebase), encoding="utf-8")
+            r_lpr_q2a = subprocess.run(
+                ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--no-fetch", "--stack-json", str(sj_q2a), "--pre-merge-oids", f"feat/l3={pre_l3}", "--align-local"],
+                cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(json.loads(r_lpr_q2a.stdout)["action"], "abort_unverified_local")
+
+            # [Q2.b] Branch A needsRebase=True + Branch B locally amended -> MUST abort_unverified_local!
+            self._git(local, "checkout", "feat/l3")
+            self._git(local, "commit", "--amend", "-m", "local amend on l3")
+            amended_l3 = self._git(local, "rev-parse", "feat/l3")
+            sd_a_rebase_b_amend = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": True, "pr": {"number": 223, "state": "OPEN"}},
+                    {"name": "feat/l3", "isMerged": False, "needsRebase": False, "pr": {"number": 224, "state": "OPEN"}},
+                ],
+            }
+            r_q2b = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_a_rebase_b_amend, pre_merge_oids={"feat/l2": pre_l2, "feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_q2b["action"], "abort_unverified_local", r_q2b)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), amended_l3)
+
+            # [Q2.c] Branch A remote_branch_missing + Branch B locally unpushed commit -> MUST abort_unverified_local!
+            (local / "unpushed.txt").write_text("unpushed\n", encoding="utf-8")
+            self._git(local, "add", "unpushed.txt")
+            self._git(local, "commit", "-m", "unpushed local commit on l3")
+            unpushed_l3 = self._git(local, "rev-parse", "feat/l3")
+            self._git(local, "update-ref", "-d", "refs/remotes/origin/feat/l2")
+            sd_a_missing_b_unpushed = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"number": 223, "state": "OPEN"}},
+                    {"name": "feat/l3", "isMerged": False, "needsRebase": False, "pr": {"number": 224, "state": "OPEN"}},
+                ],
+            }
+            r_q2c = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_a_missing_b_unpushed, pre_merge_oids={"feat/l2": pre_l2, "feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_q2c["action"], "abort_unverified_local", r_q2c)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
+            sj_q2c = td_p / "q2c.json"
+            sj_q2c.write_text(json.dumps(sd_a_missing_b_unpushed), encoding="utf-8")
+            r_lpr_q2c = subprocess.run(
+                ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--no-fetch", "--stack-json", str(sj_q2c), "--pre-merge-oids", f"feat/l2={pre_l2},feat/l3={pre_l3}", "--align-local"],
+                cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(json.loads(r_lpr_q2c.stdout)["action"], "abort_unverified_local")
 
 
 def run_all() -> None:

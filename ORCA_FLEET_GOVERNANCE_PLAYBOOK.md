@@ -4982,12 +4982,41 @@ def load_open_entries(cwd, stack_json_path):
         if r.returncode != 0:
             raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
         data = json.loads(r.stdout)
-    entries = [
-        br for br in (data.get("branches") or [])
-        if isinstance(br, dict) and not br.get("isMerged")
-        and str((br.get("pr") if isinstance(br.get("pr"), dict) else {}).get("state", "")).upper() not in ("MERGED", "CLOSED")
-        and str(br.get("name") or "").strip() and not str(br.get("name") or "").strip().startswith("-")
-    ]
+    if not isinstance(data, dict):
+        raise ValueError("malformed_stack_json:root_not_object")
+    raw_trunk = data.get("trunk")
+    if raw_trunk is not None and not isinstance(raw_trunk, str):
+        raise ValueError("malformed_stack_json:invalid_trunk")
+    raw_branches = data.get("branches")
+    if not isinstance(raw_branches, list) or not raw_branches:
+        raise ValueError("malformed_stack_json:branches_missing_or_empty")
+    entries = []
+    seen = set()
+    for idx, br in enumerate(raw_branches):
+        if not isinstance(br, dict):
+            raise ValueError(f"malformed_stack_entry:{idx}:not_object")
+        raw_name = br.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"malformed_stack_entry:{idx}:missing_branch_name")
+        bn = raw_name.strip()
+        if not bn or bn.startswith("-") or bn != raw_name:
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
+        if bn in seen:
+            raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bn}")
+        seen.add(bn)
+        is_merged = br.get("isMerged")
+        if is_merged is not None and not isinstance(is_merged, bool):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_isMerged")
+        pr_obj = br.get("pr")
+        if pr_obj is not None and not isinstance(pr_obj, dict):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr")
+        raw_state = pr_obj.get("state") if isinstance(pr_obj, dict) else None
+        if raw_state is not None and not isinstance(raw_state, str):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
+        state_up = (raw_state or "").strip().upper()
+        if is_merged is True or state_up in ("MERGED", "CLOSED"):
+            continue
+        entries.append(br)
     return data, entries
 
 
@@ -5073,7 +5102,11 @@ def main():
         if rc_f != 0:
             print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
             return
-    data, open_entries = load_open_entries(cwd, args.stack_json)
+    try:
+        data, open_entries = load_open_entries(cwd, args.stack_json)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(json.dumps({"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return
     trunk_name = (args.trunk or str(data.get("trunk") or "") or detect_trunk(cwd, args.remote)).strip()
     if not valid_branch(cwd, trunk_name):
         raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
@@ -5098,31 +5131,38 @@ def main():
         if r_state == "error":
             print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}, ensure_ascii=False, indent=2))
             return
-        if br.get("needsRebase") is not False or r_state == "missing":
-            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
-            prev_oid = rem_oid if r_state == "ok" else ""
+        sync_reason = None
+        if br.get("needsRebase") is not False:
+            sync_reason = "needs_rebase"
+        elif r_state == "missing":
+            sync_reason = "remote_branch_missing"
+        elif not prev_oid:
+            sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+        else:
+            rc_anc, _, anc_err = git_run(cwd, "merge-base", "--is-ancestor", prev_oid, rem_oid)
+            if rc_anc > 1 or rc_anc < 0:
+                print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}, ensure_ascii=False, indent=2))
+                return
+            if rc_anc == 1:
+                sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+        prev_oid = rem_oid if r_state == "ok" else ""
+        if r_state == "missing":
+            br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
             continue
-        if not prev_oid:
-            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_oid = rem_oid
-            continue
-        rc_anc, _, anc_err = git_run(cwd, "merge-base", "--is-ancestor", prev_oid, rem_oid)
-        if rc_anc > 1 or rc_anc < 0:
-            print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}, ensure_ascii=False, indent=2))
-            return
-        if rc_anc == 1:
-            br_reports.append({"branch": bn, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_oid = rem_oid
-            continue
-        prev_oid = rem_oid
         l_state, loc_oid = read_ref_oid(cwd, f"refs/heads/{bn}")
         if l_state == "error":
             print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}, ensure_ascii=False, indent=2))
             return
         if l_state == "missing":
-            br_reports.append({"branch": bn, "status": "local_missing", "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bn, "status": "local_missing", "remote_oid": rem_oid})
         elif loc_oid == rem_oid:
-            br_reports.append({"branch": bn, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bn, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
         else:
             rc_lt, loc_tree, lt_err = git_run(cwd, "rev-parse", "--verify", "--quiet", f"{loc_oid}^{{tree}}")
             rc_rt, rem_tree, rt_err = git_run(cwd, "rev-parse", "--verify", "--quiet", f"{rem_oid}^{{tree}}")
@@ -5136,12 +5176,14 @@ def main():
                 br_reports.append({"branch": bn, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
             elif loc_tree != rem_tree:
                 br_reports.append({"branch": bn, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
+            elif sync_reason:
+                br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
             else:
                 br_reports.append({"branch": bn, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
-    if any(b["status"] == "needs_sync" for b in br_reports):
-        res = {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
-    elif any(b["status"] == "unverified_local" for b in br_reports):
+    if any(b["status"] == "unverified_local" for b in br_reports):
         res = {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    elif any(b["status"] == "needs_sync" for b in br_reports):
+        res = {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
     elif all(b["status"] == "already_aligned" for b in br_reports):
         res = {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
     else:

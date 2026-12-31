@@ -5898,28 +5898,63 @@ def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
     return False
 
 
+def _normalize_job_needs(raw_needs: object) -> List[str]:
+    if isinstance(raw_needs, str) and raw_needs.strip():
+        return [raw_needs.strip()]
+    if isinstance(raw_needs, list):
+        return [x.strip() for x in raw_needs if isinstance(x, str) and x.strip()]
+    return []
+
+
 def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         return False
-    has_tier_core = any(
-        isinstance(st, dict) and isinstance(st.get("run"), str) and ("YH_TIERED_CI_SHARED_CORE_START" in st["run"] or "classify_pr_tier(" in st["run"])
-        for jv in jobs.values() if isinstance(jv, dict) for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
-    )
-    if has_tier_core and any(isinstance(jv, dict) and re.search(r"needs\.[A-Za-z0-9_-]+\.outputs\.tier\b", str(jv.get("if") or "")) for jv in jobs.values()):
-        return True
-    guarded_any = False
-    for jv in jobs.values():
-        if not isinstance(jv, dict):
-            continue
+    if any(not isinstance(jv, dict) for jv in jobs.values()):
+        return False
+    tier_job_ids: Set[str] = {
+        str(jid)
+        for jid, jv in jobs.items()
+        if any(
+            isinstance(st, dict)
+            and isinstance(st.get("run"), str)
+            and ("YH_TIERED_CI_SHARED_CORE_START" in st["run"] or "classify_pr_tier(" in st["run"])
+            for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
+        )
+    }
+    non_resolver_ids = [str(jid) for jid in jobs.keys() if str(jid) not in tier_job_ids]
+    if not non_resolver_ids:
+        return False
+    guarded_ids: Set[str] = set()
+    used_tier_gate = False
+    for jid in non_resolver_ids:
+        jv = jobs[jid]
         j_if = str(jv.get("if") or "")
+        j_needs = _normalize_job_needs(jv.get("needs"))
         if _is_canonical_bottom_stack_guard_if(j_if):
-            guarded_any = True
-        elif "always()" in j_if and jv.get("needs"):
-            continue
-        else:
-            return False
-    return guarded_any
+            guarded_ids.add(jid)
+        elif (
+            tier_job_ids
+            and not re.search(r"\b(?:always|failure|cancelled)\s*\(", j_if, re.I)
+            and any(tid in j_needs and re.search(rf"needs\.{re.escape(tid)}\.outputs\.tier\b", j_if) for tid in tier_job_ids)
+        ):
+            guarded_ids.add(jid)
+            used_tier_gate = True
+    changed = True
+    while changed:
+        changed = False
+        for jid in non_resolver_ids:
+            if jid in guarded_ids:
+                continue
+            jv = jobs[jid]
+            j_if = str(jv.get("if") or "").strip()
+            j_needs = _normalize_job_needs(jv.get("needs"))
+            if not j_if and j_needs and all(dep in guarded_ids for dep in j_needs):
+                guarded_ids.add(jid)
+                changed = True
+    if tier_job_ids and not used_tier_gate:
+        return False
+    return all(jid in guarded_ids for jid in non_resolver_ids)
 
 
 def detect_contract_path_candidates(target_root: pathlib.Path) -> List[str]:
@@ -5976,12 +6011,25 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
             pr_types = [str(pr_t).lower()] if isinstance(pr_t, str) else ([str(t).lower() for t in pr_t] if isinstance(pr_t, list) else [])
             trig_meta = bool(trig_pr and any(t in ("edited", "labeled", "unlabeled") for t in pr_types))
             jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-            if isinstance(doc.get("concurrency"), dict):
-                has_cancel, cancels_main_raw = _eval_cancel_in_progress_expr(doc["concurrency"])
+            top_conc = doc.get("concurrency") if isinstance(doc.get("concurrency"), dict) else None
+            job_vals = list(jobs.values())
+            if job_vals:
+                j_evals = []
+                for jv in job_vals:
+                    if not isinstance(jv, dict):
+                        j_evals.append((False, False))
+                    elif "concurrency" in jv:
+                        j_evals.append(_eval_cancel_in_progress_expr(jv["concurrency"]) if isinstance(jv.get("concurrency"), dict) else (False, False))
+                    elif top_conc is not None:
+                        j_evals.append(_eval_cancel_in_progress_expr(top_conc))
+                    else:
+                        j_evals.append((False, False))
+                has_cancel = all(x[0] for x in j_evals)
+                cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if all(x[1] is True for x in j_evals) else None)
+            elif top_conc is not None:
+                has_cancel, cancels_main_raw = _eval_cancel_in_progress_expr(top_conc)
             else:
-                j_evals = [_eval_cancel_in_progress_expr(jv.get("concurrency")) for jv in jobs.values() if isinstance(jv, dict) and isinstance(jv.get("concurrency"), dict)]
-                has_cancel = any(x[0] for x in j_evals)
-                cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if j_evals and all(x[1] is True for x in j_evals) else (None if j_evals else False))
+                has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
             has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc) if trig_pr else None
             uses_self_hosted = any(
@@ -6061,12 +6109,41 @@ def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dic
         if r.returncode != 0:
             raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
         stack_data = json.loads(r.stdout)
-    open_entries = [
-        br for br in (stack_data.get("branches") or [])
-        if isinstance(br, dict) and not br.get("isMerged")
-        and str((br.get("pr") if isinstance(br.get("pr"), dict) else {}).get("state", "")).upper() not in ("MERGED", "CLOSED")
-        and str(br.get("name") or "").strip() and not str(br.get("name") or "").strip().startswith("-")
-    ]
+    if not isinstance(stack_data, dict):
+        raise ValueError("malformed_stack_json:root_not_object")
+    raw_trunk = stack_data.get("trunk")
+    if raw_trunk is not None and not isinstance(raw_trunk, str):
+        raise ValueError("malformed_stack_json:invalid_trunk")
+    raw_branches = stack_data.get("branches")
+    if not isinstance(raw_branches, list) or not raw_branches:
+        raise ValueError("malformed_stack_json:branches_missing_or_empty")
+    open_entries: List[Dict[str, object]] = []
+    seen_names: Set[str] = set()
+    for idx, br in enumerate(raw_branches):
+        if not isinstance(br, dict):
+            raise ValueError(f"malformed_stack_entry:{idx}:not_object")
+        raw_name = br.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"malformed_stack_entry:{idx}:missing_branch_name")
+        bname = raw_name.strip()
+        if not bname or bname.startswith("-") or bname != raw_name:
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
+        if bname in seen_names:
+            raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bname}")
+        seen_names.add(bname)
+        is_merged = br.get("isMerged")
+        if is_merged is not None and not isinstance(is_merged, bool):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_isMerged")
+        pr_obj = br.get("pr")
+        if pr_obj is not None and not isinstance(pr_obj, dict):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr")
+        raw_state = pr_obj.get("state") if isinstance(pr_obj, dict) else None
+        if raw_state is not None and not isinstance(raw_state, str):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
+        state_up = (raw_state or "").strip().upper()
+        if is_merged is True or state_up in ("MERGED", "CLOSED"):
+            continue
+        open_entries.append(br)
     return stack_data, open_entries
 
 
@@ -6113,7 +6190,10 @@ def evaluate_post_merge_stack_sync(
         rc_f, _, f_err = _git_capture(target_root, "fetch", "--", remote)
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
-    stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
+    try:
+        stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return {"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}
     trunk_name = (trunk or str(stack_data.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
     if not _is_valid_branch_name(target_root, trunk_name):
         raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
@@ -6134,29 +6214,36 @@ def evaluate_post_merge_stack_sync(
         r_state, rem_oid = _read_exact_ref_oid(target_root, rem_ref)
         if r_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}
-        if br.get("needsRebase") is not False or r_state == "missing":
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
-            prev_remote_oid = rem_oid if r_state == "ok" else ""
+        sync_reason: Optional[str] = None
+        if br.get("needsRebase") is not False:
+            sync_reason = "needs_rebase"
+        elif r_state == "missing":
+            sync_reason = "remote_branch_missing"
+        elif not prev_remote_oid:
+            sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+        else:
+            rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
+            if rc_anc > 1 or rc_anc < 0:
+                return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}
+            if rc_anc == 1:
+                sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+        prev_remote_oid = rem_oid if r_state == "ok" else ""
+        if r_state == "missing":
+            br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
             continue
-        if not prev_remote_oid:
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_remote_oid = rem_oid
-            continue
-        rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
-        if rc_anc > 1 or rc_anc < 0:
-            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}
-        if rc_anc == 1:
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_remote_oid = rem_oid
-            continue
-        prev_remote_oid = rem_oid
         l_state, loc_oid = _read_exact_ref_oid(target_root, loc_ref)
         if l_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}
         if l_state == "missing":
-            br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
         elif loc_oid == rem_oid:
-            br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
         else:
             rc_lt, loc_tree, lt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{loc_oid}^{{tree}}")
             rc_rt, rem_tree, rt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{rem_oid}^{{tree}}")
@@ -6169,12 +6256,14 @@ def evaluate_post_merge_stack_sync(
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
             elif loc_tree != rem_tree:
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
+            elif sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
             else:
                 br_reports.append({"branch": bname, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
-    if any(b["status"] == "needs_sync" for b in br_reports):
-        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
     if any(b["status"] == "unverified_local" for b in br_reports):
         return {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    if any(b["status"] == "needs_sync" for b in br_reports):
+        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
     if all(b["status"] == "already_aligned" for b in br_reports):
         return {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
     aligned: List[str] = []
