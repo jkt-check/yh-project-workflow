@@ -5853,8 +5853,8 @@ _GUARD_PR_BOTTOM_CONJUNCTIONS = frozenset(
 )
 
 
-def _split_top_level_or(expr: str) -> List[str]:
-    parts, buf, depth, i, n = [], [], 0, 0, len(expr)
+def _split_top_level_op(expr: str, op: str) -> List[str]:
+    parts, buf, depth, i, n, olen = [], [], 0, 0, len(expr), len(op)
     while i < n:
         ch = expr[i]
         if ch == "(":
@@ -5865,15 +5865,51 @@ def _split_top_level_or(expr: str) -> List[str]:
             depth = max(0, depth - 1)
             buf.append(ch)
             i += 1
-        elif depth == 0 and expr[i:i + 4] == " || ":
+        elif depth == 0 and expr[i:i + olen] == op:
             parts.append("".join(buf).strip())
             buf = []
-            i += 4
+            i += olen
         else:
             buf.append(ch)
             i += 1
     parts.append("".join(buf).strip())
     return parts
+
+
+def _split_top_level_or(expr: str) -> List[str]:
+    return _split_top_level_op(expr, " || ")
+
+
+def _is_canonical_tier_gate_if(raw_if: str, j_needs: List[str], tier_job_ids: Set[str]) -> bool:
+    s = re.sub(r"\s+", " ", raw_if.strip().lower())
+    if not s or re.search(r"\b(?:always|failure|cancelled)\s*\(", s):
+        return False
+    m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s)
+    if m_expr:
+        s = m_expr.group(1)
+    norm = _strip_outer_parens(s.replace('"', "'"))
+    norm = re.sub(r"!\s+(?=github\.|needs\.)", "!", norm)
+    norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
+    norm = _strip_outer_parens(re.sub(r"\s+", " ", norm).strip())
+    needs_low = {n.lower() for n in j_needs}
+    allowed_atoms: Set[str] = set()
+    for tid in tier_job_ids:
+        tl = tid.lower()
+        if tl in needs_low:
+            ref = f"needs.{tl}.outputs.tier"
+            for tier_val in ("'light'", "'heavy'"):
+                allowed_atoms.add(f"{ref} == {tier_val}")
+                allowed_atoms.add(f"{tier_val} == {ref}")
+    if not allowed_atoms:
+        return False
+    or_branches = [_strip_outer_parens(p) for p in _split_top_level_op(norm, " || ")]
+    if not or_branches:
+        return False
+    for br in or_branches:
+        conjuncts = [_strip_outer_parens(c) for c in _split_top_level_op(br, " && ")]
+        if not any(c in allowed_atoms for c in conjuncts):
+            return False
+    return True
 
 
 def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
@@ -5910,11 +5946,17 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         return False
-    if any(not isinstance(jv, dict) for jv in jobs.values()):
-        return False
+    norm_jobs: Dict[str, Dict[str, object]] = {}
+    for raw_k, jv in jobs.items():
+        if not isinstance(jv, dict):
+            return False
+        sk = str(raw_k)
+        if sk in norm_jobs:
+            return False
+        norm_jobs[sk] = jv
     tier_job_ids: Set[str] = {
-        str(jid)
-        for jid, jv in jobs.items()
+        jid
+        for jid, jv in norm_jobs.items()
         if any(
             isinstance(st, dict)
             and isinstance(st.get("run"), str)
@@ -5922,22 +5964,18 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
             for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
         )
     }
-    non_resolver_ids = [str(jid) for jid in jobs.keys() if str(jid) not in tier_job_ids]
+    non_resolver_ids = [jid for jid in norm_jobs.keys() if jid not in tier_job_ids]
     if not non_resolver_ids:
         return False
     guarded_ids: Set[str] = set()
     used_tier_gate = False
     for jid in non_resolver_ids:
-        jv = jobs[jid]
+        jv = norm_jobs[jid]
         j_if = str(jv.get("if") or "")
         j_needs = _normalize_job_needs(jv.get("needs"))
         if _is_canonical_bottom_stack_guard_if(j_if):
             guarded_ids.add(jid)
-        elif (
-            tier_job_ids
-            and not re.search(r"\b(?:always|failure|cancelled)\s*\(", j_if, re.I)
-            and any(tid in j_needs and re.search(rf"needs\.{re.escape(tid)}\.outputs\.tier\b", j_if) for tid in tier_job_ids)
-        ):
+        elif tier_job_ids and _is_canonical_tier_gate_if(j_if, j_needs, tier_job_ids):
             guarded_ids.add(jid)
             used_tier_gate = True
     changed = True
@@ -5946,7 +5984,7 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
         for jid in non_resolver_ids:
             if jid in guarded_ids:
                 continue
-            jv = jobs[jid]
+            jv = norm_jobs[jid]
             j_if = str(jv.get("if") or "").strip()
             j_needs = _normalize_job_needs(jv.get("needs"))
             if not j_if and j_needs and all(dep in guarded_ids for dep in j_needs):
@@ -6103,17 +6141,35 @@ def _read_exact_ref_oid(cwd: pathlib.Path, ref_name: str) -> Tuple[str, str]:
     return "ok", exact[0]
 
 
-def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dict[str, object]]) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
-    if stack_data is None:
+_STACK_DATA_UNSET = object()
+
+
+def _load_stack_open_entries(
+    target_root: pathlib.Path,
+    stack_data: object = _STACK_DATA_UNSET,
+    *,
+    stack_json_path: str = "",
+) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
+    if stack_json_path:
+        raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
+        try:
+            stack_data = json.loads(raw_txt)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
+    elif stack_data is _STACK_DATA_UNSET:
         r = subprocess.run(["gh", "stack", "view", "--json"], cwd=str(target_root), text=True, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
-        stack_data = json.loads(r.stdout)
+        try:
+            stack_data = json.loads(r.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
     if not isinstance(stack_data, dict):
         raise ValueError("malformed_stack_json:root_not_object")
-    raw_trunk = stack_data.get("trunk")
-    if raw_trunk is not None and not isinstance(raw_trunk, str):
-        raise ValueError("malformed_stack_json:invalid_trunk")
+    if "trunk" in stack_data:
+        raw_trunk = stack_data["trunk"]
+        if not isinstance(raw_trunk, str) or raw_trunk != raw_trunk.strip() or not _is_valid_branch_name(target_root, raw_trunk):
+            raise ValueError(f"malformed_stack_json:invalid_trunk:{raw_trunk!r}")
     raw_branches = stack_data.get("branches")
     if not isinstance(raw_branches, list) or not raw_branches:
         raise ValueError("malformed_stack_json:branches_missing_or_empty")
@@ -6125,40 +6181,46 @@ def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dic
         raw_name = br.get("name")
         if not isinstance(raw_name, str):
             raise ValueError(f"malformed_stack_entry:{idx}:missing_branch_name")
-        bname = raw_name.strip()
-        if not bname or bname.startswith("-") or bname != raw_name:
+        if raw_name != raw_name.strip() or not _is_valid_branch_name(target_root, raw_name):
             raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
+        bname = raw_name
         if bname in seen_names:
             raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bname}")
         seen_names.add(bname)
-        is_merged = br.get("isMerged")
-        if is_merged is not None and not isinstance(is_merged, bool):
+        if "isMerged" in br and not isinstance(br["isMerged"], bool):
             raise ValueError(f"malformed_stack_entry:{idx}:invalid_isMerged")
-        pr_obj = br.get("pr")
-        if pr_obj is not None and not isinstance(pr_obj, dict):
-            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr")
-        raw_state = pr_obj.get("state") if isinstance(pr_obj, dict) else None
-        if raw_state is not None and not isinstance(raw_state, str):
-            raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
-        state_up = (raw_state or "").strip().upper()
+        if "needsRebase" in br and not isinstance(br["needsRebase"], bool):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_needsRebase")
+        state_up = ""
+        if "pr" in br:
+            pr_obj = br["pr"]
+            if not isinstance(pr_obj, dict):
+                raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr")
+            if "state" in pr_obj:
+                raw_state = pr_obj["state"]
+                if not isinstance(raw_state, str) or not raw_state.strip():
+                    raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
+                state_up = raw_state.strip().upper()
+        is_merged = br.get("isMerged", False)
         if is_merged is True or state_up in ("MERGED", "CLOSED"):
             continue
         open_entries.append(br)
     return stack_data, open_entries
 
 
-def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "origin", stack_data: Optional[Dict[str, object]] = None) -> Dict[str, str]:
+def snapshot_stack_pre_merge_oids(
+    target_root: pathlib.Path,
+    *,
+    remote: str = "origin",
+    stack_data: object = _STACK_DATA_UNSET,
+    stack_json_path: str = "",
+) -> Dict[str, str]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
-    _, open_entries = _load_stack_open_entries(target_root, stack_data)
+    _, open_entries = _load_stack_open_entries(target_root, stack_data, stack_json_path=stack_json_path)
     if not open_entries:
         return {}
-    bnames: List[str] = []
-    for br in open_entries:
-        bn = str(br["name"]).strip()
-        if not _is_valid_branch_name(target_root, bn):
-            raise ValueError(f"Invalid stack branch name: {bn!r}")
-        bnames.append(bn)
+    bnames: List[str] = [str(br["name"]) for br in open_entries]
     ref_args = [f"refs/heads/{bn}" for bn in bnames]
     rc, out, err = _git_capture(target_root, "ls-remote", "--heads", "--", remote, *ref_args)
     if rc != 0:
@@ -6176,7 +6238,8 @@ def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "o
 
 def evaluate_post_merge_stack_sync(
     target_root: pathlib.Path, *, remote: str = "origin", trunk: str = "",
-    stack_data: Optional[Dict[str, object]] = None, pre_merge_oids: Optional[Dict[str, str]] = None,
+    stack_data: object = _STACK_DATA_UNSET, stack_json_path: str = "",
+    pre_merge_oids: Optional[Dict[str, str]] = None,
     fetch_remote: bool = True, align_local: bool = False,
 ) -> Dict[str, object]:
     if not remote or remote.startswith("-"):
@@ -6191,10 +6254,10 @@ def evaluate_post_merge_stack_sync(
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     try:
-        stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
+        stack_data_d, open_entries = _load_stack_open_entries(target_root, stack_data, stack_json_path=stack_json_path)
     except (ValueError, json.JSONDecodeError) as exc:
         return {"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}
-    trunk_name = (trunk or str(stack_data.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
+    trunk_name = (trunk or str(stack_data_d.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
     if not _is_valid_branch_name(target_root, trunk_name):
         raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
     if not open_entries:
@@ -6203,9 +6266,8 @@ def evaluate_post_merge_stack_sync(
     t_state, t_oid = _read_exact_ref_oid(target_root, trunk_ref)
     if t_state == "error":
         return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}
-    if t_state == "missing":
-        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"missing_remote_trunk:{trunk_ref}"}
-    br_reports, prev_remote_oid = [], t_oid
+    missing_trunk_reason = f"missing_remote_trunk:{trunk_ref}" if t_state == "missing" else ""
+    br_reports, prev_remote_oid = [], (t_oid if t_state == "ok" else "")
     for idx, br in enumerate(open_entries):
         bname = str(br["name"]).strip()
         if not _is_valid_branch_name(target_root, bname):
@@ -6220,7 +6282,7 @@ def evaluate_post_merge_stack_sync(
         elif r_state == "missing":
             sync_reason = "remote_branch_missing"
         elif not prev_remote_oid:
-            sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+            sync_reason = missing_trunk_reason or ("remote_not_on_trunk" if idx == 0 else "remote_chain_broken")
         else:
             rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
             if rc_anc > 1 or rc_anc < 0:
@@ -6263,7 +6325,10 @@ def evaluate_post_merge_stack_sync(
     if any(b["status"] == "unverified_local" for b in br_reports):
         return {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
     if any(b["status"] == "needs_sync" for b in br_reports):
-        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+        res_sync: Dict[str, object] = {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+        if missing_trunk_reason:
+            res_sync["reason"] = missing_trunk_reason
+        return res_sync
     if all(b["status"] == "already_aligned" for b in br_reports):
         return {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
     aligned: List[str] = []
@@ -9893,9 +9958,8 @@ def main() -> None:
     try:
         if args.subcmd == "post-merge-sync-check":
             target_root, _ = resolve_target_root(args.target)
-            stack_data = json.loads(pathlib.Path(args.stack_json).read_text("utf-8")) if args.stack_json else None
             if args.snapshot_baseline:
-                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, stack_data=stack_data)
+                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, stack_json_path=args.stack_json)
                 txt = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
                 if args.snapshot_baseline == "-":
                     sys.stdout.write(txt)
@@ -9922,7 +9986,7 @@ def main() -> None:
                     target_root,
                     remote=args.remote,
                     trunk=args.trunk,
-                    stack_data=stack_data,
+                    stack_json_path=args.stack_json,
                     pre_merge_oids=pre_oids or None,
                     fetch_remote=not args.no_fetch,
                     align_local=args.align_local,

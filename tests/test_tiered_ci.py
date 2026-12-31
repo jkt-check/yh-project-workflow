@@ -676,6 +676,14 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  gate:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n  deploy:\n    needs: gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo deploy\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-yaml-bool-job-key.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  no:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo bool-job-key\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-ne-heavy-bypass.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 'classify_pr_tier('\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-not-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier != 'heavy'\n    runs-on: self-hosted\n    steps:\n      - run: echo runs-on-skip\n",
+                encoding="utf-8",
+            )
 
             results_by_backend: Dict[str, dict] = {}
             for bk in backends:
@@ -782,8 +790,20 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertTrue(imp_e["has_bottom_stack_guard"], f"[{bk}] implicit success() downstream job of guarded upstream should pass!")
                 self.assertEqual(imp_e["findings"], [])
 
+                # [B1] Unquoted YAML boolean-like job key 'no' must not crash PyYAML backend and must flag missing guard
+                bool_e = by_f[".github/workflows/ci-yaml-bool-job-key.yml"]
+                self.assertEqual(bool_e["parse_status"], "ok")
+                self.assertFalse(bool_e["has_bottom_stack_guard"], f"[{bk}] unguarded 'no' job must fail bottom-stack guard!")
+                self.assertIn("missing_bottom_stack_guard", bool_e["findings"])
+
+                # [B5] Tiered workflow with if: needs.tier.outputs.tier != 'heavy' runs on 'skip' -> must fail closed!
+                ne_e = by_f[".github/workflows/ci-tiered-ne-heavy-bypass.yml"]
+                self.assertFalse(ne_e["has_bottom_stack_guard"], f"[{bk}] != 'heavy' runs on skip and must NOT pass bottom-stack guard!")
+                self.assertIn("missing_bottom_stack_guard", ne_e["findings"])
+                self.assertIn("self_hosted_contention_risk", ne_e["findings"])
+
                 self.assertEqual(res["unfiltered_pr_ci_count"], 4)
-                self.assertEqual(res["actionable_workflows_count"], 14)
+                self.assertEqual(res["actionable_workflows_count"], 16)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2450,14 +2470,21 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 ]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": "false", "pr": {"state": "OPEN"}, "needsRebase": False}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "pr": "OPEN", "needsRebase": False}]},
+                # [B3] Explicit nulls, internal whitespace, and malformed merged entries must NEVER become stack_complete_prune!
+                {"trunk": None, "branches": [{"name": "feat/l1", "isMerged": True, "pr": {"state": "MERGED"}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat/l1", "isMerged": True, "pr": {"state": None}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat/l1", "isMerged": None, "pr": {"state": "MERGED"}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat/l1", "isMerged": True, "pr": None, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat/l1", "isMerged": True, "pr": {"state": "MERGED"}, "needsRebase": None}]},
+                {"trunk": "main", "branches": [{"name": "feat a", "isMerged": True, "pr": {"state": "MERGED"}, "needsRebase": False}]},
+                {"trunk": "main", "branches": [{"name": "feat..bad", "isMerged": True, "pr": {"state": "MERGED"}, "needsRebase": False}]},
             ]
             for idx, bad_sd in enumerate(malformed_payloads):
                 res_bad = YH.evaluate_post_merge_stack_sync(local, trunk="main", stack_data=bad_sd, fetch_remote=False, align_local=True)
                 self.assertEqual(res_bad["action"], "abort_invalid_stack", f"yh-wf payload #{idx}: {res_bad}")
                 self.assertFalse(res_bad["safe_to_skip_sync"])
-                if bad_sd.get("branches") != []:
-                    with self.assertRaises(ValueError):
-                        YH.snapshot_stack_pre_merge_oids(local, stack_data=bad_sd)
+                with self.assertRaises(ValueError, msg=f"snapshot should reject payload #{idx}"):
+                    YH.snapshot_stack_pre_merge_oids(local, stack_data=bad_sd)
                 sj_p = td_p / f"bad_{idx}.json"
                 sj_p.write_text(json.dumps(bad_sd), encoding="utf-8")
                 r_lpr = subprocess.run(
@@ -2467,6 +2494,41 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 lpr_out = json.loads(r_lpr.stdout)
                 self.assertEqual(lpr_out["action"], "abort_invalid_stack", f"lpr payload #{idx}: {lpr_out}")
                 self.assertFalse(lpr_out["safe_to_skip_sync"])
+                r_lpr_snap = subprocess.run(
+                    ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--stack-json", str(sj_p), "--snapshot-baseline", str(td_p / f"snap_{idx}.json")],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True,
+                )
+                self.assertEqual(r_lpr_snap.returncode, 1, f"lpr snapshot should reject payload #{idx}: {r_lpr_snap.stdout} {r_lpr_snap.stderr}")
+
+            # [B2] Python CLI & Bash CLI: truncated JSON and root JSON null MUST NOT invoke gh; eval -> abort_invalid_stack, snapshot -> exit 1
+            fake_bin = td_p / "fake-gh-bin"
+            fake_bin.mkdir()
+            gh_marker = td_p / "gh_invoked.flag"
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(f"#!/bin/sh\necho called > '{gh_marker}'\nprintf '{{\"trunk\":\"main\",\"branches\":[{{\"name\":\"feat/l1\",\"isMerged\":true}}]}}\\n'\n", encoding="utf-8")
+            fake_gh.chmod(0o755)
+            no_gh_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            for tag_b2, raw_txt in (("truncated", '{"trunk":"main","branches":['), ("root_null", "null\n")):
+                b2_p = td_p / f"b2_{tag_b2}.json"
+                b2_p.write_text(raw_txt, encoding="utf-8")
+                for label_b2, base_cmd in (
+                    ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                    ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+                ):
+                    r_eval = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(b2_p)],
+                        cwd=str(REPO_ROOT), env=no_gh_env, text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_eval.returncode, 0, f"[B2 {label_b2}/{tag_b2}] eval failed: {r_eval.stdout} {r_eval.stderr}")
+                    eval_j = json.loads(r_eval.stdout)
+                    self.assertEqual(eval_j["action"], "abort_invalid_stack", f"[B2 {label_b2}/{tag_b2}] {eval_j}")
+                    self.assertFalse(eval_j["safe_to_skip_sync"])
+                    r_snap = subprocess.run(
+                        base_cmd + ["--target", str(local), "--stack-json", str(b2_p), "--snapshot-baseline", str(td_p / f"b2_snap_{label_b2}_{tag_b2}.json")],
+                        cwd=str(REPO_ROOT), env=no_gh_env, text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_snap.returncode, 1, f"[B2 {label_b2}/{tag_b2}] snapshot should exit 1")
+                self.assertFalse(gh_marker.exists(), f"[B2 {tag_b2}] gh must NEVER be called when --stack-json is provided!")
 
             # [Q2.a] Branch A missing baseline + Branch B needsRebase=True -> MUST abort_unverified_local (NEVER run_stack_sync!)
             sd_a_unv_b_rebase = {
@@ -2534,6 +2596,21 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
             )
             self.assertEqual(json.loads(r_lpr_q2c.stdout)["action"], "abort_unverified_local")
+
+            # [B4] Missing remote trunk ref + readable upper branch with unpushed local commit -> MUST abort_unverified_local (both entrypoints)!
+            self._git(local, "fetch", "origin")
+            self._git(local, "update-ref", "-d", "refs/remotes/origin/main")
+            r_b4 = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_a_missing_b_unpushed, pre_merge_oids={"feat/l2": pre_l2, "feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_b4["action"], "abort_unverified_local", r_b4)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
+            r_lpr_b4 = subprocess.run(
+                ["/bin/bash", str(lpr_sh), "post-merge-sync-check", "--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(sj_q2c), "--pre-merge-oids", f"feat/l2={pre_l2},feat/l3={pre_l3}", "--align-local"],
+                cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+            )
+            self.assertEqual(json.loads(r_lpr_b4.stdout)["action"], "abort_unverified_local")
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
 
 
 def run_all() -> None:
