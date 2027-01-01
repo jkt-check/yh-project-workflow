@@ -3713,17 +3713,38 @@ EOF
       printf 'STICKY_REVIEW_MODE=%q\n' "$STICKY_MODE_TO_SAVE"
     } > "${STATE_DIR}/sticky.env"
 
-    if [[ -f "${STATE_DIR}/APPROVED" ]]; then
-      echo "[Info] 检测到在旧 APPROVED 快照之后又新增了提交，旧通行证自动失效，正在基于父基线 ${PARENT_REF} 重新执行 R1 封账初审..."
-      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}/human-decisions.md" "${STATE_DIR}"/r*-*
+    OLD_APPROVED_SHA=""
+    OLD_APP_STATE_OK=0
+    OLD_APP_REVIEW_MODE=""
+    OLD_APP_PLAN_REV="0"
+    OLD_APP_PLAN_SHA=""
+    OLD_APP_DEC_CKSUM=""
+    OLD_APP_LAST_SHA=""
+    OLD_APP_MERGE_BASE=""
+    if [[ -f "${STATE_DIR}/APPROVED" || -L "${STATE_DIR}/APPROVED" ]]; then
+      ensure_safe_state_path "${STATE_DIR}/APPROVED"
+      if [[ -f "${STATE_DIR}/APPROVED" ]]; then
+        OLD_APPROVED_SHA="$(tr -d '[:space:]' < "${STATE_DIR}/APPROVED" 2>/dev/null || true)"
+      fi
+      if [[ -f "${STATE_DIR}/state.env" || -L "${STATE_DIR}/state.env" ]]; then
+        ensure_safe_state_path "${STATE_DIR}/state.env"
+        if [[ -f "${STATE_DIR}/state.env" ]]; then
+          OLD_APP_STATE="$(
+            safe_source_state_file "${STATE_DIR}/state.env" 2>/dev/null || true
+            printf '%s|%s|%s|%s|%s|%s' "${REVIEW_MODE:-}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${APPROVED_DECISION_CKSUM:-}" "${LAST_REVIEWED_SHA:-}" "${MERGE_BASE:-}"
+          )"
+          IFS='|' read -r OLD_APP_REVIEW_MODE OLD_APP_PLAN_REV OLD_APP_PLAN_SHA OLD_APP_DEC_CKSUM OLD_APP_LAST_SHA OLD_APP_MERGE_BASE <<< "$OLD_APP_STATE"
+          if [[ -n "$OLD_APP_REVIEW_MODE" && -n "$OLD_APP_LAST_SHA" && -n "$OLD_APP_MERGE_BASE" ]]; then
+            OLD_APP_STATE_OK=1
+          fi
+        fi
+      fi
     fi
 
     run_deterministic_preflight
 
     MERGE_BASE="$(git merge-base "$PARENT_REF" HEAD)"
     PRE_FIX_SHA="$(git rev-parse HEAD)"
-    DIFF_FILE="${STATE_DIR}/r1.diff"
-    write_filtered_diff "$MERGE_BASE" "HEAD" "$DIFF_FILE"
 
     if [[ "$MERGE_BASE" == "$PRE_FIX_SHA" ]]; then
       echo "ERROR: 当前 HEAD (${PRE_FIX_SHA:0:7}) 相对于父基线 '${PARENT_REF}' 没有任何新提交（请确认未误传当前分支名作为父分支，且已完成本层 git commit）！" >&2
@@ -3731,7 +3752,6 @@ EOF
     fi
 
     require_approved_specs_before_code_r1 "$MERGE_BASE" "HEAD"
-    check_diff_hygiene_and_secrets "$MERGE_BASE" "HEAD"
 
     CONTRACT_HIT_LIST="$(list_hit_contract_paths "$MERGE_BASE" "HEAD")"
     REVIEW_MODE="standard"
@@ -3749,6 +3769,44 @@ EOF
       echo "[Contract Deep-Audit] 已启用【六维脊柱契约深审模式】（触发源: ${MODE}${CONTRACT_HIT_SUMMARY:+ | 命中路径: ${CONTRACT_HIT_SUMMARY}}）！"
     fi
 
+    DIFF_BASE_SHA="$MERGE_BASE"
+    INCREMENTAL_FROM_APPROVED=0
+    CARRY_DEC_CKSUM=""
+    if [[ -n "$OLD_APPROVED_SHA" ]]; then
+      if (( OLD_APP_STATE_OK == 1 )) \
+        && [[ "$OLD_APPROVED_SHA" =~ ^[0-9a-f]{40}$ ]] \
+        && [[ "$OLD_APP_LAST_SHA" == "$OLD_APPROVED_SHA" ]] \
+        && [[ "$OLD_APP_MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] \
+        && git rev-parse --verify --quiet "${OLD_APPROVED_SHA}^{commit}" >/dev/null \
+        && git rev-parse --verify --quiet "${OLD_APP_MERGE_BASE}^{commit}" >/dev/null \
+        && git merge-base --is-ancestor "$OLD_APP_MERGE_BASE" "$MERGE_BASE" \
+        && git merge-base --is-ancestor "$OLD_APPROVED_SHA" HEAD \
+        && git merge-base --is-ancestor "$MERGE_BASE" "$OLD_APPROVED_SHA" \
+        && ! plan_state_run "is-plan-rebased" "$STATE_DIR" "${OLD_APP_PLAN_REV:-0}" "${OLD_APP_PLAN_SHA:-}" \
+        && ! { [[ "${OLD_APP_REVIEW_MODE:-standard}" == "standard" ]] && [[ "$REVIEW_MODE" == "contract" ]]; }; then
+        CUR_OLD_DEC_CKSUM="$(decision_cksum)"
+        if [[ "$CUR_OLD_DEC_CKSUM" != "$OLD_APP_DEC_CKSUM" ]]; then
+          echo "ERROR: ${STATE_DIR}/human-decisions.md 与已批准会话登记校验不一致（疑遭未经 continue-sealed 的私改或已缺失），拒绝增量继承！" >&2
+          exit 1
+        fi
+        DIFF_BASE_SHA="$OLD_APPROVED_SHA"
+        INCREMENTAL_FROM_APPROVED=1
+        CARRY_DEC_CKSUM="$OLD_APP_DEC_CKSUM"
+        echo "[Info] 检测到在旧 APPROVED 快照 (${OLD_APPROVED_SHA:0:7}) 之后新增提交，自动启用增量封账复审 (${OLD_APPROVED_SHA:0:7}..${PRE_FIX_SHA:0:7}，历史已放行代码免重复翻旧账)..."
+      else
+        echo "[Info] 检测到在旧 APPROVED 快照之后历史已改写/父基线回退/计划换版/升级契约深审，旧通行证失效，正在基于父基线 ${PARENT_REF} 重新执行全量 R1 封账初审..."
+      fi
+      rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}"/r*-*
+      if [[ -z "$CARRY_DEC_CKSUM" ]] && [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
+        ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
+        rm -f "${STATE_DIR}/human-decisions.md"
+      fi
+    fi
+
+    DIFF_FILE="${STATE_DIR}/r1.diff"
+    write_filtered_diff "$DIFF_BASE_SHA" "HEAD" "$DIFF_FILE"
+    check_diff_hygiene_and_secrets "$MERGE_BASE" "HEAD"
+
     if [[ ! -s "$DIFF_FILE" ]]; then
       plan_state_run "check-approval-allowed" "$STATE_DIR" || {
         echo "ERROR: 当前分支计划状态异常或处于 PLAN_REJECTED，禁止签发锁文件豁免通行证！" >&2
@@ -3757,16 +3815,38 @@ EOF
       if plan_state_run "has-approved-plan" "$STATE_DIR"; then
         {
           echo "（本提交相对于 ${PARENT_REF} 仅包含锁文件或过滤产物变更；因当前分支存在已批复计划与需求指北针，严禁跳过计划对账，请逐条核对计划中承诺的代码/脚本/CI 交付是否漏交！）"
-          git -c core.quotepath=false diff --stat "${MERGE_BASE}..HEAD"
+          git -c core.quotepath=false diff --stat "${DIFF_BASE_SHA}..HEAD"
         } > "$DIFF_FILE"
       else
+        {
+          printf 'PARENT_REF=%q\n' "$PARENT_REF"
+          printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+          printf 'REVIEW_MODE=%q\n' "$REVIEW_MODE"
+          printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'LAST_VERDICT_FILE=%q\n' ""
+          printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+          printf 'APPROVED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+          printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+          printf 'R1_BLOCKER_COUNT=0\n'
+          printf 'ROUND_COUNT=1\n'
+          printf 'MAX_ROUNDS=2\n'
+          printf 'HALTED_42=0\n'
+          printf 'NEXT_CMD=%q\n' "done"
+          printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-0}"
+          printf 'PLAN_BOUND_REV=%q\n' "0"
+          printf 'PLAN_BOUND_SHA=%q\n' ""
+          printf 'PLAN_SPEC_EXEMPT=%q\n' "0"
+          printf 'PLAN_BOUND_SPEC_B64=%q\n' ""
+          printf 'R1_VERDICT=%q\n' "APPROVED"
+        } > "${STATE_DIR}/state.env"
         echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
         echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更且无待对账计划，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
         exit 0
       fi
     fi
 
-    if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
+    if [[ -z "$CARRY_DEC_CKSUM" ]] && [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
       ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
       rm -f "${STATE_DIR}/human-decisions.md"
     fi
@@ -3775,7 +3855,7 @@ EOF
     {
       cat <<EOF
 你是独立无状态只读代码评审员（第 1 轮：封账初审 / Sealed First-Pass Review | 评审强度: ${REVIEW_MODE}）。
-当前分支: ${CURRENT_BRANCH} | 父基线: ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7})
+当前分支: ${CURRENT_BRANCH} | 父基线: ${PARENT_REF} (${DIFF_BASE_SHA:0:7}..${PRE_FIX_SHA:0:7})
 
 【铁血评审纪律 — 违反即视为无效评审】
 1. 仅限 P0/P1 阻断（严禁吹毛求疵）：
@@ -3787,6 +3867,20 @@ EOF
    - 【非安全边界防泛化 P1 门槛】：对于非安全授权边界的便利工具、脚手架、热升级器或配置辅助脚本，只要主流正常输入工作完备且对异常/未支持输入具备无损保留或 fail-closed 安全兜底，极罕见人工合成语法边角料（如显式 YAML 复杂键 '? key'、跨步锚点复用、非常规嵌套格式等真实工程极少出现的构造）严禁判为 P0/P1 阻断或要求泛化重写，必须降级写入 === NON_BLOCKING_MINORS (P2/P3) === 台账！
 4. 一次性封账上限：阻断项最多列出 ${MAX_R1_BLOCKERS} 条，必须按 [B1]..[B${MAX_R1_BLOCKERS}] 独立成行编号写明「文件路径 + 行号/函数 + 触发缺陷的具体机制 + 最小修复与单测验收标准」。未在本轮账单列出的未改动代码，后续轮次一律封账免追诉！
 EOF
+      if (( INCREMENTAL_FROM_APPROVED == 1 )); then
+        cat <<EOF
+
+【已获批后增量复审范围锁定 (${OLD_APPROVED_SHA:0:7}..${PRE_FIX_SHA:0:7}) — 严禁翻旧账】
+历史提交 ${MERGE_BASE:0:7}..${OLD_APPROVED_SHA:0:7} 已通过独立代码复审 APPROVED；本轮严禁对已放行的历史未改代码追加新挑刺，仅审查本次新增增量 Diff (${DIFF_BASE_SHA:0:7}..${PRE_FIX_SHA:0:7}) 本身是否存在 P0/P1 缺陷或破坏计划契约！
+EOF
+      fi
+      if [[ -n "$CARRY_DEC_CKSUM" ]] && [[ -f "${STATE_DIR}/human-decisions.md" ]]; then
+        cat <<'EOF'
+
+=== 人类权威拍板裁决（历史已登记，最高优先级强制遵守） ===
+EOF
+        cat "${STATE_DIR}/human-decisions.md"
+      fi
       if [[ "$REVIEW_MODE" == "contract" ]]; then
         cat <<EOF
 
@@ -3865,7 +3959,7 @@ EOF
     {
       cat <<EOF
 
-=== 本层净增量 Diff (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ===
+=== 本层净增量 Diff (${DIFF_BASE_SHA:0:7}..${PRE_FIX_SHA:0:7}) ===
 EOF
       cat "$DIFF_FILE"
       cat <<EOF
@@ -3881,7 +3975,7 @@ EOF
 
     R1_PROFILE="STANDARD"
     [[ "$REVIEW_MODE" == "contract" ]] && R1_PROFILE="DEEP"
-    echo "=== [Round 1 · 本地封账初审 (${R1_PROFILE})] 基线 ${PARENT_REF} (${MERGE_BASE:0:7}..${PRE_FIX_SHA:0:7}) ==="
+    echo "=== [Round 1 · 本地封账初审 (${R1_PROFILE})] 基线 ${PARENT_REF} (${DIFF_BASE_SHA:0:7}..${PRE_FIX_SHA:0:7}) ==="
     run_peer_llm "$R1_PROMPT" "$R1_LEDGER" "$R1_PROFILE"
     VERDICT="$(require_valid_verdict "$R1_LEDGER")"
     record_minor_ledger "$R1_LEDGER" "$CURRENT_BRANCH" "$PRE_FIX_SHA" "R1"
@@ -3903,8 +3997,8 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
       printf 'LAST_VERDICT_FILE=%q\n' "$R1_LEDGER"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
-      printf 'APPROVED_DECISION_CKSUM=%q\n' ""
-      printf 'CONSUMED_DECISION_CKSUM=%q\n' ""
+      printf 'APPROVED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+      printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
       printf 'R1_BLOCKER_COUNT=%d\n' "$R1_BLOCKER_COUNT"
       printf 'ROUND_COUNT=1\n'
       printf 'MAX_ROUNDS=2\n'
