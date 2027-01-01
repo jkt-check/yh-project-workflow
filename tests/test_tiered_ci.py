@@ -3130,6 +3130,43 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 self.assertFalse(j_st["safe_to_skip_sync"])
                 self.assertIn("stale_remote_tracking_ref", str(j_st.get("reason", "")))
 
+            # [R5-B1] Explicit tag refspec (refs/tags/*:refs/tags/*) + unpushed local annotated tag MUST NEVER be pruned on normal or error exit (Python & Bash)!
+            c_tag = td_p / "clone_tag_guard"
+            self._git(td_p, "clone", str(bare), str(c_tag))
+            self._git(c_tag, "checkout", "-b", "feat/l2", "origin/feat/l2")
+            self._git(c_tag, "config", "--add", "remote.origin.fetch", "refs/tags/*:refs/tags/*")
+            self._git(c_tag, "config", "fetch.prune", "false")
+            self._git(c_tag, "config", "fetch.pruneTags", "false")
+            self._git(c_tag, "tag", "-a", "v9.9.9-local-only", "-m", "unpushed annotated tag")
+            tag_oid = self._git(c_tag, "rev-parse", "refs/tags/v9.9.9-local-only")
+            bad_sj_tag = td_p / "bad_stack_tag.json"
+            bad_sj_tag.write_text('{"trunk":"main","branches":[]}\n', encoding="utf-8")
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                # Normal check
+                r_tok = subprocess.run(
+                    base_cmd + ["--target", str(c_tag), "--trunk", "main", "--stack-json", str(sj_del)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(json.loads(r_tok.stdout)["action"], "skip_sync_already_aligned", f"[R5-B1 normal {lbl}] {r_tok.stdout}")
+                self.assertEqual(self._git(c_tag, "rev-parse", "refs/tags/v9.9.9-local-only"), tag_oid, f"[R5-B1 normal {lbl}] unpushed local tag was deleted!")
+                # Malformed stack JSON error path
+                r_tbad = subprocess.run(
+                    base_cmd + ["--target", str(c_tag), "--trunk", "main", "--stack-json", str(bad_sj_tag)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(json.loads(r_tbad.stdout)["action"], "abort_invalid_stack", f"[R5-B1 invalid {lbl}] {r_tbad.stdout}")
+                self.assertEqual(self._git(c_tag, "rev-parse", "refs/tags/v9.9.9-local-only"), tag_oid, f"[R5-B1 invalid {lbl}] unpushed local tag was deleted on invalid stack!")
+                # Abnormal CLI exit (invalid --pre-merge-oids -> exit 1)
+                r_terr = subprocess.run(
+                    base_cmd + ["--target", str(c_tag), "--trunk", "main", "--stack-json", str(sj_del), "--pre-merge-oids", "feat/l2=not-a-sha"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True,
+                )
+                self.assertEqual(r_terr.returncode, 1, f"[R5-B1 cli-err {lbl}] expected rc=1")
+                self.assertEqual(self._git(c_tag, "rev-parse", "refs/tags/v9.9.9-local-only"), tag_oid, f"[R5-B1 cli-err {lbl}] unpushed local tag was deleted on error exit!")
+
         # [R5-Q3] Mixed-state concurrent race: feat/l2 already_aligned + feat/l3 safe_align_non_ff;
         # concurrent edit to feat/l2 right before update-ref --stdin MUST abort_concurrent_update & leave feat/l3 untouched (Python & Bash)!
         with tempfile.TemporaryDirectory() as td:

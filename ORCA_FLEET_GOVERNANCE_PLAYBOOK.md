@@ -5147,7 +5147,7 @@ def main():
         print(json.dumps({"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}, ensure_ascii=False, indent=2))
         return
     if not args.no_fetch:
-        rc_f, _, f_err = git_run(cwd, "fetch", "--prune", "--", args.remote)
+        rc_f, _, f_err = git_run(cwd, "fetch", "--no-prune", "--", args.remote)
         if rc_f != 0:
             print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
             return

@@ -6422,7 +6422,7 @@ def evaluate_post_merge_stack_sync(
     if st_out:
         return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}
     if fetch_remote:
-        rc_f, _, f_err = _git_capture(target_root, "fetch", "--prune", "--", remote)
+        rc_f, _, f_err = _git_capture(target_root, "fetch", "--no-prune", "--", remote)
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     try:
