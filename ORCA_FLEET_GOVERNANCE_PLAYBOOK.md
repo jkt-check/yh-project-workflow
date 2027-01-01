@@ -5202,13 +5202,22 @@ def main():
             if rc_anc == 1:
                 sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
         prev_oid = rem_oid if r_state == "ok" else ""
-        if r_state == "missing":
-            br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
-            continue
         l_state, loc_oid = read_ref_oid(cwd, f"refs/heads/{bn}")
         if l_state == "error":
             print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}, ensure_ascii=False, indent=2))
             return
+        if r_state == "missing":
+            if l_state == "ok":
+                pre_oid = str(pre_oids.get(bn, "")).strip()
+                if not HEX40_RE.match(pre_oid):
+                    br_reports.append({"branch": bn, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": ""})
+                elif loc_oid != pre_oid:
+                    br_reports.append({"branch": bn, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": ""})
+                else:
+                    br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing", "local_oid": loc_oid})
+            else:
+                br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
+            continue
         if l_state == "missing":
             if sync_reason:
                 br_reports.append({"branch": bn, "status": "needs_sync", "reason": sync_reason, "remote_oid": rem_oid})

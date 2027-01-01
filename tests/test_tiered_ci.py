@@ -704,6 +704,23 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on: pull_request\njobs:\n  dup:\n    runs-on: self-hosted\n  dup:\n    runs-on: ubuntu-latest\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-multi-doc-broken-tail.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  ok:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n---\non: [\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-multi-doc-two-valid.yml").write_text(
+                "on:\n  push:\n    tags: ['v*']\njobs: {}\n---\non:\n  pull_request:\njobs: {}\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-empty-doc.yml").write_text("# empty workflow file\n", encoding="utf-8")
+            (wfd / "ci-conc-per-run-wf.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.run_id }}\n  cancel-in-progress: true\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-per-run-job.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  j:\n    concurrency:\n      group: job-${{ github.sha }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -893,6 +910,26 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertEqual(dup_e["risk_flag"], "parse_error")
                 self.assertIn("parse_error", dup_e["findings"])
 
+                # [R4-Q2] Multi-document broken tail, two valid documents, and empty YAML MUST all fail closed identically on PyYAML & Ruby!
+                for bad_doc in (
+                    ".github/workflows/ci-multi-doc-broken-tail.yml",
+                    ".github/workflows/ci-multi-doc-two-valid.yml",
+                    ".github/workflows/ci-empty-doc.yml",
+                ):
+                    bd_e = by_f[bad_doc]
+                    self.assertEqual(bd_e["parse_status"], "error", f"[{bk}] {bad_doc} must fail closed as parse_error!")
+                    self.assertEqual(bd_e["risk_flag"], "parse_error", f"[{bk}] {bad_doc} risk_flag")
+                    self.assertEqual(bd_e["findings"], ["parse_error"], f"[{bk}] {bad_doc} findings")
+
+                # [R4-Q3] Per-run unique concurrency groups (github.run_id / github.sha) MUST NOT count as cancelling prior main pushes!
+                pr_wf = by_f[".github/workflows/ci-conc-per-run-wf.yml"]
+                self.assertIs(pr_wf["cancels_main_push"], False, f"[{bk}] workflow per-run group must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_wf["findings"])
+                pr_job = by_f[".github/workflows/ci-conc-per-run-job.yml"]
+                self.assertIs(pr_job["cancels_main_push"], False, f"[{bk}] job per-run group must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_job["findings"])
+                self.assertIn("self_hosted_contention_risk", pr_job["findings"])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -925,7 +962,7 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 26)
+                self.assertEqual(res["actionable_workflows_count"], 31)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2887,6 +2924,38 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 self.assertEqual(dlj["action"], "abort_invalid_stack", f"[R3-Q3 live gh {lbl_d}] {dlj}")
                 self.assertFalse(dlj["safe_to_skip_sync"])
             self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
+
+            # [R4-Q1] Remote ref missing on the SAME OPEN branch with unverified local OID -> MUST abort_unverified_local across Python, bundled, & Bash!
+            self._git(local, "update-ref", "-d", "refs/remotes/origin/feat/l3")
+            sd_miss_rem_same = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l3", "isMerged": False, "needsRebase": False, "pr": {"number": 224, "state": "OPEN"}},
+                ],
+            }
+            r_mr_py = YH.evaluate_post_merge_stack_sync(
+                local, trunk="main", stack_data=sd_miss_rem_same, pre_merge_oids={"feat/l3": pre_l3}, fetch_remote=False, align_local=True
+            )
+            self.assertEqual(r_mr_py["action"], "abort_unverified_local", r_mr_py)
+            self.assertFalse(r_mr_py["safe_to_skip_sync"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
+            mr_sj = td_p / "missing_rem_same.json"
+            mr_sj.write_text(json.dumps(sd_miss_rem_same), encoding="utf-8")
+            bun_wf = REPO_ROOT / "skills" / "yh-workflow-bootstrap" / "scripts" / "yh-wf.py"
+            for lbl_mr, base_cmd in (
+                ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                ("bundled", [sys.executable, str(bun_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                rmr = subprocess.run(
+                    base_cmd + ["--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(mr_sj), "--pre-merge-oids", f"feat/l3={pre_l3}", "--align-local"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                mr_j = json.loads(rmr.stdout)
+                self.assertEqual(mr_j["action"], "abort_unverified_local", f"[R4-Q1 {lbl_mr}] {mr_j}")
+                self.assertFalse(mr_j["safe_to_skip_sync"])
+                self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
 
 
 def run_all() -> None:

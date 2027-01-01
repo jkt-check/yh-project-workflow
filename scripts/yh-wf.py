@@ -5757,8 +5757,9 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
                     "  when Psych::Nodes::Scalar then (val = to_ruby.accept(node); anchors[node.anchor] = val if node.anchor; val) "
                     "  else nil end "
                     "end; "
-                    "tree = Psych.parse(STDIN.read); raise 'empty' unless tree; "
-                    "puts JSON.generate(conv.call(tree, {}))"
+                    "stream = Psych.parse_stream(STDIN.read); docs = stream ? stream.children : []; "
+                    "raise 'invalid_doc_count' unless docs.length == 1 && docs[0].root; "
+                    "puts JSON.generate(conv.call(docs[0], {}))"
                 )
                 r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", rb_code], input=txt, text=True, capture_output=True, timeout=10)
                 if r.returncode == 0 and r.stdout.strip():
@@ -5832,8 +5833,17 @@ def _strip_outer_parens(expr: str) -> str:
     return s
 
 
+_CONC_GROUP_PER_RUN_RE = re.compile(
+    r"\b(?:github\.(?:run_id|run_number|run_attempt|sha|event\.after|event\.head_commit\.id|event\.pull_request\.head\.sha)|runner\.name)\b",
+    re.I,
+)
+
+
 def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
+        return False, False
+    raw_group = conc_obj.get("group")
+    if not isinstance(raw_group, str) or not raw_group.strip() or _CONC_GROUP_PER_RUN_RE.search(raw_group):
         return False, False
     val = conc_obj.get("cancel-in-progress")
     if isinstance(val, bool):
@@ -6455,12 +6465,21 @@ def evaluate_post_merge_stack_sync(
             if rc_anc == 1:
                 sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
         prev_remote_oid = rem_oid if r_state == "ok" else ""
-        if r_state == "missing":
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
-            continue
         l_state, loc_oid = _read_exact_ref_oid(target_root, loc_ref)
         if l_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}
+        if r_state == "missing":
+            if l_state == "ok":
+                pre_oid = str((pre_merge_oids or {}).get(bname, "")).strip()
+                if not _HEX40_OID_RE.match(pre_oid):
+                    br_reports.append({"branch": bname, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": ""})
+                elif loc_oid != pre_oid:
+                    br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": ""})
+                else:
+                    br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing", "local_oid": loc_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
+            continue
         if l_state == "missing":
             if sync_reason:
                 br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "remote_oid": rem_oid})
