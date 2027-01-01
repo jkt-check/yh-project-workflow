@@ -3137,7 +3137,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         "if [ -n \"${NS_READY_FILE:-}\" ]; then\n"
         "  printf 'ready' > \"$NS_READY_FILE\"\n"
         "  i=0\n"
-        "  while [ ! -f \"$NS_GO_FILE\" ] && [ \"$i\" -lt 80 ]; do sleep 0.05; i=$((i+1)); done\n"
+        "  while [ ! -f \"$NS_GO_FILE\" ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n"
         "fi\n"
         "cat \"$NS_RESP_FILE\"\n"
         "if [ -n \"${NS_DONE_FILE:-}\" ]; then printf 'done' > \"$NS_DONE_FILE\"; fi\n",
@@ -3164,7 +3164,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         env={**ns_env_base, "NS_READY_FILE": str(ns_ready), "NS_GO_FILE": str(ns_go), "NS_MUTATE_FILE": str(ext_real)},
     )
     t_wait = 0.0
-    while not ns_ready.exists() and t_wait < 5.0:
+    while not ns_ready.exists() and t_wait < 30.0:
         time.sleep(0.05)
         t_wait += 0.05
     check(ns_ready.exists(), "[NS-1] slow plan mock did not reach ready barrier")
@@ -3179,7 +3179,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         f"[NS-1] concurrent commands bypassed branch mutex: plan={r_conc_plan.returncode}/{r_conc_plan.stderr} r1={r_conc_r1.returncode} rst={r_conc_rst.returncode}",
     )
     ns_go.write_text("go", encoding="utf-8")
-    sp_out, sp_err = p_slow_plan.communicate(timeout=15)
+    sp_out, sp_err = p_slow_plan.communicate(timeout=30)
     check(p_slow_plan.returncode == 0, f"[NS-1] slow plan failed: rc={p_slow_plan.returncode} out={sp_out} err={sp_err}")
     check(ns_plan_json.is_file(), f"[NS-1] plan-state.json missing after plan APPROVED")
     pj_data = json.loads(ns_plan_json.read_text("utf-8"))

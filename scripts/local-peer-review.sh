@@ -4698,21 +4698,30 @@ def read_ref_oid(cwd, ref_name):
     return "ok", exact[0]
 
 
+def strict_json_loads(raw_txt):
+    def no_dup_pairs(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"malformed_stack_json:duplicate_json_key:{k!r}")
+            obj[k] = v
+        return obj
+
+    try:
+        return json.loads(raw_txt, object_pairs_hook=no_dup_pairs)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
+
+
 def load_open_entries(cwd, stack_json_path):
     if stack_json_path:
         raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
-        try:
-            data = json.loads(raw_txt)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
+        data = strict_json_loads(raw_txt)
     else:
         r = subprocess.run(["gh", "stack", "view", "--json"], cwd=str(cwd), text=True, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
-        try:
-            data = json.loads(r.stdout)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
+        data = strict_json_loads(r.stdout)
     if not isinstance(data, dict):
         raise ValueError("malformed_stack_json:root_not_object")
     if "trunk" in data:
@@ -4723,6 +4732,7 @@ def load_open_entries(cwd, stack_json_path):
     if not isinstance(raw_branches, list) or not raw_branches:
         raise ValueError("malformed_stack_json:branches_missing_or_empty")
     entries = []
+    closed_unmerged = []
     seen = set()
     for idx, br in enumerate(raw_branches):
         if not isinstance(br, dict):
@@ -4753,17 +4763,21 @@ def load_open_entries(cwd, stack_json_path):
                 if state_up not in ("OPEN", "MERGED", "CLOSED"):
                     raise ValueError(f"malformed_stack_entry:{idx}:unknown_pr_state:{state_up}")
         is_merged = br.get("isMerged", False)
-        if is_merged is True and state_up == "OPEN":
-            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_open_pr")
+        if is_merged is True and state_up in ("OPEN", "CLOSED"):
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_{state_up.lower()}_pr")
         if "isMerged" in br and br["isMerged"] is False and state_up == "MERGED":
             raise ValueError(f"malformed_stack_entry:{idx}:contradictory_unmerged_merged_pr")
-        is_terminal = is_merged is True or state_up in ("MERGED", "CLOSED")
-        if is_terminal and br.get("needsRebase") is True:
+        is_confirmed_merged = is_merged is True or state_up == "MERGED"
+        is_closed_unmerged = state_up == "CLOSED"
+        if (is_confirmed_merged or is_closed_unmerged) and br.get("needsRebase") is True:
             raise ValueError(f"malformed_stack_entry:{idx}:contradictory_merged_needs_rebase")
-        if is_terminal:
+        if is_confirmed_merged:
+            continue
+        if is_closed_unmerged:
+            closed_unmerged.append(br)
             continue
         entries.append(br)
-    return data, entries
+    return data, entries, closed_unmerged
 
 
 def detect_trunk(cwd, remote):
@@ -4793,7 +4807,9 @@ def main():
     if not args.remote or args.remote.startswith("-"):
         raise ValueError(f"Invalid git remote: {args.remote!r}")
     if args.snapshot_baseline:
-        _, open_entries = load_open_entries(cwd, args.stack_json)
+        _, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json)
+        if closed_unmerged:
+            raise ValueError(f"closed_unmerged_pr:{','.join(str(br['name']) for br in closed_unmerged)}")
         bnames = [str(br["name"]).strip() for br in open_entries]
         for bn in bnames:
             if not valid_branch(cwd, bn):
@@ -4823,7 +4839,7 @@ def main():
         return
     pre_oids = {}
     if args.pre_merge_baseline:
-        raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
+        raw_b = strict_json_loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
         if not isinstance(raw_b, dict):
             raise ValueError("--pre-merge-baseline must be a JSON object")
         for rk, rv in raw_b.items():
@@ -4860,13 +4876,22 @@ def main():
             print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
             return
     try:
-        data, open_entries = load_open_entries(cwd, args.stack_json)
+        data, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json)
     except (ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}, ensure_ascii=False, indent=2))
         return
     trunk_name = (args.trunk or str(data.get("trunk") or "") or detect_trunk(cwd, args.remote)).strip()
     if not valid_branch(cwd, trunk_name):
         raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
+    if closed_unmerged:
+        print(json.dumps({
+            "action": "abort_closed_unmerged",
+            "safe_to_skip_sync": False,
+            "aligned_branches": [],
+            "branches": [{"branch": str(br["name"]), "status": "closed_unmerged", "reason": "pr_closed_not_merged"} for br in closed_unmerged],
+            "reason": "closed_unmerged_pr",
+        }, ensure_ascii=False, indent=2))
+        return
     if not open_entries:
         print(json.dumps({"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}, ensure_ascii=False, indent=2))
         return

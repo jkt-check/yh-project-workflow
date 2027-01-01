@@ -660,8 +660,14 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  gate:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n  test:\n    needs: gate\n    if: always()\n    runs-on: [self-hosted, macOS]\n    steps:\n      - run: echo test\n",
                 encoding="utf-8",
             )
+            real_verify_txt = (REPO_ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
+            self.assertIn("tier: ${{ steps.resolve.outputs.tier }}", real_verify_txt)
+            tier_job_yaml = real_verify_txt[real_verify_txt.index("  tier:\n"):real_verify_txt.index("\n  verify-light:\n")]
+
             (wfd / "ci-tiered-rogue-job.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  rogue:\n    needs: tier\n    if: always()\n    runs-on: self-hosted\n    steps:\n      - run: echo rogue\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  rogue:\n    needs: tier\n    if: always()\n    runs-on: self-hosted\n    steps:\n      - run: echo rogue\n",
                 encoding="utf-8",
             )
             (wfd / "ci-partial-job-concurrency.yml").write_text(
@@ -681,7 +687,9 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 encoding="utf-8",
             )
             (wfd / "ci-tiered-ne-heavy-bypass.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-not-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier != 'heavy'\n    runs-on: self-hosted\n    steps:\n      - run: echo runs-on-skip\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-not-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier != 'heavy'\n    runs-on: self-hosted\n    steps:\n      - run: echo runs-on-skip\n",
                 encoding="utf-8",
             )
             (wfd / "ci-yaml-bool-key-collision.yml").write_text(
@@ -692,8 +700,6 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on: pull_request\njobs:\n  dup:\n    runs-on: self-hosted\n  dup:\n    runs-on: ubuntu-latest\n",
                 encoding="utf-8",
             )
-            real_verify_txt = (REPO_ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
-            self.assertIn("tier: ${{ steps.resolve.outputs.tier }}", real_verify_txt)
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -702,20 +708,38 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: ${{ steps.missing.outputs.tier }}", 1),
                 encoding="utf-8",
             )
+            self.assertIn("if gh_out:", real_verify_txt)
+            (wfd / "ci-tiered-forced-heavy-override.yml").write_text(
+                real_verify_txt.replace("              if gh_out:", '              tier = "heavy"\n              if gh_out:', 1),
+                encoding="utf-8",
+            )
+            self.assertIn("EVENT_NAME: ${{ github.event_name }}", real_verify_txt)
+            (wfd / "ci-tiered-tampered-env.yml").write_text(
+                real_verify_txt.replace("EVENT_NAME: ${{ github.event_name }}", "EVENT_NAME: push", 1),
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-valid.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier == 'heavy'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo heavy\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  verify-heavy:\n    needs: tier\n    if: needs.tier.outputs.tier == 'heavy'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo heavy\n",
                 encoding="utf-8",
             )
             (wfd / "ci-tiered-mixed-needs-ok.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  post-light:\n    needs: [tier, verify-light]\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo post\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  post-light:\n    needs: [tier, verify-light]\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo post\n",
                 encoding="utf-8",
             )
             (wfd / "ci-tiered-resolver-only-downstream.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  unguarded-post:\n    needs: tier\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo runs-on-skip\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  unguarded-post:\n    needs: tier\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo runs-on-skip\n",
                 encoding="utf-8",
             )
             (wfd / "ci-tiered-mixed-needs-always.yml").write_text(
-                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  tier:\n    runs-on: ubuntu-latest\n    outputs:\n      tier: ${{ steps.resolve.outputs.tier }}\n    steps:\n      - id: resolve\n        run: |\n          # classify_pr_tier(\n          echo \"tier=${TIER}\" >> \"$GITHUB_OUTPUT\"\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  always-post:\n    needs: [tier, verify-light]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo always-runs\n",
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  always-post:\n    needs: [tier, verify-light]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo always-runs\n",
                 encoding="utf-8",
             )
 
@@ -849,8 +873,13 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertEqual(dup_e["risk_flag"], "parse_error")
                 self.assertIn("parse_error", dup_e["findings"])
 
-                # [Q3] Tier output wiring mutation: static 'tier: heavy' & nonexistent step ref MUST fail closed; valid wiring MUST pass!
-                for mut_name in (".github/workflows/ci-tiered-static-heavy-output.yml", ".github/workflows/ci-tiered-broken-step-ref.yml"):
+                # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
+                for mut_name in (
+                    ".github/workflows/ci-tiered-static-heavy-output.yml",
+                    ".github/workflows/ci-tiered-broken-step-ref.yml",
+                    ".github/workflows/ci-tiered-forced-heavy-override.yml",
+                    ".github/workflows/ci-tiered-tampered-env.yml",
+                ):
                     mut_e = by_f[mut_name]
                     self.assertFalse(mut_e["has_bottom_stack_guard"], f"[{bk}] {mut_name} must NOT pass bottom-stack guard!")
                     self.assertIn("missing_bottom_stack_guard", mut_e["findings"])
@@ -869,8 +898,8 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertFalse(mix_alw["has_bottom_stack_guard"], f"[{bk}] mixed needs with if:always() must fail!")
                 self.assertIn("missing_bottom_stack_guard", mix_alw["findings"])
 
-                self.assertEqual(res["unfiltered_pr_ci_count"], 6)
-                self.assertEqual(res["actionable_workflows_count"], 22)
+                self.assertEqual(res["unfiltered_pr_ci_count"], 8)
+                self.assertEqual(res["actionable_workflows_count"], 24)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2550,6 +2579,7 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": False, "pr": {"state": "OPEN"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"state": "MERGED"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": True, "pr": {"state": "MERGED"}}]},
+                {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": False, "pr": {"state": "CLOSED"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"state": "DRAFT"}}]},
             ]
             for idx, bad_sd in enumerate(malformed_payloads):
@@ -2741,6 +2771,96 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                     cwd=str(REPO_ROOT), text=True, capture_output=True,
                 )
                 self.assertEqual(rq4_b.returncode, 1, f"[Q4 {label_q4}] expected rc=1 for bad --pre-merge-baseline, got {rq4_b.returncode} out={rq4_b.stdout}")
+
+            # [R3-Q2] Unmerged CLOSED branch MUST NOT trigger stack_complete_prune -> abort_closed_unmerged (eval) & exit 1 (snapshot)!
+            closed_payloads = [
+                {"trunk": "main", "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"state": "CLOSED"}},
+                ]},
+                {"trunk": "main", "branches": [
+                    {"name": "feat/l2", "needsRebase": False, "pr": {"state": "CLOSED"}},
+                ]},
+            ]
+            for c_idx, c_sd in enumerate(closed_payloads):
+                c_res = YH.evaluate_post_merge_stack_sync(local, trunk="main", stack_data=c_sd, fetch_remote=False, align_local=True)
+                self.assertEqual(c_res["action"], "abort_closed_unmerged", f"[R3-Q2 py #{c_idx}] {c_res}")
+                self.assertFalse(c_res["safe_to_skip_sync"])
+                with self.assertRaises(ValueError):
+                    YH.snapshot_stack_pre_merge_oids(local, stack_data=c_sd)
+                c_file = td_p / f"closed_{c_idx}.json"
+                c_file.write_text(json.dumps(c_sd), encoding="utf-8")
+                for lbl_c, base_cmd in (
+                    ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                    ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+                ):
+                    rc_c = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(c_file)],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                    )
+                    cj = json.loads(rc_c.stdout)
+                    self.assertEqual(cj["action"], "abort_closed_unmerged", f"[R3-Q2 {lbl_c} #{c_idx}] {cj}")
+                    self.assertFalse(cj["safe_to_skip_sync"])
+                    rc_cs = subprocess.run(
+                        base_cmd + ["--target", str(local), "--stack-json", str(c_file), "--snapshot-baseline", str(td_p / f"cs_{lbl_c}_{c_idx}.json")],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True,
+                    )
+                    self.assertEqual(rc_cs.returncode, 1, f"[R3-Q2 snap {lbl_c} #{c_idx}] expected rc=1")
+
+            # [R3-Q3] Duplicate JSON keys in stack file, live gh output, and baseline file MUST fail closed (both entrypoints)!
+            dup_json_cases = [
+                ("dup_state", '{"trunk":"main","branches":[{"name":"feat/l2","needsRebase":false,"pr":{"state":"OPEN","state":"MERGED"}}]}\n'),
+                ("dup_isMerged", '{"trunk":"main","branches":[{"name":"feat/l2","isMerged":false,"isMerged":true,"needsRebase":false}]}\n'),
+                ("dup_branches", '{"trunk":"main","branches":[{"name":"feat/l2","isMerged":false,"needsRebase":false}],"branches":[{"name":"feat/l1","isMerged":true,"needsRebase":false}]}\n'),
+            ]
+            dup_base_file = td_p / "dup_base.json"
+            dup_base_file.write_text(f'{{"feat/l2":"{"a"*40}","feat/l2":"{"b"*40}"}}\n', encoding="utf-8")
+            for tag_d, raw_dup in dup_json_cases:
+                dp = td_p / f"{tag_d}.json"
+                dp.write_text(raw_dup, encoding="utf-8")
+                for lbl_d, base_cmd in (
+                    ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                    ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+                ):
+                    r_de = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(dp)],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                    )
+                    dj = json.loads(r_de.stdout)
+                    self.assertEqual(dj["action"], "abort_invalid_stack", f"[R3-Q3 {lbl_d}/{tag_d}] {dj}")
+                    self.assertFalse(dj["safe_to_skip_sync"])
+                    r_ds = subprocess.run(
+                        base_cmd + ["--target", str(local), "--stack-json", str(dp), "--snapshot-baseline", str(td_p / f"ds_{lbl_d}_{tag_d}.json")],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_ds.returncode, 1, f"[R3-Q3 snap {lbl_d}/{tag_d}] expected rc=1")
+            # Duplicate key in --pre-merge-baseline AND live gh stack view --json stdout
+            live_dup_bin = td_p / "live-dup-gh-bin"
+            live_dup_bin.mkdir()
+            live_dup_gh = live_dup_bin / "gh"
+            live_dup_gh.write_text(
+                '#!/bin/sh\nprintf \'{"trunk":"main","branches":[{"name":"feat/l2","needsRebase":false,"pr":{"state":"OPEN","state":"MERGED"}}]}\\n\'\n',
+                encoding="utf-8",
+            )
+            live_dup_gh.chmod(0o755)
+            live_dup_env = {**os.environ, "PATH": f"{live_dup_bin}:{os.environ.get('PATH', '')}"}
+            for lbl_d, base_cmd in (
+                ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                r_db = subprocess.run(
+                    base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(done_sj), "--pre-merge-baseline", str(dup_base_file)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True,
+                )
+                self.assertEqual(r_db.returncode, 1, f"[R3-Q3 dup baseline {lbl_d}] expected rc=1, out={r_db.stdout}")
+                r_dl = subprocess.run(
+                    base_cmd + ["--target", str(local), "--no-fetch"],
+                    cwd=str(REPO_ROOT), env=live_dup_env, text=True, capture_output=True, check=True,
+                )
+                dlj = json.loads(r_dl.stdout)
+                self.assertEqual(dlj["action"], "abort_invalid_stack", f"[R3-Q3 live gh {lbl_d}] {dlj}")
+                self.assertFalse(dlj["safe_to_skip_sync"])
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
 
 
 def run_all() -> None:
