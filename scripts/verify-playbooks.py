@@ -474,7 +474,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [textwrap.dedent(m.group(1)) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n[ \t]*PY\b", txt, re.S)]
-    check(len(py_blocks) == 21, f"{name}: expected 21 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 23, f"{name}: expected 23 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -551,9 +551,14 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
                 "PLAN_BOUND_REV",
                 "PLAN_BOUND_SHA",
                 "已批复计划与需求指北针快照",
+                "INCREMENTAL_FROM_APPROVED",
+                "qa_minor_ledger_run",
+                "qa_check_peer_review_status",
+                "CODE_REVIEW_STATUS=",
+                "QA_APPROVED_DECISION_CKSUM",
             )
         ),
-        f"{name}: playbook missing human decision propagation, non-security P1 floor, or North Star Plan-to-Diff rules",
+        f"{name}: playbook missing human decision propagation, non-security P1 floor, anti-drift release judge, or North Star Plan-to-Diff rules",
     )
 
     ss = extract_fenced_after(txt, r"#### 3\.2 [^\n]+`/ship-stack`", "~~~~")
@@ -8393,6 +8398,9 @@ def main() -> None:
     r_tci = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / "test_tiered_ci.py")], cwd=str(REPO_ROOT), text=True, capture_output=True)
     check(r_tci.returncode == 0, f"Wave-1 Tiered CI golden tests failed:\n{r_tci.stdout}\n{r_tci.stderr}")
     print("[OK] Tiered CI contract & golden tests passed (tests/test_tiered_ci.py)")
+    r_adg = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / "test_anti_drift_gates.py")], cwd=str(REPO_ROOT), text=True, capture_output=True)
+    check(r_adg.returncode == 0, f"Anti-drift governance gate tests failed:\n{r_adg.stdout}\n{r_adg.stderr}")
+    print("[OK] Anti-drift governance gate E2E tests passed (tests/test_anti_drift_gates.py)")
     if args.fast:
         print(f"ALL {CHECKS} FAST PLAYBOOK, PRIVACY, SKILL & PLUGIN CHECKS PASSED!")
         return
