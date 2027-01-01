@@ -757,6 +757,42 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: wf-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  j1:\n    concurrency:\n      group: j1-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo 1\n  j2:\n    concurrency:\n      group: j2-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 2\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-conc-dynamic-matrix.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  test:\n    strategy:\n      matrix:\n        run: [\"${{ github.run_id }}\"]\n    concurrency:\n      group: test-${{ matrix.run }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-static-matrix.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  test:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n    concurrency:\n      group: test-${{ github.ref }}-${{ matrix.os }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-glob-ma-star.yml").write_text(
+                "on:\n  push:\n    branches: ['ma*']\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-glob-exclude-main.yml").write_text(
+                "on:\n  push:\n    branches: ['**', '!main']\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-glob-combo-reinclude.yml").write_text(
+                "on:\n  push:\n    branches: ['**', '!ma*', 'main']\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-ignore-glob-reinclude.yml").write_text(
+                "on:\n  push:\n    branches-ignore: ['ma*', '!main']\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-push-ignore-glob-ma.yml").write_text(
+                "on:\n  push:\n    branches-ignore: ['ma*']\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-obj-arr.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on:\n      labels: [self-hosted, linux]\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-obj-str.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on:\n      group: custom-pool\n      labels: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -1001,6 +1037,41 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIs(tt_jt["cancels_main_push"], True, f"[{bk}] top-level true + all-jobs true must pass cancels_main_push!")
                 self.assertEqual(tt_jt["findings"], [])
 
+                # [R7-Q1] Dynamic matrix value in concurrency.group fails closed; proven static matrix passes!
+                dyn_m = by_f[".github/workflows/ci-conc-dynamic-matrix.yml"]
+                self.assertIs(dyn_m["cancels_main_push"], False, f"[{bk}] dynamic matrix.run=${{{{ github.run_id }}}} must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", dyn_m["findings"])
+                self.assertIn("self_hosted_contention_risk", dyn_m["findings"])
+                stat_m = by_f[".github/workflows/ci-conc-static-matrix.yml"]
+                self.assertIs(stat_m["cancels_main_push"], True, f"[{bk}] proven static matrix.os group must pass cancels_main_push!")
+                self.assertEqual(stat_m["findings"], [])
+
+                # [R7-Q2] Branch glob matching: inclusion, exclusion, combo re-inclusion, and branches-ignore globs!
+                for hit_wf in (
+                    ".github/workflows/ci-push-glob-ma-star.yml",
+                    ".github/workflows/ci-push-glob-combo-reinclude.yml",
+                    ".github/workflows/ci-push-ignore-glob-reinclude.yml",
+                ):
+                    he = by_f[hit_wf]
+                    self.assertTrue(he["triggers_push_trunk"], f"[{bk}] {hit_wf} must match trunk push!")
+                    self.assertIs(he["cancels_main_push"], False)
+                    self.assertIn("main_cancel_disabled", he["findings"])
+                    self.assertIn("self_hosted_contention_risk", he["findings"])
+                for miss_wf in (
+                    ".github/workflows/ci-push-glob-exclude-main.yml",
+                    ".github/workflows/ci-push-ignore-glob-ma.yml",
+                ):
+                    me = by_f[miss_wf]
+                    self.assertFalse(me["triggers_push_trunk"], f"[{bk}] {miss_wf} must exclude trunk push!")
+                    self.assertIsNone(me["cancels_main_push"])
+                    self.assertEqual(me["findings"], [])
+
+                # [R7-Q3] runs-on object form with labels (array and string) detects self-hosted runner!
+                for ro_wf in (".github/workflows/ci-runson-obj-arr.yml", ".github/workflows/ci-runson-obj-str.yml"):
+                    roe = by_f[ro_wf]
+                    self.assertTrue(roe["uses_self_hosted_runner"], f"[{bk}] {ro_wf} missed self-hosted runner in runs-on.labels!")
+                    self.assertIn("self_hosted_contention_risk", roe["findings"])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -1033,7 +1104,7 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 38)
+                self.assertEqual(res["actionable_workflows_count"], 44)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)

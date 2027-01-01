@@ -5857,11 +5857,48 @@ _CONC_GROUP_STABLE_ATOMS = frozenset({
     "github.event.pull_request.base.ref",
     "github.event.repository.default_branch",
 })
-_CONC_GROUP_MATRIX_ATOM_RE = re.compile(r"^matrix\.[a-z0-9_-]+$")
+_CONC_GROUP_MATRIX_ATOM_RE = re.compile(r"^matrix\.([a-z0-9_-]+)$")
 _CONC_GROUP_STR_LIT_RE = re.compile(r"^'[^']*'$")
 
 
-def _is_stable_main_concurrency_group(raw_group: object) -> bool:
+def _is_static_matrix_scalar(val: object) -> bool:
+    if isinstance(val, (int, float, bool)):
+        return True
+    return isinstance(val, str) and "${{" not in val and "}}" not in val
+
+
+def _is_proven_static_matrix_dim(job_obj: object, dim: str) -> bool:
+    if not isinstance(job_obj, dict):
+        return False
+    strat = job_obj.get("strategy")
+    if not isinstance(strat, dict):
+        return False
+    mat = strat.get("matrix")
+    if not isinstance(mat, dict):
+        return False
+    mat_ci = {k.lower(): v for k, v in mat.items() if isinstance(k, str) and k.lower() not in ("include", "exclude")}
+    found = False
+    if dim in mat_ci:
+        vals = mat_ci[dim]
+        if not isinstance(vals, list) or not vals or not all(_is_static_matrix_scalar(x) for x in vals):
+            return False
+        found = True
+    if "include" in mat and mat["include"] is not None:
+        inc = mat["include"]
+        if not isinstance(inc, list):
+            return False
+        for entry in inc:
+            if not isinstance(entry, dict):
+                return False
+            for ek, ev in entry.items():
+                if isinstance(ek, str) and ek.lower() == dim:
+                    if not _is_static_matrix_scalar(ev):
+                        return False
+                    found = True
+    return found
+
+
+def _is_stable_main_concurrency_group(raw_group: object, job_obj: object = None) -> bool:
     if not isinstance(raw_group, str) or not raw_group.strip():
         return False
     pos = 0
@@ -5879,15 +5916,19 @@ def _is_stable_main_concurrency_group(raw_group: object) -> bool:
             return False
         parts = [_strip_outer_parens(p) for p in _split_top_level_or(re.sub(r"\s*\|\|\s*", " || ", inner))]
         for p in parts:
-            if not (p in _CONC_GROUP_STABLE_ATOMS or _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p) or _CONC_GROUP_STR_LIT_RE.fullmatch(p)):
-                return False
+            if p in _CONC_GROUP_STABLE_ATOMS or _CONC_GROUP_STR_LIT_RE.fullmatch(p):
+                continue
+            m_mat = _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p)
+            if m_mat and _is_proven_static_matrix_dim(job_obj, m_mat.group(1)):
+                continue
+            return False
         pos = end + 2
 
 
-def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
+def _eval_cancel_in_progress_expr(conc_obj: object, job_obj: object = None) -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
         return False, False
-    if not _is_stable_main_concurrency_group(conc_obj.get("group")):
+    if not _is_stable_main_concurrency_group(conc_obj.get("group"), job_obj=job_obj):
         return False, False
     val = conc_obj.get("cancel-in-progress")
     if isinstance(val, bool):
@@ -5916,7 +5957,75 @@ def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool
     return True, None
 
 
-def _workflow_triggers_push_trunk(on_val: object) -> bool:
+def _gh_branch_glob_match(pat: str, branch: str) -> bool:
+    if not pat:
+        return False
+    out: List[str] = ["^"]
+    i, n = 0, len(pat)
+    has_prev_atom = False
+    while i < n:
+        ch = pat[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(re.escape(pat[i + 1]))
+            has_prev_atom = True
+            i += 2
+        elif ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                while i < n and pat[i] == "*":
+                    i += 1
+                out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+            has_prev_atom = False
+        elif ch in ("?", "+") and has_prev_atom:
+            out.append(ch)
+            has_prev_atom = False
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                cls_body = pat[i + 1:j]
+                if cls_body.startswith("!"):
+                    cls_body = "^" + cls_body[1:]
+                out.append("[" + cls_body + "]")
+                has_prev_atom = True
+                i = j + 1
+            else:
+                out.append(re.escape(ch))
+                has_prev_atom = True
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            has_prev_atom = True
+            i += 1
+    out.append("$")
+    try:
+        return bool(re.match("".join(out), branch))
+    except re.error:
+        return False
+
+
+def _gh_branch_filters_match(patterns: List[str], branch: str) -> bool:
+    matched = False
+    for raw_p in patterns:
+        p = str(raw_p)
+        if p.startswith("!"):
+            if _gh_branch_glob_match(p[1:], branch):
+                matched = False
+        else:
+            if _gh_branch_glob_match(p, branch):
+                matched = True
+    return matched
+
+
+def _workflow_triggers_push_trunk(on_val: object, trunk_name: str = "") -> bool:
     if on_val == "push" or (isinstance(on_val, list) and "push" in on_val):
         return True
     if not (isinstance(on_val, dict) and "push" in on_val):
@@ -5924,14 +6033,23 @@ def _workflow_triggers_push_trunk(on_val: object) -> bool:
     pcfg = on_val.get("push")
     if not isinstance(pcfg, dict):
         return True
-    branches, tags, b_ign = pcfg.get("branches"), pcfg.get("tags"), pcfg.get("branches-ignore")
-    if tags and not branches:
+    branches, tags, b_ign, t_ign = pcfg.get("branches"), pcfg.get("tags"), pcfg.get("branches-ignore"), pcfg.get("tags-ignore")
+    if (tags is not None or t_ign is not None) and branches is None and b_ign is None:
         return False
-    if branches is None:
-        ign = [str(b_ign)] if isinstance(b_ign, str) else ([str(b) for b in b_ign] if isinstance(b_ign, list) else [])
-        return not any(b in ("main", "master", "*", "**") for b in ign)
-    blist = [str(branches)] if isinstance(branches, str) else ([str(b) for b in branches] if isinstance(branches, list) else [])
-    return (not blist) or any(b in ("main", "master", "*", "**") or b.startswith("*") for b in blist)
+    blist = [str(branches)] if isinstance(branches, str) else ([str(b) for b in branches] if isinstance(branches, list) else None)
+    ign = [str(b_ign)] if isinstance(b_ign, str) else ([str(b) for b in b_ign] if isinstance(b_ign, list) else None)
+    all_pats = (blist or []) + (ign or [])
+    if trunk_name:
+        target_trunk = trunk_name
+    elif any("master" in p for p in all_pats) and not any("main" in p for p in all_pats):
+        target_trunk = "master"
+    else:
+        target_trunk = "main"
+    if blist is not None:
+        return _gh_branch_filters_match(blist, target_trunk)
+    if ign is not None:
+        return not _gh_branch_filters_match(ign, target_trunk)
+    return True
 
 
 def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
@@ -6054,6 +6172,8 @@ def _normalize_job_needs(raw_needs: object) -> List[str]:
 
 def _job_uses_self_hosted(jv: Dict[str, object]) -> bool:
     ro = jv.get("runs-on")
+    if isinstance(ro, dict):
+        ro = ro.get("labels")
     if isinstance(ro, str):
         return "self-hosted" in ro.lower()
     if isinstance(ro, list):
@@ -6200,6 +6320,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
         av_ok, av_doc = _load_yaml_doc_best_effort(av_path.read_text(encoding="utf-8", errors="replace"), force_backend=force_backend)
         if av_ok and isinstance(av_doc, dict):
             verify_families = _workflow_extract_tool_families(av_doc)
+    repo_trunk = detect_trunk_branch(target_root, True) if (target_root / ".git").exists() else ""
     if is_safe_repo_dir(target_root, wf_dir):
         try:
             wf_names = sorted(os.listdir(wf_dir))
@@ -6218,7 +6339,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                 continue
             on_val = doc.get("on")
             trig_pr = (on_val == "pull_request") if isinstance(on_val, str) else (("pull_request" in on_val) if isinstance(on_val, (list, dict)) else False)
-            trig_push_trunk = _workflow_triggers_push_trunk(on_val)
+            trig_push_trunk = _workflow_triggers_push_trunk(on_val, trunk_name=repo_trunk)
             pr_cfg = on_val.get("pull_request") if isinstance(on_val, dict) else None
             has_paths = isinstance(pr_cfg, dict) and bool(pr_cfg.get("paths") or pr_cfg.get("paths-ignore"))
             pr_t = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
@@ -6236,7 +6357,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                     if not isinstance(jv, dict):
                         j_evals.append((False, False))
                     elif "concurrency" in jv and jv.get("concurrency") is not None:
-                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency")))
+                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency"), job_obj=jv))
                     elif top_eval is not None:
                         j_evals.append(top_eval)
                     else:
