@@ -1929,6 +1929,8 @@ qa_reset_state_vars() {
   PRE_EV_SHA=""
   LAST_VERDICT=""
   LAST_SHA=""
+  LAST_JUDGE_VERDICT=""
+  LAST_JUDGE_SHA=""
   QA_APPROVED_DECISION_CKSUM=""
   QA_CONSUMED_DECISION_CKSUM=""
 }
@@ -1942,6 +1944,8 @@ qa_write_state_file() {
     printf 'QA_HALTED_42=%d\n' "${QA_HALTED_42:-0}"
     printf 'LAST_VERDICT=%q\n' "${LAST_VERDICT:-}"
     printf 'LAST_SHA=%q\n' "${LAST_SHA:-}"
+    printf 'LAST_JUDGE_VERDICT=%q\n' "${LAST_JUDGE_VERDICT:-}"
+    printf 'LAST_JUDGE_SHA=%q\n' "${LAST_JUDGE_SHA:-}"
     printf 'PRE_EV_ROUND=%d\n' "${PRE_EV_ROUND:-0}"
     printf 'PRE_EV_VERDICT=%q\n' "${PRE_EV_VERDICT:-}"
     printf 'PRE_EV_SHA=%q\n' "${PRE_EV_SHA:-}"
@@ -10904,6 +10908,10 @@ PY
     qa_reset_state_vars
     if [[ -f "$QA_STATE" || -L "$QA_STATE" ]]; then
       safe_source_state_file "$QA_STATE"
+      if [[ -z "${LAST_JUDGE_VERDICT:-}" ]] && [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" || "${LAST_VERDICT:-}" == "APPROVED" ]]; then
+        LAST_JUDGE_VERDICT="$LAST_VERDICT"
+        LAST_JUDGE_SHA="${LAST_SHA:-}"
+      fi
     fi
 
     CUR_QA_DEC_CKSUM="$(qa_decision_cksum "$QA_DIR")"
@@ -10921,7 +10929,7 @@ PY
     if [[ -n "$CUR_QA_DEC_CKSUM" ]] && [[ "$CUR_QA_DEC_CKSUM" != "${QA_CONSUMED_DECISION_CKSUM:-}" ]]; then
       HAS_FRESH_DECISION=1
     fi
-    if [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]] && (( HAS_FRESH_DECISION == 0 )); then
+    if [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_JUDGE_SHA:-}" == "$HEAD_SHA" ]] && (( HAS_FRESH_DECISION == 0 )); then
       echo "ERROR: 当前提交 (${HEAD_SHA:0:7}) 已在第 ${QA_ROUND}/${QA_MAX_ROUNDS} 轮验图中被打回，尚未检测到新修复提交或新人类拍板裁决！请先提交修复与回归单测，并重跑 local-peer-review.sh、record-build 与 verify-evidence 后再调用 judge（本次未重复扣减自愈轮次）。" >&2
       exit 1
     fi
@@ -10963,11 +10971,21 @@ PY
 
     JUDGE_PROMPT="${QA_DIR}/judge-prompt.txt"
     JUDGE_OUT="${QA_DIR}/judge-verdict.md"
+    JUDGE_TMP="${QA_DIR}/judge-verdict.tmp"
+    JUDGE_ERR_OUT="${QA_DIR}/judge-last-error.md"
+    SEALED_VERDICT_FILE="${QA_DIR}/last-judge-verdict.md"
     ensure_safe_state_path "$JUDGE_PROMPT"
     ensure_safe_state_path "$JUDGE_OUT"
+    ensure_safe_state_path "$JUDGE_TMP"
+    ensure_safe_state_path "$JUDGE_ERR_OUT"
+    ensure_safe_state_path "$SEALED_VERDICT_FILE"
     SEALED_PREV_VERDICT=""
-    if (( QA_ROUND >= 1 )) && [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ -f "$JUDGE_OUT" && ! -L "$JUDGE_OUT" ]]; then
-      SEALED_PREV_VERDICT="$(cat "$JUDGE_OUT")"
+    if (( QA_ROUND >= 1 )) && [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]]; then
+      if [[ -f "$SEALED_VERDICT_FILE" && ! -L "$SEALED_VERDICT_FILE" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$SEALED_VERDICT_FILE")"
+      elif [[ -f "$JUDGE_OUT" && ! -L "$JUDGE_OUT" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$JUDGE_OUT")"
+      fi
     fi
     CODE_REVIEW_BRIDGE="$(qa_check_peer_review_status "$HEAD_SHA")"
     MINOR_LEDGER_TAIL="$(qa_minor_ledger_run tail || true)"
@@ -11016,7 +11034,7 @@ EOF
         cat <<EOF
 
 【第 $(( QA_ROUND + 1 )) 轮发版封账核销铁律 — 严禁移动球门】
-本次为针对上一轮打回清单（${LAST_SHA:0:7} → ${HEAD_SHA:0:7}）的收敛复核：
+本次为针对上一轮打回清单（${LAST_JUDGE_SHA:0:7} → ${HEAD_SHA:0:7}）的收敛复核：
 (a) 仅逐项核销下方上一轮《终审阻断清单》中的 [Q1]..[Qk] 是否已被修复（或已被上方人类拍板裁决收口）并有新鲜实机回执/回归测试支撑；
 (b) 检查本次修复增量本身及新回执是否存在确凿的 P0/P1 级新退化或证据错配。
 严禁对上一轮未报错的既有未改代码继续挖掘新的冷门边角料阻断放行！
@@ -11075,7 +11093,7 @@ for it in m.get("items", []):
 PY
     } > "$JUDGE_PROMPT"
 
-    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_OUT" "$IMG_LIST" "STANDARD"
+    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_TMP" "$IMG_LIST" "STANDARD"
 
     VERDICT="$(awk '
       {
@@ -11086,7 +11104,7 @@ PY
         else if (line == "VERDICT: CHANGES_REQUESTED") res = "CHANGES_REQUESTED"
       }
       END { print res }
-    ' "$JUDGE_OUT")"
+    ' "$JUDGE_TMP")"
     ESC_REASON="$(awk '
       {
         line = $0
@@ -11099,12 +11117,17 @@ PY
         }
       }
       END { print (esc ? esc : "NONE") }
-    ' "$JUDGE_OUT")"
+    ' "$JUDGE_TMP")"
 
     if [[ "$VERDICT" != "APPROVED" ]] && [[ "$VERDICT" != "CHANGES_REQUESTED" ]]; then
-      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_OUT}），本轮不扣减自愈次数！" >&2
+      mv -f "$JUDGE_TMP" "$JUDGE_ERR_OUT" 2>/dev/null || true
+      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_ERR_OUT}），上一轮有效封账清单已无损保留，本轮不扣减自愈次数！" >&2
       exit 3
     fi
+
+    mv -f "$JUDGE_TMP" "$JUDGE_OUT"
+    cp -f "$JUDGE_OUT" "$SEALED_VERDICT_FILE"
+    rm -f "$JUDGE_ERR_OUT"
 
     qa_minor_ledger_run record "$JUDGE_OUT" "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo release)" "$HEAD_SHA" "QA-R$(( QA_ROUND + 1 ))"
 
@@ -11117,6 +11140,8 @@ PY
       PRE_EV_SHA=""
       LAST_VERDICT="$VERDICT"
       LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
       QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
       qa_write_state_file "$QA_STATE"
       echo "$HEAD_SHA" > "${QA_DIR}/QA_APPROVED"
@@ -11177,6 +11202,8 @@ PY
       PRE_EV_SHA=""
       LAST_VERDICT="$VERDICT"
       LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
       QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
       rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
       if [[ "$ESC_REASON" == "ISOMORPHIC_STOP_LOSS" || "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]] || (( NEXT_ROUND >= QA_MAX_ROUNDS )); then
@@ -11263,6 +11290,11 @@ PY
       esac
     done
     if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_BYTES="$(LC_ALL=C printf '%s' "$CS_DECISION" | wc -c | tr -d '[:space:]')"
+      if (( CS_DEC_BYTES > 65536 )); then
+        echo "ERROR: --decision 裁决内容超过 64 KiB (65536 字节) 上限（当前 ${CS_DEC_BYTES} 字节），请精简人类拍板裁决内容。" >&2
+        exit 1
+      fi
       CS_DEC_TRIM="$(printf '%s' "$CS_DECISION" | tr -d '[:space:]')"
       if [[ -z "$CS_DEC_TRIM" ]]; then
         echo "ERROR: --decision 裁决内容不能为空白。" >&2
@@ -11281,20 +11313,12 @@ PY
     safe_source_state_file "$QA_STATE"
     HEAD_NOW="$(git rev-parse HEAD)"
     if qa_approved_is_fresh "$QA_DIR" "$HEAD_NOW"; then
-      if (( CS_HAS_DECISION == 1 )); then
-        echo "ERROR: ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，拒绝静默丢弃 --decision。" >&2
-        exit 1
-      fi
-      echo "[Info] ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，无需解锁。"
-      exit 0
+      echo "ERROR: ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，禁止调用 continue-sealed。" >&2
+      exit 1
     fi
     if [[ "${QA_HALTED_42:-0}" != "1" ]] && (( QA_ROUND < QA_MAX_ROUNDS )); then
-      if (( CS_HAS_DECISION == 1 )); then
-        echo "ERROR: ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，拒绝静默丢弃 --decision（请直接按流程修复并重跑 judge，或在熔断后再传 --decision）。" >&2
-        exit 1
-      fi
-      echo "[Info] ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，可直接按流程运行 verify-evidence 与 judge。"
-      exit 0
+      echo "ERROR: ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，禁止调用 continue-sealed（请直接按流程修复并重跑 judge，仅在熔断后由人类授权解锁）。" >&2
+      exit 1
     fi
     if (( QA_ROUND >= 5 )); then
       echo "ERROR: ${TAG} 单次发版封账会话累计已达 5 轮物理上限，请执行 scripts/release-preflight.sh reset ${TAG} 后重新梳理发版范围。" >&2

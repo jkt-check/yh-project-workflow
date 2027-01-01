@@ -3980,7 +3980,9 @@ EOF
     OLD_APP_REVIEW_MODE=""
     OLD_APP_PLAN_REV="0"
     OLD_APP_PLAN_SHA=""
+    OLD_APP_DEC_CKSUM=""
     OLD_APP_LAST_SHA=""
+    OLD_APP_MERGE_BASE=""
     if [[ -f "${STATE_DIR}/APPROVED" || -L "${STATE_DIR}/APPROVED" ]]; then
       ensure_safe_state_path "${STATE_DIR}/APPROVED"
       if [[ -f "${STATE_DIR}/APPROVED" ]]; then
@@ -3991,10 +3993,10 @@ EOF
         if [[ -f "${STATE_DIR}/state.env" ]]; then
           OLD_APP_STATE="$(
             safe_source_state_file "${STATE_DIR}/state.env" 2>/dev/null || true
-            printf '%s|%s|%s|%s' "${REVIEW_MODE:-}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${LAST_REVIEWED_SHA:-}"
+            printf '%s|%s|%s|%s|%s|%s' "${REVIEW_MODE:-}" "${PLAN_BOUND_REV:-0}" "${PLAN_BOUND_SHA:-}" "${APPROVED_DECISION_CKSUM:-}" "${LAST_REVIEWED_SHA:-}" "${MERGE_BASE:-}"
           )"
-          IFS='|' read -r OLD_APP_REVIEW_MODE OLD_APP_PLAN_REV OLD_APP_PLAN_SHA OLD_APP_LAST_SHA <<< "$OLD_APP_STATE"
-          if [[ -n "$OLD_APP_REVIEW_MODE" && -n "$OLD_APP_LAST_SHA" ]]; then
+          IFS='|' read -r OLD_APP_REVIEW_MODE OLD_APP_PLAN_REV OLD_APP_PLAN_SHA OLD_APP_DEC_CKSUM OLD_APP_LAST_SHA OLD_APP_MERGE_BASE <<< "$OLD_APP_STATE"
+          if [[ -n "$OLD_APP_REVIEW_MODE" && -n "$OLD_APP_LAST_SHA" && -n "$OLD_APP_MERGE_BASE" ]]; then
             OLD_APP_STATE_OK=1
           fi
         fi
@@ -4032,23 +4034,33 @@ EOF
 
     DIFF_BASE_SHA="$MERGE_BASE"
     INCREMENTAL_FROM_APPROVED=0
+    CARRY_DEC_CKSUM=""
     if [[ -n "$OLD_APPROVED_SHA" ]]; then
       if (( OLD_APP_STATE_OK == 1 )) \
         && [[ "$OLD_APPROVED_SHA" =~ ^[0-9a-f]{40}$ ]] \
         && [[ "$OLD_APP_LAST_SHA" == "$OLD_APPROVED_SHA" ]] \
+        && [[ "$OLD_APP_MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] \
         && git rev-parse --verify --quiet "${OLD_APPROVED_SHA}^{commit}" >/dev/null \
+        && git rev-parse --verify --quiet "${OLD_APP_MERGE_BASE}^{commit}" >/dev/null \
+        && git merge-base --is-ancestor "$OLD_APP_MERGE_BASE" "$MERGE_BASE" \
         && git merge-base --is-ancestor "$OLD_APPROVED_SHA" HEAD \
         && git merge-base --is-ancestor "$MERGE_BASE" "$OLD_APPROVED_SHA" \
         && ! plan_state_run "is-plan-rebased" "$STATE_DIR" "${OLD_APP_PLAN_REV:-0}" "${OLD_APP_PLAN_SHA:-}" \
         && ! { [[ "${OLD_APP_REVIEW_MODE:-standard}" == "standard" ]] && [[ "$REVIEW_MODE" == "contract" ]]; }; then
+        CUR_OLD_DEC_CKSUM="$(decision_cksum)"
+        if [[ "$CUR_OLD_DEC_CKSUM" != "$OLD_APP_DEC_CKSUM" ]]; then
+          echo "ERROR: ${STATE_DIR}/human-decisions.md 与已批准会话登记校验不一致（疑遭未经 continue-sealed 的私改或已缺失），拒绝增量继承！" >&2
+          exit 1
+        fi
         DIFF_BASE_SHA="$OLD_APPROVED_SHA"
         INCREMENTAL_FROM_APPROVED=1
+        CARRY_DEC_CKSUM="$OLD_APP_DEC_CKSUM"
         echo "[Info] 检测到在旧 APPROVED 快照 (${OLD_APPROVED_SHA:0:7}) 之后新增提交，自动启用增量封账复审 (${OLD_APPROVED_SHA:0:7}..${PRE_FIX_SHA:0:7}，历史已放行代码免重复翻旧账)..."
       else
-        echo "[Info] 检测到在旧 APPROVED 快照之后历史已改写/计划换版/升级契约深审，旧通行证失效，正在基于父基线 ${PARENT_REF} 重新执行全量 R1 封账初审..."
+        echo "[Info] 检测到在旧 APPROVED 快照之后历史已改写/父基线回退/计划换版/升级契约深审，旧通行证失效，正在基于父基线 ${PARENT_REF} 重新执行全量 R1 封账初审..."
       fi
       rm -f "${STATE_DIR}/APPROVED" "${STATE_DIR}/state.env" "${STATE_DIR}/rebuttal.md" "${STATE_DIR}"/r*-*
-      if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
+      if [[ -z "$CARRY_DEC_CKSUM" ]] && [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
         ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
         rm -f "${STATE_DIR}/human-decisions.md"
       fi
@@ -4074,7 +4086,7 @@ EOF
       fi
     fi
 
-    if [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
+    if [[ -z "$CARRY_DEC_CKSUM" ]] && [[ -e "${STATE_DIR}/human-decisions.md" || -L "${STATE_DIR}/human-decisions.md" ]]; then
       ensure_safe_state_path "${STATE_DIR}/human-decisions.md"
       rm -f "${STATE_DIR}/human-decisions.md"
     fi
@@ -4102,6 +4114,13 @@ EOF
 【已获批后增量复审范围锁定 (${OLD_APPROVED_SHA:0:7}..${PRE_FIX_SHA:0:7}) — 严禁翻旧账】
 历史提交 ${MERGE_BASE:0:7}..${OLD_APPROVED_SHA:0:7} 已通过独立代码复审 APPROVED；本轮严禁对已放行的历史未改代码追加新挑刺，仅审查本次新增增量 Diff (${DIFF_BASE_SHA:0:7}..${PRE_FIX_SHA:0:7}) 本身是否存在 P0/P1 缺陷或破坏计划契约！
 EOF
+      fi
+      if [[ -n "$CARRY_DEC_CKSUM" ]] && [[ -f "${STATE_DIR}/human-decisions.md" ]]; then
+        cat <<'EOF'
+
+=== 人类权威拍板裁决（历史已登记，最高优先级强制遵守） ===
+EOF
+        cat "${STATE_DIR}/human-decisions.md"
       fi
       if [[ "$REVIEW_MODE" == "contract" ]]; then
         cat <<EOF
@@ -4219,8 +4238,8 @@ EOF
       printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
       printf 'LAST_VERDICT_FILE=%q\n' "$R1_LEDGER"
       printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
-      printf 'APPROVED_DECISION_CKSUM=%q\n' ""
-      printf 'CONSUMED_DECISION_CKSUM=%q\n' ""
+      printf 'APPROVED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+      printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
       printf 'R1_BLOCKER_COUNT=%d\n' "$R1_BLOCKER_COUNT"
       printf 'ROUND_COUNT=1\n'
       printf 'MAX_ROUNDS=2\n'
@@ -7235,6 +7254,8 @@ qa_reset_state_vars() {
   PRE_EV_SHA=""
   LAST_VERDICT=""
   LAST_SHA=""
+  LAST_JUDGE_VERDICT=""
+  LAST_JUDGE_SHA=""
   QA_APPROVED_DECISION_CKSUM=""
   QA_CONSUMED_DECISION_CKSUM=""
 }
@@ -7248,6 +7269,8 @@ qa_write_state_file() {
     printf 'QA_HALTED_42=%d\n' "${QA_HALTED_42:-0}"
     printf 'LAST_VERDICT=%q\n' "${LAST_VERDICT:-}"
     printf 'LAST_SHA=%q\n' "${LAST_SHA:-}"
+    printf 'LAST_JUDGE_VERDICT=%q\n' "${LAST_JUDGE_VERDICT:-}"
+    printf 'LAST_JUDGE_SHA=%q\n' "${LAST_JUDGE_SHA:-}"
     printf 'PRE_EV_ROUND=%d\n' "${PRE_EV_ROUND:-0}"
     printf 'PRE_EV_VERDICT=%q\n' "${PRE_EV_VERDICT:-}"
     printf 'PRE_EV_SHA=%q\n' "${PRE_EV_SHA:-}"
@@ -16216,6 +16239,10 @@ PY
     qa_reset_state_vars
     if [[ -f "$QA_STATE" || -L "$QA_STATE" ]]; then
       safe_source_state_file "$QA_STATE"
+      if [[ -z "${LAST_JUDGE_VERDICT:-}" ]] && [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" || "${LAST_VERDICT:-}" == "APPROVED" ]]; then
+        LAST_JUDGE_VERDICT="$LAST_VERDICT"
+        LAST_JUDGE_SHA="${LAST_SHA:-}"
+      fi
     fi
 
     CUR_QA_DEC_CKSUM="$(qa_decision_cksum "$QA_DIR")"
@@ -16234,7 +16261,7 @@ PY
     if [[ -n "$CUR_QA_DEC_CKSUM" ]] && [[ "$CUR_QA_DEC_CKSUM" != "${QA_CONSUMED_DECISION_CKSUM:-}" ]]; then
       HAS_FRESH_DECISION=1
     fi
-    if [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]] && (( HAS_FRESH_DECISION == 0 )); then
+    if [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_JUDGE_SHA:-}" == "$HEAD_SHA" ]] && (( HAS_FRESH_DECISION == 0 )); then
       echo "ERROR: 当前提交 (${HEAD_SHA:0:7}) 已在第 ${QA_ROUND}/${QA_MAX_ROUNDS} 轮验图中被打回，尚未检测到新修复提交或新人类拍板裁决！请先提交修复与回归单测，并重跑 local-peer-review.sh、record-build 与 verify-evidence 后再调用 judge（本次未重复扣减自愈轮次）。" >&2
       exit 1
     fi
@@ -16278,11 +16305,21 @@ PY
 
     JUDGE_PROMPT="${QA_DIR}/judge-prompt.txt"
     JUDGE_OUT="${QA_DIR}/judge-verdict.md"
+    JUDGE_TMP="${QA_DIR}/judge-verdict.tmp"
+    JUDGE_ERR_OUT="${QA_DIR}/judge-last-error.md"
+    SEALED_VERDICT_FILE="${QA_DIR}/last-judge-verdict.md"
     ensure_safe_state_path "$JUDGE_PROMPT"
     ensure_safe_state_path "$JUDGE_OUT"
+    ensure_safe_state_path "$JUDGE_TMP"
+    ensure_safe_state_path "$JUDGE_ERR_OUT"
+    ensure_safe_state_path "$SEALED_VERDICT_FILE"
     SEALED_PREV_VERDICT=""
-    if (( QA_ROUND >= 1 )) && [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ -f "$JUDGE_OUT" && ! -L "$JUDGE_OUT" ]]; then
-      SEALED_PREV_VERDICT="$(cat "$JUDGE_OUT")"
+    if (( QA_ROUND >= 1 )) && [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]]; then
+      if [[ -f "$SEALED_VERDICT_FILE" && ! -L "$SEALED_VERDICT_FILE" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$SEALED_VERDICT_FILE")"
+      elif [[ -f "$JUDGE_OUT" && ! -L "$JUDGE_OUT" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$JUDGE_OUT")"
+      fi
     fi
     CODE_REVIEW_BRIDGE="$(qa_check_peer_review_status "$HEAD_SHA")"
     MINOR_LEDGER_TAIL="$(qa_minor_ledger_run tail || true)"
@@ -16331,7 +16368,7 @@ EOF
         cat <<EOF
 
 【第 $(( QA_ROUND + 1 )) 轮发版封账核销铁律 — 严禁移动球门】
-本次为针对上一轮打回清单（${LAST_SHA:0:7} → ${HEAD_SHA:0:7}）的收敛复核：
+本次为针对上一轮打回清单（${LAST_JUDGE_SHA:0:7} → ${HEAD_SHA:0:7}）的收敛复核：
 (a) 仅逐项核销下方上一轮《终审阻断清单》中的 [Q1]..[Qk] 是否已被修复（或已被上方人类拍板裁决收口）并有新鲜实机回执/回归测试支撑；
 (b) 检查本次修复增量本身及新回执是否存在确凿的 P0/P1 级新退化或证据错配。
 严禁对上一轮未报错的既有未改代码继续挖掘新的冷门边角料阻断放行！
@@ -16390,7 +16427,7 @@ for it in m.get("items", []):
 PY
     } > "$JUDGE_PROMPT"
 
-    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_OUT" "$IMG_LIST" "STANDARD"
+    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_TMP" "$IMG_LIST" "STANDARD"
 
     VERDICT="$(awk '
       {
@@ -16401,7 +16438,7 @@ PY
         else if (line == "VERDICT: CHANGES_REQUESTED") res = "CHANGES_REQUESTED"
       }
       END { print res }
-    ' "$JUDGE_OUT")"
+    ' "$JUDGE_TMP")"
     ESC_REASON="$(awk '
       {
         line = $0
@@ -16414,12 +16451,17 @@ PY
         }
       }
       END { print (esc ? esc : "NONE") }
-    ' "$JUDGE_OUT")"
+    ' "$JUDGE_TMP")"
 
     if [[ "$VERDICT" != "APPROVED" ]] && [[ "$VERDICT" != "CHANGES_REQUESTED" ]]; then
-      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_OUT}），本轮不扣减自愈次数！" >&2
+      mv -f "$JUDGE_TMP" "$JUDGE_ERR_OUT" 2>/dev/null || true
+      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_ERR_OUT}），上一轮有效封账清单已无损保留，本轮不扣减自愈次数！" >&2
       exit 3
     fi
+
+    mv -f "$JUDGE_TMP" "$JUDGE_OUT"
+    cp -f "$JUDGE_OUT" "$SEALED_VERDICT_FILE"
+    rm -f "$JUDGE_ERR_OUT"
 
     qa_minor_ledger_run record "$JUDGE_OUT" "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo release)" "$HEAD_SHA" "QA-R$(( QA_ROUND + 1 ))"
 
@@ -16432,6 +16474,8 @@ PY
       PRE_EV_SHA=""
       LAST_VERDICT="$VERDICT"
       LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
       QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
       qa_write_state_file "$QA_STATE"
       echo "$HEAD_SHA" > "${QA_DIR}/QA_APPROVED"
@@ -16493,6 +16537,8 @@ PY
       PRE_EV_SHA=""
       LAST_VERDICT="$VERDICT"
       LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
       QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
       rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
       if [[ "$ESC_REASON" == "ISOMORPHIC_STOP_LOSS" || "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]] || (( NEXT_ROUND >= QA_MAX_ROUNDS )); then
@@ -16581,6 +16627,11 @@ PY
       esac
     done
     if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_BYTES="$(LC_ALL=C printf '%s' "$CS_DECISION" | wc -c | tr -d '[:space:]')"
+      if (( CS_DEC_BYTES > 65536 )); then
+        echo "ERROR: --decision 裁决内容超过 64 KiB (65536 字节) 上限（当前 ${CS_DEC_BYTES} 字节），请精简人类拍板裁决内容。" >&2
+        exit 1
+      fi
       CS_DEC_TRIM="$(printf '%s' "$CS_DECISION" | tr -d '[:space:]')"
       if [[ -z "$CS_DEC_TRIM" ]]; then
         echo "ERROR: --decision 裁决内容不能为空白。" >&2
@@ -16599,20 +16650,12 @@ PY
     safe_source_state_file "$QA_STATE"
     HEAD_NOW="$(git rev-parse HEAD)"
     if qa_approved_is_fresh "$QA_DIR" "$HEAD_NOW"; then
-      if (( CS_HAS_DECISION == 1 )); then
-        echo "ERROR: ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，拒绝静默丢弃 --decision。" >&2
-        exit 1
-      fi
-      echo "[Info] ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，无需解锁。"
-      exit 0
+      echo "ERROR: ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，禁止调用 continue-sealed。" >&2
+      exit 1
     fi
     if [[ "${QA_HALTED_42:-0}" != "1" ]] && (( QA_ROUND < QA_MAX_ROUNDS )); then
-      if (( CS_HAS_DECISION == 1 )); then
-        echo "ERROR: ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，拒绝静默丢弃 --decision（请直接按流程修复并重跑 judge，或在熔断后再传 --decision）。" >&2
-        exit 1
-      fi
-      echo "[Info] ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，可直接按流程运行 verify-evidence 与 judge。"
-      exit 0
+      echo "ERROR: ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，禁止调用 continue-sealed（请直接按流程修复并重跑 judge，仅在熔断后由人类授权解锁）。" >&2
+      exit 1
     fi
     if (( QA_ROUND >= 5 )); then
       echo "ERROR: ${TAG} 单次发版封账会话累计已达 5 轮物理上限，请执行 scripts/release-preflight.sh reset ${TAG} 后重新梳理发版范围。" >&2

@@ -2949,13 +2949,24 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         env=make_env(),
     )
     check(r_hd_late.returncode != 0, f"[HD] --decision on already APPROVED branch should fail: rc={r_hd_late.returncode}")
-    # Fresh r1 after a new commit must clear stale human-decisions.md
+    # Post-APPROVED incremental r1 on a new commit preserves & injects verified human-decisions.md;
+    # full-diff fallback (e.g. git commit --amend breaking OLD_APPROVED_SHA ancestry) MUST clear human-decisions.md!
     (rev_repo / "app.py").write_text("def dec_fn():\n    return 4\n", encoding="utf-8")
     subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-fresh-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-inc-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_hd_inc = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    inc_r1_prompt = (hd_state_d / "r1-prompt.txt").read_text("utf-8") if (hd_state_d / "r1-prompt.txt").is_file() else ""
+    check(
+        r_hd_inc.returncode == 0 and hd_file.is_file() and ruling_1 in inc_r1_prompt,
+        f"[HD] post-APPROVED incremental r1 did not preserve/inject verified human-decisions.md: rc={r_hd_inc.returncode} err={r_hd_inc.stderr}",
+    )
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 5\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "--amend", "-m", "dec-amended-full-r1"], cwd=str(rev_repo), check=True, capture_output=True)
     msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
     r_hd_fresh = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
-    check(r_hd_fresh.returncode == 0 and not hd_file.exists(), f"[HD] fresh r1 did not clear stale human-decisions.md: rc={r_hd_fresh.returncode}")
+    check(r_hd_fresh.returncode == 0 and not hd_file.exists(), f"[HD] full-fallback r1 after amend did not clear stale human-decisions.md: rc={r_hd_fresh.returncode}")
 
     # [B2] Code: R2 auto-unlocked R3 must reject unregistered human-decisions.md (no same-HEAD bypass, no injection)
     subprocess.run(["git", "checkout", "-b", "feat/hd-b2-unreg", "main"], cwd=str(rev_repo), check=True, capture_output=True)
