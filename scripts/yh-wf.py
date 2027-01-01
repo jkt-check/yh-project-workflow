@@ -5833,8 +5833,13 @@ def _strip_outer_parens(expr: str) -> str:
     return s
 
 
+def _normalize_gh_expr_access(expr: str) -> str:
+    s = re.sub(r"(?<=[A-Za-z0-9_\]\)])\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", r".\1", expr)
+    return re.sub(r"(?<=[A-Za-z0-9_\)])\s*\.\s*(?=[A-Za-z0-9_])", ".", s)
+
+
 _CONC_GROUP_PER_RUN_RE = re.compile(
-    r"\b(?:github\.(?:run_id|run_number|run_attempt|sha|event\.after|event\.head_commit\.id|event\.pull_request\.head\.sha)|runner\.name)\b",
+    r"\b(?:github\.(?:run_id|run_number|run_attempt|sha|event\.(?:after|before|head_commit\.(?:id|timestamp)|pull_request\.head\.sha))|runner\.name)\b",
     re.I,
 )
 
@@ -5843,7 +5848,7 @@ def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
         return False, False
     raw_group = conc_obj.get("group")
-    if not isinstance(raw_group, str) or not raw_group.strip() or _CONC_GROUP_PER_RUN_RE.search(raw_group):
+    if not isinstance(raw_group, str) or not raw_group.strip() or _CONC_GROUP_PER_RUN_RE.search(_normalize_gh_expr_access(raw_group)):
         return False, False
     val = conc_obj.get("cancel-in-progress")
     if isinstance(val, bool):
@@ -5858,7 +5863,7 @@ def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool
     m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", sl)
     if not m_expr:
         return False, False
-    norm = _strip_outer_parens(m_expr.group(1).replace('"', "'"))
+    norm = _strip_outer_parens(_normalize_gh_expr_access(m_expr.group(1).replace('"', "'")))
     norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
     if norm in _CANCEL_MAIN_TRUE_EXPRS:
@@ -6417,7 +6422,7 @@ def evaluate_post_merge_stack_sync(
     if st_out:
         return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}
     if fetch_remote:
-        rc_f, _, f_err = _git_capture(target_root, "fetch", "--", remote)
+        rc_f, _, f_err = _git_capture(target_root, "fetch", "--prune", "--", remote)
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     try:
@@ -6437,10 +6442,26 @@ def evaluate_post_merge_stack_sync(
         }
     if not open_entries:
         return {"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}
+    live_remote_oids: Optional[Dict[str, str]] = None
+    if fetch_remote:
+        live_refs = list(dict.fromkeys([f"refs/heads/{trunk_name}"] + [f"refs/heads/{str(br['name']).strip()}" for br in open_entries]))
+        rc_ls, ls_out, ls_err = _git_capture(target_root, "ls-remote", "--heads", "--", remote, *live_refs)
+        if rc_ls != 0:
+            return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": ls_err or f"git_ls_remote_rc_{rc_ls}"}
+        live_remote_oids = {}
+        for ln in ls_out.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2 and _HEX40_OID_RE.match(parts[0].strip()) and parts[1].startswith("refs/heads/"):
+                live_remote_oids[parts[1][len("refs/heads/"):]] = parts[0].strip()
     trunk_ref = f"refs/remotes/{remote}/{trunk_name}"
     t_state, t_oid = _read_exact_ref_oid(target_root, trunk_ref)
     if t_state == "error":
         return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}
+    if live_remote_oids is not None:
+        if trunk_name not in live_remote_oids:
+            t_state, t_oid = "missing", ""
+        elif t_state != "ok" or t_oid != live_remote_oids[trunk_name]:
+            return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"stale_remote_tracking_ref:{trunk_ref}"}
     missing_trunk_reason = f"missing_remote_trunk:{trunk_ref}" if t_state == "missing" else ""
     br_reports, prev_remote_oid = [], (t_oid if t_state == "ok" else "")
     for idx, br in enumerate(open_entries):
@@ -6451,6 +6472,11 @@ def evaluate_post_merge_stack_sync(
         r_state, rem_oid = _read_exact_ref_oid(target_root, rem_ref)
         if r_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}
+        if live_remote_oids is not None:
+            if bname not in live_remote_oids:
+                r_state, rem_oid = "missing", ""
+            elif r_state != "ok" or rem_oid != live_remote_oids[bname]:
+                return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"stale_remote_tracking_ref:{rem_ref}"}
         sync_reason: Optional[str] = None
         if br.get("needsRebase") is not False:
             sync_reason = "needs_rebase"
@@ -6522,15 +6548,20 @@ def evaluate_post_merge_stack_sync(
             return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": st_err2 or f"git_status_recheck_rc_{rc_st2}"}
         if st_out2:
             return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}
-        tx_lines = ["start"]
+        tx_lines = ["start", f"verify {trunk_ref} {t_oid}"]
         to_align: List[str] = []
         for b in br_reports:
+            rem_b_ref = f"refs/remotes/{remote}/{b['branch']}"
+            if rem_b_ref != trunk_ref:
+                tx_lines.append(f"verify {rem_b_ref} {b['remote_oid']}")
             if b["status"] == "safe_align_non_ff":
                 tx_lines.append(f"update refs/heads/{b['branch']} {b['remote_oid']} {b['local_oid']}")
                 to_align.append(str(b["branch"]))
             elif b["status"] == "local_missing":
                 tx_lines.append(f"create refs/heads/{b['branch']} {b['remote_oid']}")
                 to_align.append(str(b["branch"]))
+            elif b["status"] == "already_aligned":
+                tx_lines.append(f"verify refs/heads/{b['branch']} {b['local_oid']}")
         tx_lines.extend(["prepare", "commit"])
         rc_tx, _, tx_err = _git_capture(target_root, "update-ref", "--stdin", input_text="\n".join(tx_lines) + "\n")
         if rc_tx != 0:

@@ -5116,7 +5116,7 @@ def main():
         print(json.dumps({"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}, ensure_ascii=False, indent=2))
         return
     if not args.no_fetch:
-        rc_f, _, f_err = git_run(cwd, "fetch", "--", args.remote)
+        rc_f, _, f_err = git_run(cwd, "fetch", "--prune", "--", args.remote)
         if rc_f != 0:
             print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
             return
@@ -5140,11 +5140,29 @@ def main():
     if not open_entries:
         print(json.dumps({"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}, ensure_ascii=False, indent=2))
         return
+    live_remote_oids = None
+    if not args.no_fetch:
+        live_refs = list(dict.fromkeys([f"refs/heads/{trunk_name}"] + [f"refs/heads/{str(br['name']).strip()}" for br in open_entries]))
+        rc_ls, ls_out, ls_err = git_run(cwd, "ls-remote", "--heads", "--", args.remote, *live_refs)
+        if rc_ls != 0:
+            print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": ls_err or f"git_ls_remote_rc_{rc_ls}"}, ensure_ascii=False, indent=2))
+            return
+        live_remote_oids = {}
+        for ln in ls_out.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2 and HEX40_RE.match(parts[0].strip()) and parts[1].startswith("refs/heads/"):
+                live_remote_oids[parts[1][len("refs/heads/"):]] = parts[0].strip()
     trunk_ref = f"refs/remotes/{args.remote}/{trunk_name}"
     t_state, t_oid = read_ref_oid(cwd, trunk_ref)
     if t_state == "error":
         print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}, ensure_ascii=False, indent=2))
         return
+    if live_remote_oids is not None:
+        if trunk_name not in live_remote_oids:
+            t_state, t_oid = "missing", ""
+        elif t_state != "ok" or t_oid != live_remote_oids[trunk_name]:
+            print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"stale_remote_tracking_ref:{trunk_ref}"}, ensure_ascii=False, indent=2))
+            return
     missing_trunk_reason = f"missing_remote_trunk:{trunk_ref}" if t_state == "missing" else ""
     br_reports, prev_oid = [], (t_oid if t_state == "ok" else "")
     for idx, br in enumerate(open_entries):
@@ -5152,10 +5170,17 @@ def main():
         if not valid_branch(cwd, bn):
             print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"invalid_branch:{bn}"}, ensure_ascii=False, indent=2))
             return
-        r_state, rem_oid = read_ref_oid(cwd, f"refs/remotes/{args.remote}/{bn}")
+        rem_ref = f"refs/remotes/{args.remote}/{bn}"
+        r_state, rem_oid = read_ref_oid(cwd, rem_ref)
         if r_state == "error":
             print(json.dumps({"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}, ensure_ascii=False, indent=2))
             return
+        if live_remote_oids is not None:
+            if bn not in live_remote_oids:
+                r_state, rem_oid = "missing", ""
+            elif r_state != "ok" or rem_oid != live_remote_oids[bn]:
+                print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"stale_remote_tracking_ref:{rem_ref}"}, ensure_ascii=False, indent=2))
+                return
         sync_reason = None
         if br.get("needsRebase") is not False:
             sync_reason = "needs_rebase"
@@ -5232,15 +5257,20 @@ def main():
             if st_out2:
                 print(json.dumps({"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}, ensure_ascii=False, indent=2))
                 return
-            tx = ["start"]
+            tx = ["start", f"verify {trunk_ref} {t_oid}"]
             to_align = []
             for b in br_reports:
+                rem_b_ref = f"refs/remotes/{args.remote}/{b['branch']}"
+                if rem_b_ref != trunk_ref:
+                    tx.append(f"verify {rem_b_ref} {b['remote_oid']}")
                 if b["status"] == "safe_align_non_ff":
                     tx.append(f"update refs/heads/{b['branch']} {b['remote_oid']} {b['local_oid']}")
                     to_align.append(str(b["branch"]))
                 elif b["status"] == "local_missing":
                     tx.append(f"create refs/heads/{b['branch']} {b['remote_oid']}")
                     to_align.append(str(b["branch"]))
+                elif b["status"] == "already_aligned":
+                    tx.append(f"verify refs/heads/{b['branch']} {b['local_oid']}")
             tx.extend(["prepare", "commit"])
             rc_tx, _, tx_err = git_run(cwd, "update-ref", "--stdin", input_text="\n".join(tx) + "\n")
             if rc_tx != 0:

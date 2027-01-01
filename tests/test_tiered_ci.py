@@ -721,6 +721,22 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\njobs:\n  j:\n    concurrency:\n      group: job-${{ github.sha }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-conc-per-run-bracket-wf.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github['run_id'] }}\n  cancel-in-progress: true\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: npm test\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-per-run-bracket-sha.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  j:\n    concurrency:\n      group: job-${{ github[\"sha\"] }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-per-run-bracket-nested.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github['event']['after'] }}\n  cancel-in-progress: true\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-bracket-cancel-false.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github['ref'] }}\n  cancel-in-progress: ${{ github['ref'] != 'refs/heads/main' }}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -930,6 +946,22 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("main_cancel_disabled", pr_job["findings"])
                 self.assertIn("self_hosted_contention_risk", pr_job["findings"])
 
+                # [R5-Q1] Bracket-indexed per-run groups (github['run_id'], github["sha"], github['event']['after']) & bracket cancel expr!
+                pr_bw = by_f[".github/workflows/ci-conc-per-run-bracket-wf.yml"]
+                self.assertIs(pr_bw["cancels_main_push"], False, f"[{bk}] bracket github['run_id'] must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_bw["findings"])
+                self.assertIn("self_hosted_contention_risk", pr_bw["findings"])
+                pr_bs = by_f[".github/workflows/ci-conc-per-run-bracket-sha.yml"]
+                self.assertIs(pr_bs["cancels_main_push"], False, f"[{bk}] bracket github[\"sha\"] must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_bs["findings"])
+                self.assertIn("self_hosted_contention_risk", pr_bs["findings"])
+                pr_bn = by_f[".github/workflows/ci-conc-per-run-bracket-nested.yml"]
+                self.assertIs(pr_bn["cancels_main_push"], False, f"[{bk}] nested bracket github['event']['after'] must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_bn["findings"])
+                pr_bc = by_f[".github/workflows/ci-conc-bracket-cancel-false.yml"]
+                self.assertIs(pr_bc["cancels_main_push"], False, f"[{bk}] bracket github['ref'] != 'refs/heads/main' must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", pr_bc["findings"])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -962,7 +994,7 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 31)
+                self.assertEqual(res["actionable_workflows_count"], 35)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -3002,6 +3034,177 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 qa_j = json.loads(r_qa.stdout)
                 self.assertEqual(qa_j["action"], "skip_sync_already_aligned", f"[R4-B1 aligned {lbl_q}] {qa_j}")
                 self.assertTrue(qa_j["safe_to_skip_sync"])
+
+    def test_r5_q2_q3_deleted_remote_branch_stale_ref_and_mixed_aligned_cas_verify(self) -> None:
+        lpr_sh = REPO_ROOT / "scripts" / "local-peer-review.sh"
+        yh_wf = REPO_ROOT / "scripts" / "yh-wf.py"
+        real_git = shutil.which("git")
+        self.assertTrue(real_git, "git binary required")
+
+        # [R5-Q2] Two-clone real remote branch deletion (standard clone + narrow-refspec clone) on BOTH Python & Bash!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fx = self._build_server_rebased_stack_fixture(td_p, run_server_merge=False)
+            bare = fx["bare"]
+            pre_l2 = str(fx["pre_l2_oid"])
+
+            # Create two independent local clones (one for Python CLI, one for Bash CLI) plus a narrow-refspec clone BEFORE remote deletion
+            c_py = td_p / "clone_py"
+            c_sh = td_p / "clone_sh"
+            c_narrow = td_p / "clone_narrow"
+            c_del = td_p / "clone_deleter"
+            for dst in (c_py, c_sh, c_narrow, c_del):
+                self._git(td_p, "clone", str(bare), str(dst))
+                self._git(dst, "checkout", "-b", "feat/l2", "origin/feat/l2")
+            # Narrow refspec clone: fetch only main so `git fetch --prune` alone cannot prune stale refs/remotes/origin/feat/l2!
+            self._git(c_narrow, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+
+            # Deleter genuinely deletes feat/l2 on the bare remote server!
+            self._git(c_del, "push", "origin", "--delete", "feat/l2")
+            self.assertEqual(self._git(bare, "for-each-ref", "refs/heads/feat/l2"), "")
+
+            sj_del = td_p / "stack_del.json"
+            sj_del.write_text(json.dumps({
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"number": 223, "state": "OPEN"}},
+                ],
+            }), encoding="utf-8")
+
+            # Standard clones: stale refs/remotes/origin/feat/l2 still exists locally prior to check -> MUST NOT return skip_sync_already_aligned!
+            for lbl, repo_d, base_cmd in (
+                ("yh-wf", c_py, [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", c_sh, ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                self.assertEqual(self._git(repo_d, "rev-parse", "refs/remotes/origin/feat/l2"), pre_l2)
+                # Without baseline -> abort_unverified_local (never skip_sync_already_aligned!)
+                r_nob = subprocess.run(
+                    base_cmd + ["--target", str(repo_d), "--trunk", "main", "--stack-json", str(sj_del)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_nob = json.loads(r_nob.stdout)
+                self.assertEqual(j_nob["action"], "abort_unverified_local", f"[R5-Q2 {lbl} no-base] {j_nob}")
+                self.assertFalse(j_nob["safe_to_skip_sync"])
+                # With matching baseline -> run_stack_sync with remote_branch_missing!
+                r_wb = subprocess.run(
+                    base_cmd + ["--target", str(repo_d), "--trunk", "main", "--stack-json", str(sj_del), "--pre-merge-oids", f"feat/l2={pre_l2}"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_wb = json.loads(r_wb.stdout)
+                self.assertEqual(j_wb["action"], "run_stack_sync", f"[R5-Q2 {lbl} with-base] {j_wb}")
+                self.assertFalse(j_wb["safe_to_skip_sync"])
+                self.assertEqual(j_wb["branches"][0]["reason"], "remote_branch_missing")
+
+            # Narrow-refspec clone: stale refs/remotes/origin/feat/l2 survives fetch --prune, YET live ls-remote MUST reject it on BOTH Python & Bash!
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                self.assertEqual(self._git(c_narrow, "rev-parse", "refs/remotes/origin/feat/l2"), pre_l2)
+                r_nr = subprocess.run(
+                    base_cmd + ["--target", str(c_narrow), "--trunk", "main", "--stack-json", str(sj_del), "--pre-merge-oids", f"feat/l2={pre_l2}"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_nr = json.loads(r_nr.stdout)
+                self.assertEqual(j_nr["action"], "run_stack_sync", f"[R5-Q2 narrow-del {lbl}] {j_nr}")
+                self.assertFalse(j_nr["safe_to_skip_sync"])
+                self.assertEqual(j_nr["branches"][0]["reason"], "remote_branch_missing")
+
+            # Narrow-refspec clone where remote branch advances to a NEW commit while local tracking ref stays stale at pre_l2 == local HEAD!
+            self._git(c_del, "checkout", "feat/l2")
+            (c_del / "remote_adv.txt").write_text("advanced\n", encoding="utf-8")
+            self._git(c_del, "add", "remote_adv.txt")
+            self._git(c_del, "commit", "-m", "remote advance on l2")
+            self._git(c_del, "push", "origin", "feat/l2")
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                r_st = subprocess.run(
+                    base_cmd + ["--target", str(c_narrow), "--trunk", "main", "--stack-json", str(sj_del), "--pre-merge-oids", f"feat/l2={pre_l2}"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_st = json.loads(r_st.stdout)
+                self.assertEqual(j_st["action"], "abort_fetch_failed", f"[R5-Q2 narrow-stale-oid {lbl}] {j_st}")
+                self.assertFalse(j_st["safe_to_skip_sync"])
+                self.assertIn("stale_remote_tracking_ref", str(j_st.get("reason", "")))
+
+        # [R5-Q3] Mixed-state concurrent race: feat/l2 already_aligned + feat/l3 safe_align_non_ff;
+        # concurrent edit to feat/l2 right before update-ref --stdin MUST abort_concurrent_update & leave feat/l3 untouched (Python & Bash)!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            fx = self._build_server_rebased_stack_fixture(td_p, with_layer3=True)
+            local = fx["local"]
+            pre_l3 = str(fx["pre_l3_oid"])
+            srv_l2 = str(fx["server_l2_oid"])
+            srv_l3 = str(fx["server_l3_oid"])
+            self._git(local, "fetch", "origin")
+            # Put local in mixed state: feat/l2 already aligned to srv_l2, feat/l3 still at pre_l3 (safe_align_non_ff)
+            self._git(local, "checkout", "--detach", srv_l2)
+            self._git(local, "update-ref", "refs/heads/feat/l2", srv_l2)
+            self._git(local, "checkout", "feat/l2")
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), srv_l2)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l3"), pre_l3)
+            self.assertNotEqual(pre_l3, srv_l3)
+
+            # Prepare a distinct commit object to inject onto refs/heads/feat/l2 right before update-ref --stdin
+            raced_l2 = self._git(local, "commit-tree", f"{srv_l2}^{{tree}}", "-p", srv_l2, "-m", "concurrent l2 commit")
+            self.assertNotEqual(raced_l2, srv_l2)
+
+            sj_mix = td_p / "stack_mix.json"
+            sj_mix.write_text(json.dumps(fx["stack_data"]), encoding="utf-8")
+
+            race_bin = td_p / "race-git-bin"
+            race_bin.mkdir()
+            race_git = race_bin / "git"
+            race_git.write_text(
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = \"update-ref\" ] && [ \"$2\" = \"--stdin\" ]; then\n"
+                f"  \"{real_git}\" update-ref refs/heads/feat/l2 \"{raced_l2}\"\n"
+                f"fi\n"
+                f"exec \"{real_git}\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            race_git.chmod(0o755)
+            race_env = {**os.environ, "PATH": f"{race_bin}:{os.environ.get('PATH', '')}"}
+
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                # Reset feat/l2 -> srv_l2 and feat/l3 -> pre_l3 before each race test
+                self._git(local, "update-ref", "refs/heads/feat/l2", srv_l2)
+                self._git(local, "update-ref", "refs/heads/feat/l3", pre_l3)
+                r_race = subprocess.run(
+                    base_cmd + ["--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(sj_mix), "--pre-merge-oids", f"feat/l3={pre_l3}", "--align-local"],
+                    cwd=str(REPO_ROOT), env=race_env, text=True, capture_output=True, check=True,
+                )
+                j_race = json.loads(r_race.stdout)
+                self.assertEqual(j_race["action"], "abort_concurrent_update", f"[R5-Q3 {lbl}] {j_race}")
+                self.assertFalse(j_race["safe_to_skip_sync"])
+                self.assertEqual(j_race["aligned_branches"], [])
+                # Concurrent edit on feat/l2 preserved AND pending feat/l3 update atomically aborted!
+                self.assertEqual(self._git(local, "rev-parse", "feat/l2"), raced_l2, f"[R5-Q3 {lbl}] feat/l2 raced commit lost!")
+                self.assertEqual(self._git(local, "rev-parse", "feat/l3"), pre_l3, f"[R5-Q3 {lbl}] feat/l3 was mutated despite feat/l2 race!")
+
+            # Happy mixed-state path (no concurrent edit): verify succeeds & aligns ONLY feat/l3 cleanly on BOTH Python & Bash!
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                self._git(local, "update-ref", "refs/heads/feat/l2", srv_l2)
+                self._git(local, "update-ref", "refs/heads/feat/l3", pre_l3)
+                r_ok = subprocess.run(
+                    base_cmd + ["--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(sj_mix), "--pre-merge-oids", f"feat/l3={pre_l3}", "--align-local"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_ok = json.loads(r_ok.stdout)
+                self.assertEqual(j_ok["action"], "align_local_skip_sync", f"[R5-Q3 happy {lbl}] {j_ok}")
+                self.assertTrue(j_ok["safe_to_skip_sync"])
+                self.assertEqual(j_ok["aligned_branches"], ["feat/l3"])
+                self.assertEqual(self._git(local, "rev-parse", "feat/l2"), srv_l2)
+                self.assertEqual(self._git(local, "rev-parse", "feat/l3"), srv_l3)
 
 
 def run_all() -> None:
