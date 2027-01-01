@@ -4952,8 +4952,11 @@ def strict_json_loads(raw_txt):
             obj[k] = v
         return obj
 
+    def reject_const(tok):
+        raise ValueError(f"malformed_stack_json:invalid_json_constant:{tok!r}")
+
     try:
-        return json.loads(raw_txt, object_pairs_hook=no_dup_pairs)
+        return json.loads(raw_txt, object_pairs_hook=no_dup_pairs, parse_constant=reject_const)
     except json.JSONDecodeError as exc:
         raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
 

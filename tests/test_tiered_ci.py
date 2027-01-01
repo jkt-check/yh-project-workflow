@@ -793,6 +793,18 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\njobs:\n  test:\n    runs-on:\n      group: custom-pool\n      labels: self-hosted\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-wrong-trunk-guard.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  test:\n    runs-on: self-hosted\n    if: github.base_ref == 'master' && !github.event.pull_request.draft\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-cancel-not-master-on-main.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref_name != 'master' }}\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-smuggled-step.yml").write_text(
+                real_verify_txt.replace("      - name: Resolve Verification Tier\n", "      - name: Smuggled Test\n        run: npm test\n      - name: Resolve Verification Tier\n", 1),
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -1072,6 +1084,18 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                     self.assertTrue(roe["uses_self_hosted_runner"], f"[{bk}] {ro_wf} missed self-hosted runner in runs-on.labels!")
                     self.assertIn("self_hosted_contention_risk", roe["findings"])
 
+                # [R8-Q1/Q2] Wrong-trunk guard (master on main repo) fails; cancel != 'master' on main passes; smuggled step in tier resolver fails!
+                wtg = by_f[".github/workflows/ci-wrong-trunk-guard.yml"]
+                self.assertFalse(wtg["has_bottom_stack_guard"], f"[{bk}] master guard on main repo must fail!")
+                self.assertIn("missing_bottom_stack_guard", wtg["findings"])
+                self.assertIn("self_hosted_contention_risk", wtg["findings"])
+                cnm = by_f[".github/workflows/ci-cancel-not-master-on-main.yml"]
+                self.assertIs(cnm["cancels_main_push"], True, f"[{bk}] ref_name != 'master' cancels main push!")
+                self.assertEqual(cnm["findings"], [])
+                smug = by_f[".github/workflows/ci-tiered-smuggled-step.yml"]
+                self.assertFalse(smug["has_bottom_stack_guard"], f"[{bk}] tier resolver with smuggled run step must fail!")
+                self.assertIn("missing_bottom_stack_guard", smug["findings"])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -1103,8 +1127,8 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertFalse(stat_ov["has_bottom_stack_guard"], f"[{bk}] downstream with status check override (success() || true) must fail!")
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
-                self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 44)
+                self.assertEqual(res["unfiltered_pr_ci_count"], 9)
+                self.assertEqual(res["actionable_workflows_count"], 46)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -1116,6 +1140,35 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertNotIn("main_cancel_disabled", real_v["findings"])
             if len(backends) == 2:
                 self.assertEqual(results_by_backend["pyyaml"], results_by_backend["ruby"])
+
+            # [R8-Q1/Q2] Symmetric master-trunk git repo check: master guard passes, main guard fails, ref_name != 'master' fails, ref_name != 'main' passes!
+            m_repo = root / "master-repo"
+            m_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "master"], cwd=str(m_repo), check=True, capture_output=True)
+            mwf = m_repo / ".github" / "workflows"
+            mwf.mkdir(parents=True)
+            (mwf / "guard-master.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  t:\n    if: github.base_ref == 'master' && !github.event.pull_request.draft\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (mwf / "guard-main.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  t:\n    if: github.base_ref == 'main' && !github.event.pull_request.draft\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (mwf / "cancel-not-master.yml").write_text(
+                "on:\n  push:\n    branches: [master]\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref_name != 'master' }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (mwf / "cancel-not-main.yml").write_text(
+                "on:\n  push:\n    branches: [master]\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref_name != 'main' }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            for bk in backends:
+                m_by = {x["file"]: x for x in YH.audit_legacy_ci_workflows(m_repo, force_backend=bk)["workflows"]}
+                self.assertTrue(m_by[".github/workflows/guard-master.yml"]["has_bottom_stack_guard"], f"[{bk}] master guard on master repo")
+                self.assertFalse(m_by[".github/workflows/guard-main.yml"]["has_bottom_stack_guard"], f"[{bk}] main guard on master repo")
+                self.assertIs(m_by[".github/workflows/cancel-not-master.yml"]["cancels_main_push"], False, f"[{bk}] != master on master repo")
+                self.assertIs(m_by[".github/workflows/cancel-not-main.yml"]["cancels_main_push"], True, f"[{bk}] != main on master repo")
 
             # detect_contract_path_candidates positive, negative & symlink safety
             (root / "crates" / "gateway-protocol").mkdir(parents=True)
@@ -3454,6 +3507,33 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 j_uok = json.loads(r_uok.stdout)
                 self.assertEqual(j_uok["action"], "stack_complete_prune", f"[R6-B2 valid {lbl}] {j_uok}")
                 self.assertTrue(j_uok["safe_to_skip_sync"])
+
+            # [R8-Q3] Non-standard JSON constants (NaN, Infinity, -Infinity) MUST fail closed (abort_invalid_stack on eval, exit 1 on snapshot) across ALL 3 entrypoints!
+            for cname, ctok in (("nan", "NaN"), ("inf", "Infinity"), ("ninf", "-Infinity")):
+                c_file = td_p / f"const_{cname}.json"
+                c_file.write_text(
+                    f'{{"trunk":"main","branches":[{{"name":"feat/a","isMerged":true,"pr":{{"state":"MERGED","number":{ctok}}}}}]}}\n',
+                    encoding="utf-8",
+                )
+                for lbl, base_cmd in (
+                    ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                    ("bundled", [sys.executable, str(bun_wf), "post-merge-sync-check"]),
+                    ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+                ):
+                    r_ce = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(c_file)],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                    )
+                    j_ce = json.loads(r_ce.stdout)
+                    self.assertEqual(j_ce["action"], "abort_invalid_stack", f"[R8-Q3 eval {lbl}/{cname}] {j_ce}")
+                    self.assertFalse(j_ce["safe_to_skip_sync"])
+                    cs_out = td_p / f"const_snap_{lbl}_{cname}.json"
+                    r_cs = subprocess.run(
+                        base_cmd + ["--target", str(local), "--stack-json", str(c_file), "--snapshot-baseline", str(cs_out)],
+                        cwd=str(REPO_ROOT), text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_cs.returncode, 1, f"[R8-Q3 snap {lbl}/{cname}] expected rc=1")
+                    self.assertFalse(cs_out.exists(), f"[R8-Q3 snap {lbl}/{cname}] must not create baseline file!")
 
 
 def run_all() -> None:

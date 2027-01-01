@@ -5803,15 +5803,22 @@ _CANCEL_MAIN_TRUE_EXPRS = frozenset({
     "github.event_name != 'push' || github.ref_type != 'tag'",
     "github.ref_type != 'tag' || github.event_name != 'push'",
 })
-_CANCEL_MAIN_FALSE_ATOMS = frozenset({
-    "false",
-    "github.ref != 'refs/heads/main'",
-    "github.ref != 'refs/heads/master'",
-    "github.ref_name != 'main'",
-    "github.ref_name != 'master'",
-    "github.event_name != 'push'",
-    "github.event_name == 'pull_request'",
-})
+
+
+def _cancel_atom_for_trunk(atom: str, eff_trunk: str) -> Optional[bool]:
+    if atom in _CANCEL_MAIN_TRUE_EXPRS:
+        return True
+    if atom in ("false", "github.event_name != 'push'", "github.event_name == 'pull_request'"):
+        return False
+    m_ref = re.fullmatch(r"github\.ref ([!=]=) 'refs/heads/([^']+)'", atom)
+    if m_ref:
+        eq = m_ref.group(2) == eff_trunk
+        return eq if m_ref.group(1) == "==" else (not eq)
+    m_rn = re.fullmatch(r"github\.ref_name ([!=]=) '([^']+)'", atom)
+    if m_rn:
+        eq = m_rn.group(2) == eff_trunk
+        return eq if m_rn.group(1) == "==" else (not eq)
+    return None
 
 
 def _strip_outer_parens(expr: str) -> str:
@@ -5925,7 +5932,7 @@ def _is_stable_main_concurrency_group(raw_group: object, job_obj: object = None)
         pos = end + 2
 
 
-def _eval_cancel_in_progress_expr(conc_obj: object, job_obj: object = None) -> Tuple[bool, Optional[bool]]:
+def _eval_cancel_in_progress_expr(conc_obj: object, job_obj: object = None, trunk_name: str = "") -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
         return False, False
     if not _is_stable_main_concurrency_group(conc_obj.get("group"), job_obj=job_obj):
@@ -5946,14 +5953,16 @@ def _eval_cancel_in_progress_expr(conc_obj: object, job_obj: object = None) -> T
     norm = _strip_outer_parens(_normalize_gh_expr_access(m_expr.group(1).replace('"', "'")))
     norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
-    if norm in _CANCEL_MAIN_TRUE_EXPRS:
-        return True, True
-    if norm in _CANCEL_MAIN_FALSE_ATOMS:
-        return True, False
+    eff_trunk = (trunk_name or "main").lower()
+    v0 = _cancel_atom_for_trunk(norm, eff_trunk)
+    if v0 is not None:
+        return True, v0
     if " || " not in norm:
-        conjuncts = [_strip_outer_parens(p) for p in norm.split(" && ")]
-        if any(c in _CANCEL_MAIN_FALSE_ATOMS for c in conjuncts):
+        vals = [_cancel_atom_for_trunk(_strip_outer_parens(p), eff_trunk) for p in norm.split(" && ")]
+        if any(v is False for v in vals):
             return True, False
+        if vals and all(v is True for v in vals):
+            return True, True
     return True, None
 
 
@@ -6062,23 +6071,27 @@ def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
 
 
 _GUARD_NON_PR_ATOMS = frozenset({"github.event_name != 'pull_request'"})
-_GUARD_BASE_ATOMS = frozenset({
+_GUARD_DYNAMIC_BASE_ATOMS = frozenset({
     "github.base_ref == github.event.repository.default_branch",
-    "github.base_ref == 'main'",
-    "github.base_ref == 'master'",
     "github.event.pull_request.base.ref == github.event.repository.default_branch",
-    "github.event.pull_request.base.ref == 'main'",
-    "github.event.pull_request.base.ref == 'master'",
 })
 _GUARD_NON_DRAFT_ATOMS = frozenset({
     "!github.event.pull_request.draft",
     "github.event.pull_request.draft == false",
     "github.event.pull_request.draft != true",
 })
-_GUARD_PR_BOTTOM_CONJUNCTIONS = frozenset(
-    {f"{b} && {d}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
-    | {f"{d} && {b}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
-)
+
+
+def _guard_pr_bottom_conjunctions(trunk_name: str = "") -> Set[str]:
+    eff_trunk = (trunk_name or "main").lower()
+    base_atoms = set(_GUARD_DYNAMIC_BASE_ATOMS) | {
+        f"github.base_ref == '{eff_trunk}'",
+        f"github.event.pull_request.base.ref == '{eff_trunk}'",
+    }
+    return (
+        {f"{b} && {d}" for b in base_atoms for d in _GUARD_NON_DRAFT_ATOMS}
+        | {f"{d} && {b}" for b in base_atoms for d in _GUARD_NON_DRAFT_ATOMS}
+    )
 
 
 def _split_top_level_op(expr: str, op: str) -> List[str]:
@@ -6140,7 +6153,7 @@ def _is_canonical_tier_gate_if(raw_if: str, j_needs: List[str], tier_job_ids: Se
     return True
 
 
-def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
+def _is_canonical_bottom_stack_guard_if(raw_if: str, trunk_name: str = "") -> bool:
     s = re.sub(r"\s+", " ", raw_if.strip().lower())
     if not s:
         return False
@@ -6151,13 +6164,14 @@ def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
     norm = re.sub(r"!\s+(?=github\.)", "!", norm)
     norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
     norm = _strip_outer_parens(re.sub(r"\s+", " ", norm).strip())
-    if norm in _GUARD_PR_BOTTOM_CONJUNCTIONS:
+    pr_conj = _guard_pr_bottom_conjunctions(trunk_name)
+    if norm in pr_conj:
         return True
     branches = [_strip_outer_parens(p) for p in _split_top_level_or(norm)]
     if len(branches) == 2:
         a, b = branches[0], branches[1]
-        return (a in _GUARD_NON_PR_ATOMS and b in _GUARD_PR_BOTTOM_CONJUNCTIONS) or (
-            b in _GUARD_NON_PR_ATOMS and a in _GUARD_PR_BOTTOM_CONJUNCTIONS
+        return (a in _GUARD_NON_PR_ATOMS and b in pr_conj) or (
+            b in _GUARD_NON_PR_ATOMS and a in pr_conj
         )
     return False
 
@@ -6231,10 +6245,22 @@ def _is_valid_tier_resolver_job(jv: Dict[str, object]) -> bool:
     if not isinstance(run_s, str):
         return False
     run_norm = run_s.replace("\r\n", "\n").strip()
-    return hashlib.sha256(run_norm.encode("utf-8")).hexdigest() in _CANONICAL_TIER_RESOLVER_RUN_SHA256S
+    if hashlib.sha256(run_norm.encode("utf-8")).hexdigest() not in _CANONICAL_TIER_RESOLVER_RUN_SHA256S:
+        return False
+    for other in steps:
+        if not isinstance(other, dict):
+            return False
+        if other is st:
+            continue
+        if other.get("run") is not None:
+            return False
+        uses_s = str(other.get("uses") or "").strip()
+        if not uses_s.startswith("actions/checkout@"):
+            return False
+    return True
 
 
-def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
+def _workflow_has_bottom_stack_guard(doc: Dict[str, object], trunk_name: str = "") -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         return False
@@ -6256,7 +6282,7 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
         jv = norm_jobs[jid]
         j_if = str(jv.get("if") or "")
         j_needs = _normalize_job_needs(jv.get("needs"))
-        if _is_canonical_bottom_stack_guard_if(j_if):
+        if _is_canonical_bottom_stack_guard_if(j_if, trunk_name=trunk_name):
             guarded_ids.add(jid)
         elif tier_job_ids and _is_canonical_tier_gate_if(j_if, j_needs, tier_job_ids):
             guarded_ids.add(jid)
@@ -6347,7 +6373,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
             trig_meta = bool(trig_pr and any(t in ("edited", "labeled", "unlabeled") for t in pr_types))
             jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
             has_top_conc = "concurrency" in doc and doc.get("concurrency") is not None
-            top_eval = _eval_cancel_in_progress_expr(doc.get("concurrency")) if has_top_conc else None
+            top_eval = _eval_cancel_in_progress_expr(doc.get("concurrency"), trunk_name=repo_trunk) if has_top_conc else None
             job_vals = list(jobs.values())
             if job_vals:
                 j_evals = []
@@ -6357,7 +6383,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                     if not isinstance(jv, dict):
                         j_evals.append((False, False))
                     elif "concurrency" in jv and jv.get("concurrency") is not None:
-                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency"), job_obj=jv))
+                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency"), job_obj=jv, trunk_name=repo_trunk))
                     elif top_eval is not None:
                         j_evals.append(top_eval)
                     else:
@@ -6369,7 +6395,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
             else:
                 has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
-            has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc) if trig_pr else None
+            has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc, trunk_name=repo_trunk) if trig_pr else None
             uses_self_hosted = any(_job_uses_self_hosted(jv) for jv in jobs.values() if isinstance(jv, dict))
             overlaps_verify = bool(trig_pr and verify_families and bool(verify_families & _workflow_extract_tool_families(doc)))
             findings = [f for cond, f in (
@@ -6450,8 +6476,11 @@ def _strict_json_loads(raw_txt: str) -> object:
             obj[k] = v
         return obj
 
+    def _reject_const(tok: str) -> object:
+        raise ValueError(f"malformed_stack_json:invalid_json_constant:{tok!r}")
+
     try:
-        return json.loads(raw_txt, object_pairs_hook=_no_dup_pairs)
+        return json.loads(raw_txt, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
     except json.JSONDecodeError as exc:
         raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
 
