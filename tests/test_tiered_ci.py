@@ -2643,6 +2643,7 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"state": "MERGED"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": True, "pr": {"state": "MERGED"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": False, "pr": {"state": "CLOSED"}}]},
+                {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": True, "needsRebase": False, "pr": {"state": "QUEUED"}}]},
                 {"trunk": "main", "branches": [{"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"state": "DRAFT"}}]},
             ]
             for idx, bad_sd in enumerate(malformed_payloads):
@@ -2956,6 +2957,51 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 self.assertEqual(mr_j["action"], "abort_unverified_local", f"[R4-Q1 {lbl_mr}] {mr_j}")
                 self.assertFalse(mr_j["safe_to_skip_sync"])
                 self.assertEqual(self._git(local, "rev-parse", "feat/l3"), unpushed_l3)
+
+            # [R4-B1] Valid gh-stack v0.3.0 QUEUED PR state: snapshot, aligned eval, and unverified-local abort across Python & Bash!
+            self._git(local, "fetch", "origin")
+            srv_l2 = str(fx["server_l2_oid"])
+            sd_queued_l2 = {
+                "trunk": "main",
+                "branches": [
+                    {"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"number": 222, "state": "MERGED"}},
+                    {"name": "feat/l2", "isMerged": False, "needsRebase": False, "pr": {"number": 223, "state": "QUEUED"}},
+                ],
+            }
+            q_sj = td_p / "queued_l2.json"
+            q_sj.write_text(json.dumps(sd_queued_l2), encoding="utf-8")
+            # Local feat/l2 currently at pre_l2 != srv_l2 (unverified without baseline -> abort_unverified_local!)
+            self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2)
+            for lbl_q, base_cmd in (
+                ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                r_qs = subprocess.run(
+                    base_cmd + ["--target", str(local), "--stack-json", str(q_sj), "--snapshot-baseline", str(td_p / f"qsnap_{lbl_q}.json")],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(json.loads(r_qs.stdout)["branches"]["feat/l2"], srv_l2, f"[R4-B1 snap {lbl_q}]")
+                r_qu = subprocess.run(
+                    base_cmd + ["--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(q_sj), "--align-local"],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                qu_j = json.loads(r_qu.stdout)
+                self.assertEqual(qu_j["action"], "abort_unverified_local", f"[R4-B1 unverified {lbl_q}] {qu_j}")
+                self.assertFalse(qu_j["safe_to_skip_sync"])
+                self.assertEqual(self._git(local, "rev-parse", "feat/l2"), pre_l2)
+            # Align local feat/l2 to srv_l2 and confirm QUEUED evaluates as skip_sync_already_aligned
+            self._git(local, "update-ref", "refs/heads/feat/l2", srv_l2)
+            for lbl_q, base_cmd in (
+                ("yh-wf", [sys.executable, str(REPO_ROOT / "scripts" / "yh-wf.py"), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                r_qa = subprocess.run(
+                    base_cmd + ["--target", str(local), "--trunk", "main", "--no-fetch", "--stack-json", str(q_sj)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                qa_j = json.loads(r_qa.stdout)
+                self.assertEqual(qa_j["action"], "skip_sync_already_aligned", f"[R4-B1 aligned {lbl_q}] {qa_j}")
+                self.assertTrue(qa_j["safe_to_skip_sync"])
 
 
 def run_all() -> None:

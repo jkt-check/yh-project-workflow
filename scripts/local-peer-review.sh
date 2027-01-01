@@ -4760,10 +4760,10 @@ def load_open_entries(cwd, stack_json_path):
                 if not isinstance(raw_state, str) or not raw_state.strip():
                     raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
                 state_up = raw_state.strip().upper()
-                if state_up not in ("OPEN", "MERGED", "CLOSED"):
+                if state_up not in ("OPEN", "QUEUED", "MERGED", "CLOSED"):
                     raise ValueError(f"malformed_stack_entry:{idx}:unknown_pr_state:{state_up}")
         is_merged = br.get("isMerged", False)
-        if is_merged is True and state_up in ("OPEN", "CLOSED"):
+        if is_merged is True and state_up in ("OPEN", "QUEUED", "CLOSED"):
             raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_{state_up.lower()}_pr")
         if "isMerged" in br and br["isMerged"] is False and state_up == "MERGED":
             raise ValueError(f"malformed_stack_entry:{idx}:contradictory_unmerged_merged_pr")
