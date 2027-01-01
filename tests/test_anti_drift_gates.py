@@ -288,6 +288,43 @@ class TestAntiDriftGovernanceGates(unittest.TestCase):
             self.assertIn("UNREVIEWED_AB_MARKER", reg_prompt, "Parent MERGE_BASE regression skipped unreviewed A..B commits!")
             self.assertIn("COMMIT_D_MARKER", reg_prompt)
 
+            # [B1] Lockfile-only fast path without approved plan MUST persist state.env & CARRY_DEC_CKSUM so a subsequent code commit stays incremental & retains verified human-decisions.md!
+            self._git(repo, env, "checkout", "-b", "feat/lockfile-carry", "origin/main")
+            lf_state_dir = repo / ".wt-meta" / "peer-review" / "feat-lockfile-carry"
+            (repo / "base_code.py").write_text("LOCK_BASE_ALPHA = 1\n", encoding="utf-8")
+            self._git(repo, env, "add", "base_code.py")
+            self._git(repo, env, "commit", "-m", "feat: base code")
+            r_lf1 = subprocess.run(["/bin/bash", str(lpr), "r1", "origin/main"], cwd=str(repo), env=env, text=True, capture_output=True)
+            self.assertEqual(r_lf1.returncode, 0, f"lockfile-carry base r1 failed: {r_lf1.stdout}\n{r_lf1.stderr}")
+            lf_hdec = lf_state_dir / "human-decisions.md"
+            lf_hdec.write_text("- [Round 2 -> 3 人类拍板裁决] Preserve across lockfile-only commit.\n", encoding="utf-8")
+            lf_ck = hashlib.sha256(lf_hdec.read_bytes()).hexdigest()
+            lf_st = lf_state_dir / "state.env"
+            lf_st.write_text(
+                lf_st.read_text("utf-8").replace("APPROVED_DECISION_CKSUM=''", f"APPROVED_DECISION_CKSUM='{lf_ck}'"),
+                encoding="utf-8",
+            )
+            (repo / "package-lock.json").write_text('{"name":"demo","lockfileVersion":3}\n', encoding="utf-8")
+            self._git(repo, env, "add", "package-lock.json")
+            self._git(repo, env, "commit", "-m", "chore: lockfile only")
+            sha_lock = self._git(repo, env, "rev-parse", "HEAD")
+            r_lf2 = subprocess.run(["/bin/bash", str(lpr), "r1"], cwd=str(repo), env=env, text=True, capture_output=True)
+            self.assertEqual(r_lf2.returncode, 0, f"lockfile-only r1 failed: {r_lf2.stdout}\n{r_lf2.stderr}")
+            self.assertTrue(lf_st.is_file(), "Lockfile-only fast path failed to persist state.env!")
+            self.assertIn(f"APPROVED_DECISION_CKSUM={lf_ck}", lf_st.read_text("utf-8").replace("'", ""))
+            self.assertTrue(lf_hdec.is_file(), "Lockfile-only fast path deleted verified human-decisions.md!")
+            (repo / "after_lock.py").write_text("AFTER_LOCK_BETA = 2\n", encoding="utf-8")
+            self._git(repo, env, "add", "after_lock.py")
+            self._git(repo, env, "commit", "-m", "feat: code after lockfile")
+            r_lf3 = subprocess.run(["/bin/bash", str(lpr), "r1"], cwd=str(repo), env=env, text=True, capture_output=True)
+            self.assertEqual(r_lf3.returncode, 0, f"post-lockfile incremental r1 failed: {r_lf3.stdout}\n{r_lf3.stderr}")
+            lf3_prompt = prompt_f.read_text("utf-8")
+            self.assertIn("AFTER_LOCK_BETA", lf3_prompt)
+            self.assertNotIn("LOCK_BASE_ALPHA", lf3_prompt, "Post-lockfile r1 fell back to full diff instead of incremental!")
+            self.assertIn(sha_lock[:7], lf3_prompt)
+            self.assertTrue(lf_hdec.is_file())
+            self.assertIn("Preserve across lockfile-only commit.", lf3_prompt)
+
     def test_release_judge_anti_drift_bridge_sealed_round_minor_ledger_and_continue_sealed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="t-rpf-anti-drift-") as td:
             td_p = pathlib.Path(td)
@@ -445,28 +482,34 @@ class TestAntiDriftGovernanceGates(unittest.TestCase):
             self.assertEqual(r_j3_halt.returncode, 42)
 
             # Negative tamper guard on BOTH continue-sealed AND judge!
+            # Assert exact rc=1 (NOT halt rc=42!) + explicit tamper rejection reason so reverting tamper guard MUST fail!
             orig_hdec = hdec_p.read_text("utf-8")
             hdec_p.write_text(orig_hdec + "- [TAMPERED] forged decision\n", encoding="utf-8")
             r_cs_tamper = subprocess.run(
                 ["/bin/bash", str(rpf), "continue-sealed", "v1.0.1", "--human-approved", "--decision", "valid text"],
                 cwd=str(repo), env=env, text=True, capture_output=True,
             )
-            self.assertNotEqual(r_cs_tamper.returncode, 0, "continue-sealed did not reject tampered human-decisions.md!")
+            self.assertEqual(r_cs_tamper.returncode, 1, f"continue-sealed tamper expected rc=1, got {r_cs_tamper.returncode}: {r_cs_tamper.stderr}")
+            self.assertIn("私改", r_cs_tamper.stderr)
             r_j_tamper = subprocess.run(["/bin/bash", str(rpf), "judge", "v1.0.1"], cwd=str(repo), env=env, text=True, capture_output=True)
-            self.assertNotEqual(r_j_tamper.returncode, 0, "judge did not reject tampered human-decisions.md!")
+            self.assertEqual(r_j_tamper.returncode, 1, f"judge tamper expected rc=1 (not halt 42), got {r_j_tamper.returncode}: {r_j_tamper.stderr}")
+            self.assertIn("私改", r_j_tamper.stderr)
 
             # Negative symlink guard on BOTH continue-sealed AND judge!
+            # Use BYTE-IDENTICAL orig_hdec as symlink target so SHA-256 matches and ONLY symlink rejection can trigger (rc=1 + '符号链接')!
             hdec_p.unlink()
             ext_dec = td_p / "ext-decision.md"
-            ext_dec.write_text("- external\n", encoding="utf-8")
+            ext_dec.write_text(orig_hdec, encoding="utf-8")
             hdec_p.symlink_to(ext_dec)
             r_cs_sym = subprocess.run(
                 ["/bin/bash", str(rpf), "continue-sealed", "v1.0.1", "--human-approved", "--decision", "valid text"],
                 cwd=str(repo), env=env, text=True, capture_output=True,
             )
-            self.assertNotEqual(r_cs_sym.returncode, 0, "continue-sealed did not reject symlinked human-decisions.md!")
+            self.assertEqual(r_cs_sym.returncode, 1, f"continue-sealed symlink expected rc=1, got {r_cs_sym.returncode}: {r_cs_sym.stderr}")
+            self.assertIn("符号链接", r_cs_sym.stderr)
             r_j_sym = subprocess.run(["/bin/bash", str(rpf), "judge", "v1.0.1"], cwd=str(repo), env=env, text=True, capture_output=True)
-            self.assertNotEqual(r_j_sym.returncode, 0, "judge did not reject symlinked human-decisions.md!")
+            self.assertEqual(r_j_sym.returncode, 1, f"judge symlink expected rc=1 (not halt 42), got {r_j_sym.returncode}: {r_j_sym.stderr}")
+            self.assertIn("符号链接", r_j_sym.stderr)
             hdec_p.unlink()
             hdec_p.write_text(orig_hdec, encoding="utf-8")
 

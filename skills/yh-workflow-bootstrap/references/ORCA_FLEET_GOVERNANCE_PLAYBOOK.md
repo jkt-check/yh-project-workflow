@@ -4080,6 +4080,28 @@ EOF
           git -c core.quotepath=false diff --stat "${DIFF_BASE_SHA}..HEAD"
         } > "$DIFF_FILE"
       else
+        {
+          printf 'PARENT_REF=%q\n' "$PARENT_REF"
+          printf 'MERGE_BASE=%q\n' "$MERGE_BASE"
+          printf 'REVIEW_MODE=%q\n' "$REVIEW_MODE"
+          printf 'PRE_FIX_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'LAST_REVIEWED_SHA=%q\n' "$PRE_FIX_SHA"
+          printf 'LAST_VERDICT_FILE=%q\n' ""
+          printf 'CONSUMED_REBUTTAL_CKSUM=%q\n' ""
+          printf 'APPROVED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+          printf 'CONSUMED_DECISION_CKSUM=%q\n' "$CARRY_DEC_CKSUM"
+          printf 'R1_BLOCKER_COUNT=0\n'
+          printf 'ROUND_COUNT=1\n'
+          printf 'MAX_ROUNDS=2\n'
+          printf 'HALTED_42=0\n'
+          printf 'NEXT_CMD=%q\n' "done"
+          printf 'SAVED_ALLOW_GOV=%q\n' "${ALLOW_GOVERNANCE_EDIT:-0}"
+          printf 'PLAN_BOUND_REV=%q\n' "0"
+          printf 'PLAN_BOUND_SHA=%q\n' ""
+          printf 'PLAN_SPEC_EXEMPT=%q\n' "0"
+          printf 'PLAN_BOUND_SPEC_B64=%q\n' ""
+          printf 'R1_VERDICT=%q\n' "APPROVED"
+        } > "${STATE_DIR}/state.env"
         echo "$PRE_FIX_SHA" > "${STATE_DIR}/APPROVED"
         echo "[Info] 当前提交相对于 ${PARENT_REF} 仅包含锁文件变更且无待对账计划，已自动签发绑定当前 HEAD 的通行证 (${PRE_FIX_SHA:0:7})。"
         exit 0
