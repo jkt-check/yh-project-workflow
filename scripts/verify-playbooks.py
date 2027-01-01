@@ -474,7 +474,7 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
         check(re.search(bad_pat, txt) is None, f"{name}: template residue matched {bad_pat}")
 
     py_blocks = [textwrap.dedent(m.group(1)) for m in re.finditer(r"python3 - [^\n]*<<'PY'\n(.*?)\n[ \t]*PY\b", txt, re.S)]
-    check(len(py_blocks) == 21, f"{name}: expected 21 embedded Python heredocs, got {len(py_blocks)}")
+    check(len(py_blocks) == 23, f"{name}: expected 23 embedded Python heredocs, got {len(py_blocks)}")
     for idx, pb in enumerate(py_blocks, 1):
         verify_python_ast_and_scopes(pb, f"{name}#py{idx}")
 
@@ -551,9 +551,14 @@ def verify_single_playbook(path: pathlib.Path, expected_ver: str) -> list:
                 "PLAN_BOUND_REV",
                 "PLAN_BOUND_SHA",
                 "已批复计划与需求指北针快照",
+                "INCREMENTAL_FROM_APPROVED",
+                "qa_minor_ledger_run",
+                "qa_check_peer_review_status",
+                "CODE_REVIEW_STATUS=",
+                "QA_APPROVED_DECISION_CKSUM",
             )
         ),
-        f"{name}: playbook missing human decision propagation, non-security P1 floor, or North Star Plan-to-Diff rules",
+        f"{name}: playbook missing human decision propagation, non-security P1 floor, anti-drift release judge, or North Star Plan-to-Diff rules",
     )
 
     ss = extract_fenced_after(txt, r"#### 3\.2 [^\n]+`/ship-stack`", "~~~~")
@@ -2949,13 +2954,24 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         env=make_env(),
     )
     check(r_hd_late.returncode != 0, f"[HD] --decision on already APPROVED branch should fail: rc={r_hd_late.returncode}")
-    # Fresh r1 after a new commit must clear stale human-decisions.md
+    # Post-APPROVED incremental r1 on a new commit preserves & injects verified human-decisions.md;
+    # full-diff fallback (e.g. git commit --amend breaking OLD_APPROVED_SHA ancestry) MUST clear human-decisions.md!
     (rev_repo / "app.py").write_text("def dec_fn():\n    return 4\n", encoding="utf-8")
     subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-fresh-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "-m", "dec-inc-r1"], cwd=str(rev_repo), check=True, capture_output=True)
+    msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
+    r_hd_inc = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
+    inc_r1_prompt = (hd_state_d / "r1-prompt.txt").read_text("utf-8") if (hd_state_d / "r1-prompt.txt").is_file() else ""
+    check(
+        r_hd_inc.returncode == 0 and hd_file.is_file() and ruling_1 in inc_r1_prompt,
+        f"[HD] post-APPROVED incremental r1 did not preserve/inject verified human-decisions.md: rc={r_hd_inc.returncode} err={r_hd_inc.stderr}",
+    )
+    (rev_repo / "app.py").write_text("def dec_fn():\n    return 5\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(rev_repo), check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e.co", "commit", "--amend", "-m", "dec-amended-full-r1"], cwd=str(rev_repo), check=True, capture_output=True)
     msl_out.write_text("BLOCKER_COUNT: 0\nVERDICT: APPROVED\n", encoding="utf-8")
     r_hd_fresh = subprocess.run(["/bin/bash", str(lpr), "r1", "main"], cwd=str(rev_repo), text=True, capture_output=True, env=msl_env)
-    check(r_hd_fresh.returncode == 0 and not hd_file.exists(), f"[HD] fresh r1 did not clear stale human-decisions.md: rc={r_hd_fresh.returncode}")
+    check(r_hd_fresh.returncode == 0 and not hd_file.exists(), f"[HD] full-fallback r1 after amend did not clear stale human-decisions.md: rc={r_hd_fresh.returncode}")
 
     # [B2] Code: R2 auto-unlocked R3 must reject unregistered human-decisions.md (no same-HEAD bypass, no injection)
     subprocess.run(["git", "checkout", "-b", "feat/hd-b2-unreg", "main"], cwd=str(rev_repo), check=True, capture_output=True)
@@ -8398,6 +8414,9 @@ def main() -> None:
     r_tci = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / "test_tiered_ci.py")], cwd=str(REPO_ROOT), text=True, capture_output=True)
     check(r_tci.returncode == 0, f"Wave-1 Tiered CI golden tests failed:\n{r_tci.stdout}\n{r_tci.stderr}")
     print("[OK] Tiered CI contract & golden tests passed (tests/test_tiered_ci.py)")
+    r_adg = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / "test_anti_drift_gates.py")], cwd=str(REPO_ROOT), text=True, capture_output=True)
+    check(r_adg.returncode == 0, f"Anti-drift governance gate tests failed:\n{r_adg.stdout}\n{r_adg.stderr}")
+    print("[OK] Anti-drift governance gate E2E tests passed (tests/test_anti_drift_gates.py)")
     if args.fast:
         print(f"ALL {CHECKS} FAST PLAYBOOK, PRIVACY, SKILL & PLUGIN CHECKS PASSED!")
         return

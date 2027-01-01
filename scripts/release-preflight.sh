@@ -1899,6 +1899,254 @@ qa_approved_is_fresh() {
   return 0
 }
 
+qa_file_sha256() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+with open(sys.argv[1], "rb") as fh:
+    print(hashlib.sha256(fh.read()).hexdigest())
+PY
+}
+
+qa_decision_cksum() {
+  local qa_dir="$1"
+  local dfile="${qa_dir}/human-decisions.md"
+  if [[ -e "$dfile" || -L "$dfile" ]]; then
+    ensure_safe_state_path "$dfile"
+  fi
+  if [[ -f "$dfile" ]] && [[ -s "$dfile" ]]; then
+    qa_file_sha256 "$dfile"
+  else
+    echo ""
+  fi
+}
+
+qa_reset_state_vars() {
+  QA_ROUND=0
+  QA_MAX_ROUNDS=3
+  QA_HALTED_42=0
+  PRE_EV_ROUND=0
+  PRE_EV_VERDICT=""
+  PRE_EV_SHA=""
+  LAST_VERDICT=""
+  LAST_SHA=""
+  LAST_JUDGE_VERDICT=""
+  LAST_JUDGE_SHA=""
+  QA_APPROVED_DECISION_CKSUM=""
+  QA_CONSUMED_DECISION_CKSUM=""
+}
+
+qa_write_state_file() {
+  local sf="$1"
+  ensure_safe_state_path "$sf"
+  {
+    printf 'QA_ROUND=%d\n' "${QA_ROUND:-0}"
+    printf 'QA_MAX_ROUNDS=%d\n' "${QA_MAX_ROUNDS:-3}"
+    printf 'QA_HALTED_42=%d\n' "${QA_HALTED_42:-0}"
+    printf 'LAST_VERDICT=%q\n' "${LAST_VERDICT:-}"
+    printf 'LAST_SHA=%q\n' "${LAST_SHA:-}"
+    printf 'LAST_JUDGE_VERDICT=%q\n' "${LAST_JUDGE_VERDICT:-}"
+    printf 'LAST_JUDGE_SHA=%q\n' "${LAST_JUDGE_SHA:-}"
+    printf 'PRE_EV_ROUND=%d\n' "${PRE_EV_ROUND:-0}"
+    printf 'PRE_EV_VERDICT=%q\n' "${PRE_EV_VERDICT:-}"
+    printf 'PRE_EV_SHA=%q\n' "${PRE_EV_SHA:-}"
+    printf 'QA_APPROVED_DECISION_CKSUM=%q\n' "${QA_APPROVED_DECISION_CKSUM:-}"
+    printf 'QA_CONSUMED_DECISION_CKSUM=%q\n' "${QA_CONSUMED_DECISION_CKSUM:-}"
+  } > "$sf"
+}
+
+qa_resolve_minor_ledger_base() {
+  local gcommon=""
+  gcommon="$(GIT_CONFIG_NOSYSTEM=1 git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$gcommon" && "$gcommon" != /* ]]; then
+    gcommon="${REPO_ROOT}/${gcommon}"
+  fi
+  if [[ -n "$gcommon" ]]; then
+    local trimmed="${gcommon%/}"
+    if [[ -L "$trimmed" ]]; then
+      echo "ERROR: 拒绝访问符号链接 Git 公共目录: ${gcommon}" >&2
+      return 1
+    fi
+    if [[ -d "$trimmed" ]]; then
+      local canon_common=""
+      canon_common="$(cd "$trimmed" 2>/dev/null && pwd -P || true)"
+      if [[ -n "$canon_common" ]]; then
+        printf '%s\n' "$canon_common"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "$REPO_ROOT"
+}
+
+qa_minor_ledger_run() {
+  local mode="$1"
+  local verdict_file="${2:-}"
+  local branch_name="${3:-}"
+  local head_sha="${4:-}"
+  local round_tag="${5:-}"
+  local ledger_base=""
+  ledger_base="$(qa_resolve_minor_ledger_base)" || return 1
+  local ledger_dir=""
+  if [[ "$ledger_base" -ef "$REPO_ROOT" ]]; then
+    ledger_dir="${ledger_base}/.wt-meta"
+  else
+    ledger_dir="${ledger_base}/yh-workflow"
+  fi
+  local ledger_file="${ledger_dir}/minor-ledger.md"
+  local lock_file="${ledger_dir}/minor-ledger.lock"
+  ensure_safe_state_path "$ledger_file" "$ledger_base"
+  ensure_safe_state_path "$lock_file" "$ledger_base"
+  local short_sha="${head_sha:0:7}"
+  python3 - "$mode" "$ledger_base" "$ledger_dir" "$verdict_file" "$branch_name" "$short_sha" "$round_tag" <<'PY'
+import errno, fcntl, os, re, stat, sys
+
+mode, ledger_base, ledger_dir, verdict_file, branch_name, short_sha, round_tag = sys.argv[1:8]
+ledger_file = os.path.join(ledger_dir, "minor-ledger.md")
+lock_file = os.path.join(ledger_dir, "minor-ledger.lock")
+HEADER = (
+    "# Minor Review Ledger (Non-Blocking P2 / P3 — Batch Cleanup Backlog)\n"
+    "\n"
+    "<!-- Persistent Git-common-dir untracked backlog (survives linked worktree removal & isolated from .wt-meta fingerprints). Do NOT fix during PR landing. -->\n"
+    "\n"
+)
+MINOR_LINE_RE = re.compile(r"^- \[P[23]\] \([^)]*\) (.+)$")
+RAW_MINOR_RE = re.compile(r"^[ \t]*[-*][ \t]*\[([Pp][23])\][ \t]*(.+)$")
+TRAILER_RE = re.compile(r"^(?:BLOCKER_COUNT|UNRESOLVED_COUNT|NEW_REGRESSIONS|ESCALATION_REASON|VERDICT):")
+
+def fail_symlink(path, bad):
+    sys.stderr.write("ERROR: 拒绝访问包含符号链接的状态路径: %s (发现软链接组件: %s)\n" % (path, bad))
+    sys.exit(1)
+
+def check_no_symlink_chain(target, stop_dir):
+    cur = os.path.normpath(target)
+    stop_norm = os.path.normpath(stop_dir)
+    while cur and cur != "/" and cur != ".":
+        if os.path.islink(cur):
+            fail_symlink(target, cur)
+        if cur == stop_norm:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+def norm_body(text):
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+def open_nofollow(path, flags, perm=0o644):
+    of = flags | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, of, perm)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            fail_symlink(path, path)
+        raise
+
+check_no_symlink_chain(ledger_file, ledger_base)
+check_no_symlink_chain(lock_file, ledger_base)
+
+if mode == "tail":
+    if not os.path.lexists(ledger_file):
+        sys.exit(0)
+    rfd = open_nofollow(ledger_file, os.O_RDONLY, 0o644)
+    with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as rf:
+        items = [ln.rstrip("\r\n") for ln in rf if MINOR_LINE_RE.match(ln.rstrip("\r\n"))]
+    if items:
+        print("\n".join(items[-40:]))
+    sys.exit(0)
+
+new_entries = []
+if mode == "record" and verdict_file and os.path.isfile(verdict_file):
+    in_minor = False
+    with open(verdict_file, "r", encoding="utf-8", errors="replace") as vf:
+        for raw_ln in vf:
+            raw = raw_ln.rstrip("\r\n")
+            u = raw.upper()
+            if re.match(r"^===[ \t]*NON_BLOCKING_MINORS", u):
+                in_minor = True
+                continue
+            if in_minor and (u.startswith("===") or TRAILER_RE.match(u)):
+                in_minor = False
+                continue
+            if not in_minor:
+                continue
+            m = RAW_MINOR_RE.match(raw)
+            if not m:
+                continue
+            sev = "[" + m.group(1).upper() + "]"
+            body = norm_body(m.group(2))
+            if body and not re.match(r"^(?:NONE|无)$", body, flags=re.I):
+                new_entries.append((sev, body))
+
+if not new_entries:
+    sys.exit(0)
+
+os.makedirs(ledger_dir, exist_ok=True)
+check_no_symlink_chain(ledger_file, ledger_base)
+check_no_symlink_chain(lock_file, ledger_base)
+lock_fd = open_nofollow(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    check_no_symlink_chain(ledger_file, ledger_base)
+    lfd = open_nofollow(ledger_file, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write("ERROR: Minor 台账路径不是常规文件: %s\n" % ledger_file)
+            sys.exit(1)
+        with os.fdopen(lfd, "r+", encoding="utf-8", errors="replace") as lf:
+            lfd = -1
+            existing_txt = lf.read()
+            seen_bodies = set()
+            for eln in existing_txt.splitlines():
+                em = MINOR_LINE_RE.match(eln)
+                if em:
+                    seen_bodies.add(norm_body(em.group(1)))
+            chunks = []
+            if not existing_txt:
+                chunks.append(HEADER)
+            new_cnt = 0
+            for sev, body in new_entries:
+                if body not in seen_bodies:
+                    seen_bodies.add(body)
+                    chunks.append("- %s (%s@%s %s) %s\n" % (sev, branch_name, short_sha, round_tag, body))
+                    new_cnt += 1
+            if chunks:
+                lf.seek(0, os.SEEK_END)
+                lf.write("".join(chunks))
+                lf.flush()
+            if new_cnt > 0:
+                print("[Minor Ledger] 已自动登记 %d 条发版非阻断 P2/P3 项至共享台账 %s。" % (new_cnt, ledger_file))
+    finally:
+        if lfd >= 0:
+            os.close(lfd)
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+PY
+}
+
+qa_check_peer_review_status() {
+  local head_sha="$1"
+  local br=""
+  br="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
+  local slug=""
+  slug="$(printf '%s' "$br" | tr '/:@ ' '----')"
+  local app_file="${REPO_ROOT}/.wt-meta/peer-review/${slug}/APPROVED"
+  if [[ -e "$app_file" || -L "$app_file" ]]; then
+    ensure_safe_state_path "$app_file"
+    if [[ -f "$app_file" ]]; then
+      local app_sha=""
+      app_sha="$(tr -d '[:space:]' < "$app_file" 2>/dev/null || true)"
+      if [[ "$app_sha" == "$head_sha" ]]; then
+        printf 'APPROVED (%s)\n' "${head_sha:0:7}"
+        return 0
+      fi
+    fi
+  fi
+  printf 'NOT_VERIFIED_AT_HEAD\n'
+}
+
 case "$SUBCMD" in
   init-matrix)
     TAG="${2:?用法: scripts/release-preflight.sh init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha]}"
@@ -9063,15 +9311,12 @@ PY
     rm -f "${QA_DIR}/EVIDENCE_VERIFIED" "${QA_DIR}/EVIDENCE_SEAL" "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
 
     QA_STATE="${QA_DIR}/qa-state.env"
-    QA_ROUND=0
-    PRE_EV_ROUND=0
-    LAST_VERDICT=""
-    LAST_SHA=""
+    qa_reset_state_vars
     if [[ -f "$QA_STATE" || -L "$QA_STATE" ]]; then
       safe_source_state_file "$QA_STATE"
     fi
-    if (( QA_ROUND >= 3 )); then
-      echo "ERROR [发版 3 轮自愈硬熔断已触发]: ${TAG} 实机验收已连续自愈满 3 轮仍未收敛！严禁带病强发 Tag，请人类检视验收台账与截图证据裁决。" >&2
+    if [[ "${QA_HALTED_42:-0}" == "1" ]] || (( QA_ROUND >= QA_MAX_ROUNDS )); then
+      echo "ERROR [发版自愈硬熔断已触发]: ${TAG} 实机验收已达上限 (${QA_ROUND}/${QA_MAX_ROUNDS}) 或触发止损熔断！严禁带病强发 Tag，请人类检视验收台账与截图证据裁决（授权续审可执行: scripts/release-preflight.sh continue-sealed ${TAG} --human-approved [--decision \"<裁决>\"]）。" >&2
       exit 42
     fi
 
@@ -10595,20 +10840,32 @@ PY
     fi
     if (( VE_RC != 0 )); then
       if [[ "${LAST_SHA:-}" != "$HEAD_SHA" ]] || { [[ "${LAST_VERDICT:-}" != "EVIDENCE_FAILED" ]] && [[ "${LAST_VERDICT:-}" != "CHANGES_REQUESTED" ]]; }; then
-        PRE_EV_VAL="$QA_ROUND"
-        NEXT_EV_ROUND=$(( QA_ROUND + 1 ))
-        printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "$NEXT_EV_ROUND" "EVIDENCE_FAILED" "$HEAD_SHA" "$PRE_EV_VAL" > "$QA_STATE"
-        if (( NEXT_EV_ROUND >= 3 )); then
-          echo "ERROR [发版 3 轮自愈硬熔断触发]: 连续 3 轮候选修复提交均未通过 verify-evidence 四维完备性硬门禁！立即停止打 Tag 并交人类裁决。" >&2
+        PRE_EV_ROUND="$QA_ROUND"
+        PRE_EV_VERDICT="${LAST_VERDICT:-}"
+        PRE_EV_SHA="${LAST_SHA:-}"
+        QA_ROUND=$(( QA_ROUND + 1 ))
+        LAST_VERDICT="EVIDENCE_FAILED"
+        LAST_SHA="$HEAD_SHA"
+        if (( QA_ROUND >= QA_MAX_ROUNDS )); then
+          QA_HALTED_42=1
+          qa_write_state_file "$QA_STATE"
+          echo "ERROR [发版自愈硬熔断触发]: 连续 ${QA_ROUND}/${QA_MAX_ROUNDS} 轮候选修复提交均未通过 verify-evidence 四维完备性硬门禁！立即停止打 Tag 并交人类裁决。" >&2
           exit 42
         fi
+        qa_write_state_file "$QA_STATE"
       fi
       exit "$VE_RC"
     fi
     NEW_EV_SEAL="$(compute_qa_matrix_seal "$QA_DIR")" || { echo "ERROR: 生成 EVIDENCE_SEAL 失败（检测到非法符号链接或损坏台账）！" >&2; exit 1; }
     printf '%s\n' "$NEW_EV_SEAL" > "${QA_DIR}/EVIDENCE_SEAL"
     if [[ "${LAST_VERDICT:-}" == "EVIDENCE_FAILED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]]; then
-      printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "${PRE_EV_ROUND:-0}" "EVIDENCE_VERIFIED" "$HEAD_SHA" "${PRE_EV_ROUND:-0}" > "$QA_STATE"
+      QA_ROUND="${PRE_EV_ROUND:-0}"
+      QA_HALTED_42=0
+      LAST_VERDICT="${PRE_EV_VERDICT:-EVIDENCE_VERIFIED}"
+      LAST_SHA="${PRE_EV_SHA:-$HEAD_SHA}"
+      PRE_EV_VERDICT=""
+      PRE_EV_SHA=""
+      qa_write_state_file "$QA_STATE"
     fi
     ;;
 
@@ -10648,21 +10905,32 @@ PY
     rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
 
     QA_STATE="${QA_DIR}/qa-state.env"
-    QA_ROUND=0
-    PRE_EV_ROUND=0
-    LAST_VERDICT=""
-    LAST_SHA=""
+    qa_reset_state_vars
     if [[ -f "$QA_STATE" || -L "$QA_STATE" ]]; then
       safe_source_state_file "$QA_STATE"
+      if [[ -z "${LAST_JUDGE_VERDICT:-}" ]] && [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" || "${LAST_VERDICT:-}" == "APPROVED" ]]; then
+        LAST_JUDGE_VERDICT="$LAST_VERDICT"
+        LAST_JUDGE_SHA="${LAST_SHA:-}"
+      fi
     fi
 
-    if (( QA_ROUND >= 3 )); then
-      echo "ERROR [发版 3 轮自愈硬熔断已触发]: ${TAG} 实机验收已连续自愈满 3 轮仍未收敛！严禁带病强发 Tag，请人类检视 ${QA_DIR}/judge-verdict.md 与截图证据裁决。" >&2
+    CUR_QA_DEC_CKSUM="$(qa_decision_cksum "$QA_DIR")"
+    if [[ "$CUR_QA_DEC_CKSUM" != "${QA_APPROVED_DECISION_CKSUM:-}" ]]; then
+      echo "ERROR: ${QA_DIR}/human-decisions.md 存在未经登记的私改内容或已缺失，拒绝继续发版终审（仅允许通过 continue-sealed --human-approved --decision 写入人类拍板裁决）！" >&2
+      exit 1
+    fi
+
+    if [[ "${QA_HALTED_42:-0}" == "1" ]] || (( QA_ROUND >= QA_MAX_ROUNDS )); then
+      echo "ERROR [发版自愈硬熔断已触发]: ${TAG} 实机验收已达上限 (${QA_ROUND}/${QA_MAX_ROUNDS}) 或触发同构止损！严禁带病强发 Tag，请人类检视 ${QA_DIR}/judge-verdict.md 与截图证据裁决（授权续审可执行: scripts/release-preflight.sh continue-sealed ${TAG} --human-approved [--decision \"<裁决>\"]）。" >&2
       exit 42
     fi
 
-    if [[ "${LAST_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_SHA:-}" == "$HEAD_SHA" ]]; then
-      echo "ERROR: 当前提交 (${HEAD_SHA:0:7}) 已在第 ${QA_ROUND}/3 轮验图中被打回，尚未检测到新修复提交！请先提交修复与回归单测，并重跑 local-peer-review.sh、record-build 与 verify-evidence 后再调用 judge（本次未重复扣减自愈轮次）。" >&2
+    HAS_FRESH_DECISION=0
+    if [[ -n "$CUR_QA_DEC_CKSUM" ]] && [[ "$CUR_QA_DEC_CKSUM" != "${QA_CONSUMED_DECISION_CKSUM:-}" ]]; then
+      HAS_FRESH_DECISION=1
+    fi
+    if [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]] && [[ "${LAST_JUDGE_SHA:-}" == "$HEAD_SHA" ]] && (( HAS_FRESH_DECISION == 0 )); then
+      echo "ERROR: 当前提交 (${HEAD_SHA:0:7}) 已在第 ${QA_ROUND}/${QA_MAX_ROUNDS} 轮验图中被打回，尚未检测到新修复提交或新人类拍板裁决！请先提交修复与回归单测，并重跑 local-peer-review.sh、record-build 与 verify-evidence 后再调用 judge（本次未重复扣减自愈轮次）。" >&2
       exit 1
     fi
 
@@ -10703,20 +10971,79 @@ PY
 
     JUDGE_PROMPT="${QA_DIR}/judge-prompt.txt"
     JUDGE_OUT="${QA_DIR}/judge-verdict.md"
+    JUDGE_TMP="${QA_DIR}/judge-verdict.tmp"
+    JUDGE_ERR_OUT="${QA_DIR}/judge-last-error.md"
+    SEALED_VERDICT_FILE="${QA_DIR}/last-judge-verdict.md"
+    ensure_safe_state_path "$JUDGE_PROMPT"
+    ensure_safe_state_path "$JUDGE_OUT"
+    ensure_safe_state_path "$JUDGE_TMP"
+    ensure_safe_state_path "$JUDGE_ERR_OUT"
+    ensure_safe_state_path "$SEALED_VERDICT_FILE"
+    SEALED_PREV_VERDICT=""
+    if (( QA_ROUND >= 1 )) && [[ "${LAST_JUDGE_VERDICT:-}" == "CHANGES_REQUESTED" ]]; then
+      if [[ -f "$SEALED_VERDICT_FILE" && ! -L "$SEALED_VERDICT_FILE" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$SEALED_VERDICT_FILE")"
+      elif [[ -f "$JUDGE_OUT" && ! -L "$JUDGE_OUT" ]]; then
+        SEALED_PREV_VERDICT="$(cat "$JUDGE_OUT")"
+      fi
+    fi
+    CODE_REVIEW_BRIDGE="$(qa_check_peer_review_status "$HEAD_SHA")"
+    MINOR_LEDGER_TAIL="$(qa_minor_ledger_run tail || true)"
     {
       cat <<EOF
 你是独立无状态只读多模态发版质量终审官（Fresh Stateless Multimodal QA Judge，零构建上下文偏见）。
-目标发版标签: ${TAG} | 候选提交 SHA: ${HEAD_SHA}
+目标发版标签: ${TAG} | 候选提交 SHA: ${HEAD_SHA} | CODE_REVIEW_STATUS=${CODE_REVIEW_BRIDGE}
 
 请独立核查下方发版范围 (scope.json)、常驻黄金冒烟主干 (docs/GOLDEN_JOURNEYS.md) 与实机一图一测验收账本 (matrix.json)，并读取核验其中列出的本地实机截图/回执文件：
 1. 每项功能的用户路径 (user_journey)、主证据截图/回执与重载持久化证据 (persistence_evidence) 是否真实证明业务功能闭环可用（而非停留在报错弹窗、404 页面、未登录拦截框或空壳状态）？
 2. 负向/异常边界校验 (boundary_check) 是否合理覆盖？
 3. 若存在 SKIP_EXTERNAL 项，其外部物理阻断理由与替代自动化测试是否真实合规（严禁借口环境未配好跳过内部功能）？
 
-若全部真实完备可安全对外发布，请在最后一行单独输出：
+【发版 QA 终审边界铁律 — 严禁发散与越界重复审码】
+- 你的职责是发版实机证据验收，严禁替代已放行的 local-peer-review.sh 对仓库既有代码做无止境的静态源码模糊测试。
+- 仅限 P0/P1 级发版阻断（虚假 PASS、核心用户主干坏死、证据缺失/造假/错配、真实崩溃或数据损坏、严重安全边界绕过、不当豁免）。
+- 【非安全边界防泛化 P1 门槛】：对非安全授权边界的只读提示/Linter/脚手架/诊断工具的极罕见人工合成语法边角料及 P2/P3 观察项，严禁作为发版阻断项打回，请统一写入末尾 === NON_BLOCKING_MINORS (P2/P3) === 小节（格式 "- [P2] 文件:行号 — 简述"，无则写 NONE）交由共享台账集中清理；已在下方共享台账中登记降级的 P2/P3 条目严禁重新升级为发版阻断！
+- 若同一模块/启发式规则连续 2 轮出现同构边角料，请在末尾输出 ESCALATION_REASON: ISOMORPHIC_STOP_LOSS 立即触发架构止损交人类拍板，严禁陷入打地鼠循环。
+
+若全部真实完备可安全对外发布，请在末尾输出：
+=== NON_BLOCKING_MINORS (P2/P3) ===
+- [P2] <file>:<line> — <non-blocking suggestion> (或 NONE)
+ESCALATION_REASON: NONE
 VERDICT: APPROVED
-若发现任何虚假通过、画面错误、漏测核心交互或不当豁免，请按 [Q1]..[Qk] 列出具体缺陷与复现修复指引，并在最后一行单独输出：
+若发现确凿 P0/P1 级虚假通过、画面错误、漏测核心交互或不当豁免，请按 [Q1]..[Qk] 列出具体缺陷与复现修复指引，并在末尾输出：
+=== NON_BLOCKING_MINORS (P2/P3) ===
+- [P2] <file>:<line> — <non-blocking suggestion> (或 NONE)
+ESCALATION_REASON: <NONE 或 ISOMORPHIC_STOP_LOSS 或 ARCH_CONTRACT_CONFLICT>
 VERDICT: CHANGES_REQUESTED
+EOF
+      if [[ -n "$CUR_QA_DEC_CKSUM" ]] && [[ -f "${QA_DIR}/human-decisions.md" ]]; then
+        cat <<'EOF'
+
+=== 人类权威拍板裁决（最高优先级，强制遵守） ===
+EOF
+        cat "${QA_DIR}/human-decisions.md"
+      fi
+      if [[ -n "$MINOR_LEDGER_TAIL" ]]; then
+        cat <<'EOF'
+
+=== 仓库已归档非阻断 P2/P3 台账（严禁升级为发版阻断） ===
+EOF
+        printf '%s\n' "$MINOR_LEDGER_TAIL"
+      fi
+      if [[ -n "$SEALED_PREV_VERDICT" ]]; then
+        cat <<EOF
+
+【第 $(( QA_ROUND + 1 )) 轮发版封账核销铁律 — 严禁移动球门】
+本次为针对上一轮打回清单（${LAST_JUDGE_SHA:0:7} → ${HEAD_SHA:0:7}）的收敛复核：
+(a) 仅逐项核销下方上一轮《终审阻断清单》中的 [Q1]..[Qk] 是否已被修复（或已被上方人类拍板裁决收口）并有新鲜实机回执/回归测试支撑；
+(b) 检查本次修复增量本身及新回执是否存在确凿的 P0/P1 级新退化或证据错配。
+严禁对上一轮未报错的既有未改代码继续挖掘新的冷门边角料阻断放行！
+
+=== 上一轮终审阻断清单（封账核销范围） ===
+EOF
+        printf '%s\n' "$SEALED_PREV_VERDICT"
+      fi
+      cat <<'EOF'
 
 === 发版范围 (scope.json) ===
 EOF
@@ -10766,7 +11093,7 @@ for it in m.get("items", []):
 PY
     } > "$JUDGE_PROMPT"
 
-    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_OUT" "$IMG_LIST" "STANDARD"
+    run_heterogeneous_judge "$JUDGE_PROMPT" "$JUDGE_TMP" "$IMG_LIST" "STANDARD"
 
     VERDICT="$(awk '
       {
@@ -10777,15 +11104,46 @@ PY
         else if (line == "VERDICT: CHANGES_REQUESTED") res = "CHANGES_REQUESTED"
       }
       END { print res }
-    ' "$JUDGE_OUT")"
+    ' "$JUDGE_TMP")"
+    ESC_REASON="$(awk '
+      {
+        line = $0
+        gsub(/\r$/, "", line)
+        gsub(/^[ \t*\140]+|[ \t*\140]+$/, "", line)
+        u = toupper(line)
+        if (u ~ /^ESCALATION_REASON:[ \t]*[A-Z0-9_]+$/) {
+          sub(/^ESCALATION_REASON:[ \t]*/, "", u)
+          if (u == "ISOMORPHIC_STOP_LOSS" || u == "ARCH_CONTRACT_CONFLICT") esc = u
+        }
+      }
+      END { print (esc ? esc : "NONE") }
+    ' "$JUDGE_TMP")"
 
     if [[ "$VERDICT" != "APPROVED" ]] && [[ "$VERDICT" != "CHANGES_REQUESTED" ]]; then
-      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_OUT}），本轮不扣减自愈次数！" >&2
+      mv -f "$JUDGE_TMP" "$JUDGE_ERR_OUT" 2>/dev/null || true
+      echo "ERROR: 多模态验图 CLI 未返回有效 VERDICT 标记（详见 ${JUDGE_ERR_OUT}），上一轮有效封账清单已无损保留，本轮不扣减自愈次数！" >&2
       exit 3
     fi
 
+    mv -f "$JUDGE_TMP" "$JUDGE_OUT"
+    cp -f "$JUDGE_OUT" "$SEALED_VERDICT_FILE"
+    rm -f "$JUDGE_ERR_OUT"
+
+    qa_minor_ledger_run record "$JUDGE_OUT" "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo release)" "$HEAD_SHA" "QA-R$(( QA_ROUND + 1 ))"
+
     if [[ "$VERDICT" == "APPROVED" ]]; then
-      printf 'QA_ROUND=0\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=0\n' "$VERDICT" "$HEAD_SHA" > "$QA_STATE"
+      QA_ROUND=0
+      QA_MAX_ROUNDS=3
+      QA_HALTED_42=0
+      PRE_EV_ROUND=0
+      PRE_EV_VERDICT=""
+      PRE_EV_SHA=""
+      LAST_VERDICT="$VERDICT"
+      LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
+      QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
+      qa_write_state_file "$QA_STATE"
       echo "$HEAD_SHA" > "${QA_DIR}/QA_APPROVED"
       NEW_QA_SEAL="$(compute_qa_matrix_seal "$QA_DIR")" || { rm -f "${QA_DIR}/QA_APPROVED"; echo "ERROR: 生成 QA_APPROVED_SEAL 失败！" >&2; exit 1; }
       printf '%s\n' "$NEW_QA_SEAL" > "${QA_DIR}/QA_APPROVED_SEAL"
@@ -10838,15 +11196,152 @@ PY
       exit 0
     else
       NEXT_ROUND=$(( QA_ROUND + 1 ))
-      printf 'QA_ROUND=%d\nLAST_VERDICT=%q\nLAST_SHA=%q\nPRE_EV_ROUND=%d\n' "$NEXT_ROUND" "$VERDICT" "$HEAD_SHA" "$NEXT_ROUND" > "$QA_STATE"
+      QA_ROUND="$NEXT_ROUND"
+      PRE_EV_ROUND="$NEXT_ROUND"
+      PRE_EV_VERDICT=""
+      PRE_EV_SHA=""
+      LAST_VERDICT="$VERDICT"
+      LAST_SHA="$HEAD_SHA"
+      LAST_JUDGE_VERDICT="$VERDICT"
+      LAST_JUDGE_SHA="$HEAD_SHA"
+      QA_CONSUMED_DECISION_CKSUM="$CUR_QA_DEC_CKSUM"
       rm -f "${QA_DIR}/QA_APPROVED" "${QA_DIR}/QA_APPROVED_SEAL" "${QA_DIR}/RELEASE_VERIFICATION.md" "${QA_DIR}/publish-plan.json"
-      if (( NEXT_ROUND >= 3 )); then
-        echo "ERROR [发版 3 轮自愈硬熔断触发]: 第 3 轮独立多模态验图仍未通过（详见 ${JUDGE_OUT}）！立即停止打 Tag 并交人类裁决。" >&2
+      if [[ "$ESC_REASON" == "ISOMORPHIC_STOP_LOSS" || "$ESC_REASON" == "ARCH_CONTRACT_CONFLICT" ]] || (( NEXT_ROUND >= QA_MAX_ROUNDS )); then
+        QA_HALTED_42=1
+        qa_write_state_file "$QA_STATE"
+        echo "ERROR [发版自愈硬熔断触发]: 第 ${NEXT_ROUND}/${QA_MAX_ROUNDS} 轮独立终审未通过 (ESCALATION_REASON=${ESC_REASON}，详见 ${JUDGE_OUT})！立即停止打 Tag 并交人类裁决（授权续审可执行: scripts/release-preflight.sh continue-sealed ${TAG} --human-approved [--decision \"<裁决>\"]）。" >&2
         exit 42
       fi
-      echo "[多模态验图打回 · 第 ${NEXT_ROUND}/3 轮] 请按 ${JUDGE_OUT} 修复缺陷并补回归测试、跑通 local-peer-review.sh 后重打真包复测！" >&2
+      QA_HALTED_42=0
+      qa_write_state_file "$QA_STATE"
+      echo "[多模态验图打回 · 第 ${NEXT_ROUND}/${QA_MAX_ROUNDS} 轮] 请按 ${JUDGE_OUT} 修复缺陷并补回归测试、跑通 local-peer-review.sh 后重打真包复测！" >&2
       exit 1
     fi
+    ;;
+
+  continue-sealed)
+    TAG="${2:?用法: scripts/release-preflight.sh continue-sealed <vX.Y.Z> --human-approved [--decision \"<人类裁决>\" | --decision-file <path>]}"
+    validate_tag_and_qa_dir "$TAG"
+    require_release_branch "$TAG"
+    if [[ "${3:-}" != "--human-approved" ]]; then
+      echo "ERROR: continue-sealed 仅限人类开发者明确拍板授权后调用（精确语法: scripts/release-preflight.sh continue-sealed ${TAG} --human-approved [--decision \"<人类裁决>\" | --decision-file <path>]）！严禁 Agent 未经人类当轮指令擅自解锁熔断。" >&2
+      exit 1
+    fi
+    shift 3 || true
+    CS_DECISION=""
+    CS_HAS_DECISION=0
+    while (( $# > 0 )); do
+      case "$1" in
+        --decision)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          if (( $# < 2 )); then
+            echo "ERROR: --decision 缺少裁决内容参数。" >&2
+            exit 1
+          fi
+          CS_DECISION="$2"
+          CS_HAS_DECISION=1
+          shift 2
+          ;;
+        --decision=*)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          CS_DECISION="${1#--decision=}"
+          CS_HAS_DECISION=1
+          shift
+          ;;
+        --decision-file|--decision-file=*)
+          if (( CS_HAS_DECISION == 1 )); then
+            echo "ERROR: --decision / --decision-file 仅允许指定一次。" >&2
+            exit 1
+          fi
+          CS_DF=""
+          if [[ "$1" == "--decision-file" ]]; then
+            if (( $# < 2 )); then
+              echo "ERROR: --decision-file 缺少文件路径参数。" >&2
+              exit 1
+            fi
+            CS_DF="$2"
+            shift 2
+          else
+            CS_DF="${1#--decision-file=}"
+            shift
+          fi
+          if [[ -z "$CS_DF" || -L "$CS_DF" || ! -f "$CS_DF" || ! -r "$CS_DF" ]]; then
+            echo "ERROR: --decision-file 必须是存在且可读的常规非软链接文件: ${CS_DF}" >&2
+            exit 1
+          fi
+          CS_DF_BYTES="$(wc -c < "$CS_DF" | tr -d '[:space:]')"
+          if (( CS_DF_BYTES > 65536 )); then
+            echo "ERROR: --decision-file 超过 64 KiB 上限，请精简人类拍板裁决内容: ${CS_DF}" >&2
+            exit 1
+          fi
+          CS_DECISION="$(cat "$CS_DF")"
+          CS_HAS_DECISION=1
+          ;;
+        *)
+          echo "ERROR: continue-sealed 未知参数: $1（支持: --decision \"<文本>\" | --decision-file <文件>）" >&2
+          exit 1
+          ;;
+      esac
+    done
+    if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_BYTES="$(LC_ALL=C printf '%s' "$CS_DECISION" | wc -c | tr -d '[:space:]')"
+      if (( CS_DEC_BYTES > 65536 )); then
+        echo "ERROR: --decision 裁决内容超过 64 KiB (65536 字节) 上限（当前 ${CS_DEC_BYTES} 字节），请精简人类拍板裁决内容。" >&2
+        exit 1
+      fi
+      CS_DEC_TRIM="$(printf '%s' "$CS_DECISION" | tr -d '[:space:]')"
+      if [[ -z "$CS_DEC_TRIM" ]]; then
+        echo "ERROR: --decision 裁决内容不能为空白。" >&2
+        exit 1
+      fi
+    fi
+
+    QA_STATE="${QA_DIR}/qa-state.env"
+    ensure_safe_state_path "$QA_STATE"
+    ensure_safe_state_path "${QA_DIR}/human-decisions.md"
+    if [[ ! -f "$QA_STATE" ]]; then
+      echo "ERROR: ${TAG} 不存在进行中的发版终审会话，无需 continue-sealed。" >&2
+      exit 1
+    fi
+    qa_reset_state_vars
+    safe_source_state_file "$QA_STATE"
+    HEAD_NOW="$(git rev-parse HEAD)"
+    if qa_approved_is_fresh "$QA_DIR" "$HEAD_NOW"; then
+      echo "ERROR: ${TAG} 当前 HEAD 已持有有效 QA_APPROVED 印章，禁止调用 continue-sealed。" >&2
+      exit 1
+    fi
+    if [[ "${QA_HALTED_42:-0}" != "1" ]] && (( QA_ROUND < QA_MAX_ROUNDS )); then
+      echo "ERROR: ${TAG} 发版终审尚未触发硬熔断 (${QA_ROUND}/${QA_MAX_ROUNDS})，禁止调用 continue-sealed（请直接按流程修复并重跑 judge，仅在熔断后由人类授权解锁）。" >&2
+      exit 1
+    fi
+    if (( QA_ROUND >= 5 )); then
+      echo "ERROR: ${TAG} 单次发版封账会话累计已达 5 轮物理上限，请执行 scripts/release-preflight.sh reset ${TAG} 后重新梳理发版范围。" >&2
+      exit 1
+    fi
+    PRE_QA_DEC="$(qa_decision_cksum "$QA_DIR")"
+    NEW_QA_REG_DEC="${QA_APPROVED_DECISION_CKSUM:-}"
+    if [[ "$PRE_QA_DEC" != "$NEW_QA_REG_DEC" ]]; then
+      echo "ERROR: ${QA_DIR}/human-decisions.md 存在未经登记的私改内容或已缺失，拒绝继续续审授权！" >&2
+      exit 1
+    fi
+    NEW_QA_MAX=$(( QA_ROUND + 1 ))
+    if (( CS_HAS_DECISION == 1 )); then
+      CS_DEC_FLAT="$(printf '%s' "$CS_DECISION" | tr '\r\n' '  ' | awk '{ gsub(/[[:blank:]]+/, " "); sub(/^[[:blank:]]+/, ""); sub(/[[:blank:]]+$/, ""); print }')"
+      printf -- '- [Round %d -> %d 人类拍板裁决] %s\n' "$QA_ROUND" "$NEW_QA_MAX" "$CS_DEC_FLAT" >> "${QA_DIR}/human-decisions.md"
+      NEW_QA_REG_DEC="$(qa_decision_cksum "$QA_DIR")"
+    fi
+    QA_MAX_ROUNDS="$NEW_QA_MAX"
+    QA_HALTED_42=0
+    QA_APPROVED_DECISION_CKSUM="$NEW_QA_REG_DEC"
+    qa_write_state_file "$QA_STATE"
+    echo "[发版封账续审已授权] 已保留上一轮终审封账清单并解锁第 ${NEW_QA_MAX} 轮复核额度$( (( CS_HAS_DECISION == 1 )) && printf '（已写入人类权威拍板裁决至 %s/human-decisions.md，将自动注入下一轮 judge Prompt 并支持同 HEAD 直接复核）' "$QA_DIR" )（请运行: scripts/release-preflight.sh judge ${TAG}）。"
+    exit 0
     ;;
 
   publish-plan)
@@ -11814,7 +12309,7 @@ PY
     ;;
 
   *)
-    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> [fallback.app] [--remote-official] | verify-artifacts <vX.Y.Z> <file...> | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <status>] [--offline] | status <vX.Y.Z> | reset <vX.Y.Z>}"
+    echo "用法: scripts/release-preflight.sh {init-matrix <vX.Y.Z> [--base-tag <vA.B.C>] [--full-since-stable] [--default-base] [--allow-historical-sha] | sync-version <vX.Y.Z> | record-build <vX.Y.Z> [cmd] | verify-dmg <vX.Y.Z> <dmg> [fallback.app] [--remote-official] | verify-artifacts <vX.Y.Z> <file...> | verify-evidence <vX.Y.Z> | judge <vX.Y.Z> | continue-sealed <vX.Y.Z> --human-approved [--decision \"<text>\" | --decision-file <path>] | publish-plan <vX.Y.Z> [--remote-release-json <file>] [--remote-run-status <status>] [--offline] | status <vX.Y.Z> | reset <vX.Y.Z>}"
     exit 1
     ;;
 esac

@@ -805,6 +805,30 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 real_verify_txt.replace("      - name: Resolve Verification Tier\n", "      - name: Smuggled Test\n        run: npm test\n      - name: Resolve Verification Tier\n", 1),
                 encoding="utf-8",
             )
+            (wfd / "ci-yaml-seq-merge.yml").write_text(
+                "on: pull_request\njobs:\n  test:\n    <<: [{runs-on: self-hosted, steps: [{run: echo ok}]}]\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-yaml-anchor-seq-merge.yml").write_text(
+                "x-base: &base\n  runs-on: self-hosted\n  steps:\n    - run: echo ok\non: pull_request\njobs:\n  test:\n    <<: [*base]\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-matrix-sh.yml").write_text(
+                "on: pull_request\njobs:\n  test:\n    strategy:\n      matrix:\n        runner: [self-hosted, ubuntu-latest]\n    runs-on: ${{ matrix.runner }}\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-matrix-include-sh.yml").write_text(
+                "on: pull_request\njobs:\n  test:\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include:\n          - os: self-hosted\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-matrix-static-hosted.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  test:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-runson-dynamic-undetermined.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  test:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -1096,6 +1120,25 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertFalse(smug["has_bottom_stack_guard"], f"[{bk}] tier resolver with smuggled run step must fail!")
                 self.assertIn("missing_bottom_stack_guard", smug["findings"])
 
+                # [R9-Q1] YAML sequence merge (inline & alias) MUST preserve fields identically across PyYAML & Ruby!
+                for sm_wf in (".github/workflows/ci-yaml-seq-merge.yml", ".github/workflows/ci-yaml-anchor-seq-merge.yml"):
+                    sme = by_f[sm_wf]
+                    self.assertEqual(sme["parse_status"], "ok")
+                    self.assertIs(sme["uses_self_hosted_runner"], True, f"[{bk}] {sm_wf} lost self-hosted from sequence merge!")
+                    self.assertIn("self_hosted_contention_risk", sme["findings"])
+
+                # [R9-Q2] Static matrix (direct & include) runs-on resolves self-hosted; static non-SH returns False; dynamic returns None!
+                for ms_wf in (".github/workflows/ci-runson-matrix-sh.yml", ".github/workflows/ci-runson-matrix-include-sh.yml"):
+                    mse = by_f[ms_wf]
+                    self.assertIs(mse["uses_self_hosted_runner"], True, f"[{bk}] {ms_wf} missed self-hosted in static matrix!")
+                    self.assertIn("self_hosted_contention_risk", mse["findings"])
+                msh = by_f[".github/workflows/ci-runson-matrix-static-hosted.yml"]
+                self.assertIs(msh["uses_self_hosted_runner"], False, f"[{bk}] static non-self-hosted matrix must return False!")
+                self.assertEqual(msh["findings"], [])
+                mdu = by_f[".github/workflows/ci-runson-dynamic-undetermined.yml"]
+                self.assertIsNone(mdu["uses_self_hosted_runner"], f"[{bk}] dynamic runs-on expression must return None (undetermined)!")
+                self.assertEqual(mdu["findings"], [])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -1127,8 +1170,8 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertFalse(stat_ov["has_bottom_stack_guard"], f"[{bk}] downstream with status check override (success() || true) must fail!")
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
-                self.assertEqual(res["unfiltered_pr_ci_count"], 9)
-                self.assertEqual(res["actionable_workflows_count"], 46)
+                self.assertEqual(res["unfiltered_pr_ci_count"], 13)
+                self.assertEqual(res["actionable_workflows_count"], 50)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -2740,6 +2783,21 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                     self.assertNotIn(".github/workflows/ci.yml", committed_declined)
                     self.assertNotIn(".github/workflows/other.yml", committed_declined)
                     self.assertEqual((repo_declined / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), orig_ci)
+
+                    # (a2) [R9-Q3] Pre-staged unauthorized other.yml in isolated copy + Approved ci.yml MUST abort cleanly with zero commit!
+                    repo_prestaged = td_p / "consumer_prestaged"
+                    shutil.copytree(repo, repo_prestaged)
+                    (repo_prestaged / ".github" / "workflows" / "ci.yml").write_text(orig_ci + "# approved option-a edit\n", encoding="utf-8")
+                    (repo_prestaged / ".github" / "workflows" / "other.yml").write_text(orig_other + "# pre-staged unapproved edit\n", encoding="utf-8")
+                    self._git(repo_prestaged, "checkout", "-b", "chore/test-prestaged")
+                    self._git(repo_prestaged, "add", ".github/workflows/other.yml")
+                    head_before_ps = self._git(repo_prestaged, "rev-parse", "HEAD")
+                    env_ps = dict(env_git, APPROVED_LEGACY_CI_FILES=".github/workflows/ci.yml")
+                    r_ps = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", stage4_local], cwd=str(repo_prestaged), env=env_ps, text=True, capture_output=True)
+                    self.assertNotEqual(r_ps.returncode, 0, f"[R9-Q3 {flavor}/{mode}] Pre-staged unauthorized other.yml was NOT blocked!")
+                    self.assertEqual(self._git(repo_prestaged, "rev-parse", "HEAD"), head_before_ps, f"[R9-Q3 {flavor}/{mode}] Pre-staged unauthorized file was committed!")
+                    staged_after_ps = set(self._git(repo_prestaged, "diff", "--cached", "--name-only").splitlines())
+                    self.assertEqual(staged_after_ps, {".github/workflows/other.yml"}, f"[R9-Q3 {flavor}/{mode}] Aborted run mutated staging index: {staged_after_ps}")
 
                     # (b) Approved Option A on clean applied repo: governance files AND approved ci.yml land in the EXACT SAME commit, while unapproved other.yml is NOT staged!
                     (wf_dir / "ci.yml").write_text(orig_ci + "# approved option-a edit\n", encoding="utf-8")

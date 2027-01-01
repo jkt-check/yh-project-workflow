@@ -5693,7 +5693,7 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
                 explicit_keys: Set[str] = set()
                 for key_node, value_node in node.value:
                     if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
-                        val = loader.construct_object(value_node, deep=deep)  # type: ignore[attr-defined]
+                        val = loader.construct_object(value_node, deep=True)  # type: ignore[attr-defined]
                         if isinstance(val, dict):
                             for mk, mv in val.items():
                                 merged.setdefault(str(mk), mv)
@@ -6184,15 +6184,110 @@ def _normalize_job_needs(raw_needs: object) -> List[str]:
     return []
 
 
-def _job_uses_self_hosted(jv: Dict[str, object]) -> bool:
+def _extract_matrix_runson_strings(val: object) -> Tuple[bool, List[str]]:
+    if isinstance(val, str):
+        if "${{" in val or "}}" in val:
+            return False, []
+        return True, [val]
+    if isinstance(val, list):
+        out: List[str] = []
+        ok = True
+        for x in val:
+            if isinstance(x, str) and "${{" not in x and "}}" not in x:
+                out.append(x)
+            elif isinstance(x, (int, float, bool)):
+                out.append(str(x))
+            else:
+                ok = False
+        return ok, out
+    if isinstance(val, (int, float, bool)):
+        return True, [str(val)]
+    return False, []
+
+
+def _resolve_job_matrix_runson_dim(jv: Dict[str, object], dim: str) -> Tuple[bool, List[str]]:
+    strat = jv.get("strategy")
+    if not isinstance(strat, dict):
+        return False, []
+    mat = strat.get("matrix")
+    if not isinstance(mat, dict):
+        return False, []
+    mat_ci = {k.lower(): v for k, v in mat.items() if isinstance(k, str) and k.lower() not in ("include", "exclude")}
+    vals: List[str] = []
+    all_ok = True
+    found = False
+    if dim in mat_ci:
+        raw_list = mat_ci[dim]
+        if isinstance(raw_list, list) and raw_list:
+            found = True
+            for item in raw_list:
+                ok_i, ss = _extract_matrix_runson_strings(item)
+                vals.extend(ss)
+                if not ok_i:
+                    all_ok = False
+        else:
+            all_ok = False
+    if "include" in mat and mat["include"] is not None:
+        inc = mat["include"]
+        if not isinstance(inc, list):
+            all_ok = False
+        else:
+            for entry in inc:
+                if not isinstance(entry, dict):
+                    all_ok = False
+                    continue
+                for ek, ev in entry.items():
+                    if isinstance(ek, str) and ek.lower() == dim:
+                        found = True
+                        ok_i, ss = _extract_matrix_runson_strings(ev)
+                        vals.extend(ss)
+                        if not ok_i:
+                            all_ok = False
+    return (all_ok and found), vals
+
+
+def _job_uses_self_hosted(jv: Dict[str, object]) -> Optional[bool]:
     ro = jv.get("runs-on")
     if isinstance(ro, dict):
-        ro = ro.get("labels")
-    if isinstance(ro, str):
-        return "self-hosted" in ro.lower()
-    if isinstance(ro, list):
-        return any("self-hosted" in str(x).lower() for x in ro)
-    return False
+        if ro.get("labels") is not None:
+            ro = ro.get("labels")
+        elif ro.get("group") is not None:
+            return None
+        else:
+            return False
+    items: List[object] = [ro] if isinstance(ro, str) else (list(ro) if isinstance(ro, list) else [])
+    if not items:
+        return False
+    has_undetermined = False
+    for raw_item in items:
+        if not isinstance(raw_item, str):
+            continue
+        s = raw_item.strip()
+        if "self-hosted" in s.lower():
+            return True
+        if "${{" not in s and "}}" not in s:
+            continue
+        m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s)
+        if not m_expr:
+            has_undetermined = True
+            continue
+        inner = _strip_outer_parens(_normalize_gh_expr_access(m_expr.group(1).strip().lower()))
+        parts = [_strip_outer_parens(p) for p in _split_top_level_or(re.sub(r"\s*\|\|\s*", " || ", inner))]
+        for p in parts:
+            if _CONC_GROUP_STR_LIT_RE.fullmatch(p):
+                if "self-hosted" in p[1:-1].lower():
+                    return True
+                continue
+            m_mat = _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p)
+            if not m_mat:
+                has_undetermined = True
+                continue
+            ok_m, m_vals = _resolve_job_matrix_runson_dim(jv, m_mat.group(1))
+            if any("self-hosted" in mv.lower() for mv in m_vals):
+                return True
+            if not ok_m:
+                has_undetermined = True
+    return None if has_undetermined else False
 
 
 _CANONICAL_TIER_RESOLVER_RUN_SHA256S = frozenset({
@@ -6210,7 +6305,7 @@ _CANONICAL_TIER_RESOLVER_ENV_BINDINGS: Dict[str, str] = {
 
 
 def _is_valid_tier_resolver_job(jv: Dict[str, object]) -> bool:
-    if _job_uses_self_hosted(jv):
+    if _job_uses_self_hosted(jv) is not False:
         return False
     outputs = jv.get("outputs")
     if not isinstance(outputs, dict):
@@ -6396,14 +6491,15 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                 has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
             has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc, trunk_name=repo_trunk) if trig_pr else None
-            uses_self_hosted = any(_job_uses_self_hosted(jv) for jv in jobs.values() if isinstance(jv, dict))
+            sh_evals = [_job_uses_self_hosted(jv) for jv in jobs.values() if isinstance(jv, dict)]
+            uses_self_hosted: Optional[bool] = True if any(x is True for x in sh_evals) else (None if any(x is None for x in sh_evals) else False)
             overlaps_verify = bool(trig_pr and verify_families and bool(verify_families & _workflow_extract_tool_families(doc)))
             findings = [f for cond, f in (
                 (trig_pr and not has_bottom_guard, "missing_bottom_stack_guard"),
                 (trig_meta, "triggers_metadata_events"),
                 (trig_push_trunk and cancels_main_push is False, "main_cancel_disabled"),
                 (trig_pr and not has_paths and not has_bottom_guard, "unfiltered_pr_ci"),
-                (uses_self_hosted and ((trig_pr and not has_bottom_guard) or (trig_push_trunk and cancels_main_push is False)), "self_hosted_contention_risk"),
+                (uses_self_hosted is True and ((trig_pr and not has_bottom_guard) or (trig_push_trunk and cancels_main_push is False)), "self_hosted_contention_risk"),
                 (overlaps_verify, "overlaps_tiered_verify"),
             ) if cond]
             entries.append({
