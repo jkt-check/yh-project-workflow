@@ -5838,17 +5838,56 @@ def _normalize_gh_expr_access(expr: str) -> str:
     return re.sub(r"(?<=[A-Za-z0-9_\)])\s*\.\s*(?=[A-Za-z0-9_])", ".", s)
 
 
-_CONC_GROUP_PER_RUN_RE = re.compile(
-    r"\b(?:github\.(?:run_id|run_number|run_attempt|sha|event\.(?:after|before|head_commit\.(?:id|timestamp)|pull_request\.head\.sha))|runner\.name)\b",
-    re.I,
-)
+_CONC_GROUP_STABLE_ATOMS = frozenset({
+    "github.workflow",
+    "github.workflow_ref",
+    "github.ref",
+    "github.ref_name",
+    "github.ref_type",
+    "github.head_ref",
+    "github.base_ref",
+    "github.event_name",
+    "github.job",
+    "github.repository",
+    "github.repository_id",
+    "github.repository_owner",
+    "github.event.pull_request.number",
+    "github.event.number",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.base.ref",
+    "github.event.repository.default_branch",
+})
+_CONC_GROUP_MATRIX_ATOM_RE = re.compile(r"^matrix\.[a-z0-9_-]+$")
+_CONC_GROUP_STR_LIT_RE = re.compile(r"^'[^']*'$")
+
+
+def _is_stable_main_concurrency_group(raw_group: object) -> bool:
+    if not isinstance(raw_group, str) or not raw_group.strip():
+        return False
+    pos = 0
+    while True:
+        start = raw_group.find("${{", pos)
+        if start == -1:
+            return "}}" not in raw_group[pos:]
+        if "}}" in raw_group[pos:start]:
+            return False
+        end = raw_group.find("}}", start + 3)
+        if end == -1:
+            return False
+        inner = _normalize_gh_expr_access(raw_group[start + 3:end].strip().lower())
+        if not inner:
+            return False
+        parts = [_strip_outer_parens(p) for p in _split_top_level_or(re.sub(r"\s*\|\|\s*", " || ", inner))]
+        for p in parts:
+            if not (p in _CONC_GROUP_STABLE_ATOMS or _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p) or _CONC_GROUP_STR_LIT_RE.fullmatch(p)):
+                return False
+        pos = end + 2
 
 
 def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
         return False, False
-    raw_group = conc_obj.get("group")
-    if not isinstance(raw_group, str) or not raw_group.strip() or _CONC_GROUP_PER_RUN_RE.search(_normalize_gh_expr_access(raw_group)):
+    if not _is_stable_main_concurrency_group(conc_obj.get("group")):
         return False, False
     val = conc_obj.get("cancel-in-progress")
     if isinstance(val, bool):
@@ -6298,6 +6337,7 @@ def _load_stack_open_entries(
     stack_data: object = _STACK_DATA_UNSET,
     *,
     stack_json_path: str = "",
+    effective_trunk: str = "",
 ) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
     if stack_json_path:
         raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
@@ -6309,10 +6349,15 @@ def _load_stack_open_entries(
         stack_data = _strict_json_loads(r.stdout)
     if not isinstance(stack_data, dict):
         raise ValueError("malformed_stack_json:root_not_object")
+    json_trunk = ""
     if "trunk" in stack_data:
         raw_trunk = stack_data["trunk"]
         if not isinstance(raw_trunk, str) or raw_trunk != raw_trunk.strip() or not _is_valid_branch_name(target_root, raw_trunk):
             raise ValueError(f"malformed_stack_json:invalid_trunk:{raw_trunk!r}")
+        json_trunk = raw_trunk
+    resolved_trunk = (effective_trunk or json_trunk or detect_trunk_branch(target_root, True)).strip()
+    if not _is_valid_branch_name(target_root, resolved_trunk):
+        raise ValueError(f"malformed_stack_json:invalid_trunk:{resolved_trunk!r}")
     raw_branches = stack_data.get("branches")
     if not isinstance(raw_branches, list) or not raw_branches:
         raise ValueError("malformed_stack_json:branches_missing_or_empty")
@@ -6328,6 +6373,8 @@ def _load_stack_open_entries(
         if raw_name != raw_name.strip() or not _is_valid_branch_name(target_root, raw_name):
             raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
         bname = raw_name
+        if bname == resolved_trunk or (json_trunk and bname == json_trunk):
+            raise ValueError(f"malformed_stack_entry:{idx}:branch_matches_trunk:{bname}")
         if bname in seen_names:
             raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bname}")
         seen_names.add(bname)
@@ -6380,12 +6427,17 @@ def snapshot_stack_pre_merge_oids(
     target_root: pathlib.Path,
     *,
     remote: str = "origin",
+    trunk: str = "",
     stack_data: object = _STACK_DATA_UNSET,
     stack_json_path: str = "",
 ) -> Dict[str, str]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
-    _, open_entries, closed_unmerged_entries = _load_stack_open_entries(target_root, stack_data, stack_json_path=stack_json_path)
+    if trunk and (trunk != trunk.strip() or not _is_valid_branch_name(target_root, trunk)):
+        raise ValueError(f"Invalid trunk branch name: {trunk!r}")
+    _, open_entries, closed_unmerged_entries = _load_stack_open_entries(
+        target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk
+    )
     if closed_unmerged_entries:
         raise ValueError(f"closed_unmerged_pr:{','.join(str(br['name']) for br in closed_unmerged_entries)}")
     if not open_entries:
@@ -6414,6 +6466,8 @@ def evaluate_post_merge_stack_sync(
 ) -> Dict[str, object]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
+    if trunk and (trunk != trunk.strip() or not _is_valid_branch_name(target_root, trunk)):
+        raise ValueError(f"Invalid trunk branch name: {trunk!r}")
     if pre_merge_oids is not None:
         pre_merge_oids = _validate_pre_merge_oids_map(target_root, pre_merge_oids)
     rc_st, st_out, st_err = _git_capture(target_root, "status", "--porcelain")
@@ -6426,7 +6480,9 @@ def evaluate_post_merge_stack_sync(
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     try:
-        stack_data_d, open_entries, closed_unmerged_entries = _load_stack_open_entries(target_root, stack_data, stack_json_path=stack_json_path)
+        stack_data_d, open_entries, closed_unmerged_entries = _load_stack_open_entries(
+            target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk
+        )
     except (ValueError, json.JSONDecodeError) as exc:
         return {"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}
     trunk_name = (trunk or str(stack_data_d.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
@@ -10174,7 +10230,7 @@ def main() -> None:
         if args.subcmd == "post-merge-sync-check":
             target_root, _ = resolve_target_root(args.target)
             if args.snapshot_baseline:
-                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, stack_json_path=args.stack_json)
+                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, trunk=args.trunk, stack_json_path=args.stack_json)
                 txt = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
                 if args.snapshot_baseline == "-":
                     sys.stdout.write(txt)
@@ -10207,6 +10263,8 @@ def main() -> None:
                             raise ValueError(f"Invalid --pre-merge-oids branch name: {bn_s!r}")
                         if not _HEX40_OID_RE.match(sha_s):
                             raise ValueError(f"Invalid --pre-merge-oids SHA (expected 40-char lowercase hex): {bn_s}={sha_s!r}")
+                        if bn_s in pre_oids:
+                            raise ValueError(f"Duplicate/conflicting pre-merge OID for branch {bn_s!r}")
                         pre_oids[bn_s] = sha_s
                 if pre_oids:
                     pre_oids = _validate_pre_merge_oids_map(target_root, pre_oids)

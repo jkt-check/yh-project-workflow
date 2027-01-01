@@ -4958,7 +4958,7 @@ def strict_json_loads(raw_txt):
         raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
 
 
-def load_open_entries(cwd, stack_json_path):
+def load_open_entries(cwd, stack_json_path, effective_trunk="", remote="origin"):
     if stack_json_path:
         raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
         data = strict_json_loads(raw_txt)
@@ -4969,10 +4969,15 @@ def load_open_entries(cwd, stack_json_path):
         data = strict_json_loads(r.stdout)
     if not isinstance(data, dict):
         raise ValueError("malformed_stack_json:root_not_object")
+    json_trunk = ""
     if "trunk" in data:
         raw_trunk = data["trunk"]
         if not isinstance(raw_trunk, str) or raw_trunk != raw_trunk.strip() or not valid_branch(cwd, raw_trunk):
             raise ValueError(f"malformed_stack_json:invalid_trunk:{raw_trunk!r}")
+        json_trunk = raw_trunk
+    resolved_trunk = (effective_trunk or json_trunk or detect_trunk(cwd, remote)).strip()
+    if not valid_branch(cwd, resolved_trunk):
+        raise ValueError(f"malformed_stack_json:invalid_trunk:{resolved_trunk!r}")
     raw_branches = data.get("branches")
     if not isinstance(raw_branches, list) or not raw_branches:
         raise ValueError("malformed_stack_json:branches_missing_or_empty")
@@ -4988,6 +4993,8 @@ def load_open_entries(cwd, stack_json_path):
         if raw_name != raw_name.strip() or not valid_branch(cwd, raw_name):
             raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
         bn = raw_name
+        if bn == resolved_trunk or (json_trunk and bn == json_trunk):
+            raise ValueError(f"malformed_stack_entry:{idx}:branch_matches_trunk:{bn}")
         if bn in seen:
             raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bn}")
         seen.add(bn)
@@ -5051,8 +5058,10 @@ def main():
     cwd = pathlib.Path(args.target)
     if not args.remote or args.remote.startswith("-"):
         raise ValueError(f"Invalid git remote: {args.remote!r}")
+    if args.trunk and (args.trunk != args.trunk.strip() or not valid_branch(cwd, args.trunk)):
+        raise ValueError(f"Invalid trunk branch name: {args.trunk!r}")
     if args.snapshot_baseline:
-        _, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json)
+        _, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json, effective_trunk=args.trunk, remote=args.remote)
         if closed_unmerged:
             raise ValueError(f"closed_unmerged_pr:{','.join(str(br['name']) for br in closed_unmerged)}")
         bnames = [str(br["name"]).strip() for br in open_entries]
@@ -5107,6 +5116,8 @@ def main():
                 raise ValueError(f"Invalid --pre-merge-oids branch name: {bn_s!r}")
             if not HEX40_RE.match(sha_s):
                 raise ValueError(f"Invalid --pre-merge-oids SHA for {bn_s!r}: {sha_s!r}")
+            if bn_s in pre_oids:
+                raise ValueError(f"Duplicate/conflicting pre-merge OID for branch {bn_s!r}")
             pre_oids[bn_s] = sha_s
     rc_st, st_out, st_err = git_run(cwd, "status", "--porcelain")
     if rc_st != 0:
@@ -5121,7 +5132,7 @@ def main():
             print(json.dumps({"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}, ensure_ascii=False, indent=2))
             return
     try:
-        data, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json)
+        data, open_entries, closed_unmerged = load_open_entries(cwd, args.stack_json, effective_trunk=args.trunk, remote=args.remote)
     except (ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}, ensure_ascii=False, indent=2))
         return

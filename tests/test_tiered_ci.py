@@ -737,6 +737,18 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github['ref'] }}\n  cancel-in-progress: ${{ github['ref'] != 'refs/heads/main' }}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-conc-head-commit-url.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.event.head_commit.url }}\n  cancel-in-progress: true\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: npm test\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-commits-arr-id.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.event.commits[0].id }}\n  cancel-in-progress: true\njobs:\n  test:\n    runs-on: self-hosted\n    steps:\n      - run: npm test\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-stable-or-fallback.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -962,6 +974,16 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIs(pr_bc["cancels_main_push"], False, f"[{bk}] bracket github['ref'] != 'refs/heads/main' must fail cancels_main_push!")
                 self.assertIn("main_cancel_disabled", pr_bc["findings"])
 
+                # [R6-Q1] Closed-form stable group allowlist: head_commit.url & commits[0].id fail closed; stable PR/ref fallback passes!
+                for unstab_wf in (".github/workflows/ci-conc-head-commit-url.yml", ".github/workflows/ci-conc-commits-arr-id.yml"):
+                    ue = by_f[unstab_wf]
+                    self.assertIs(ue["cancels_main_push"], False, f"[{bk}] {unstab_wf} must fail cancels_main_push!")
+                    self.assertIn("main_cancel_disabled", ue["findings"])
+                    self.assertIn("self_hosted_contention_risk", ue["findings"])
+                stab_e = by_f[".github/workflows/ci-conc-stable-or-fallback.yml"]
+                self.assertIs(stab_e["cancels_main_push"], True, f"[{bk}] stable event_name/pr.number||ref group must pass cancels_main_push!")
+                self.assertEqual(stab_e["findings"], [])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -994,7 +1016,7 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 35)
+                self.assertEqual(res["actionable_workflows_count"], 37)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -3242,6 +3264,65 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                 self.assertEqual(j_ok["aligned_branches"], ["feat/l3"])
                 self.assertEqual(self._git(local, "rev-parse", "feat/l2"), srv_l2)
                 self.assertEqual(self._git(local, "rev-parse", "feat/l3"), srv_l3)
+
+            # [R6-Q2] Conflicting / duplicate --pre-merge-oids (repeated, comma-joined, or conflicting with --pre-merge-baseline) MUST exit 1!
+            done_sj = td_p / "done_r6.json"
+            done_sj.write_text(json.dumps({
+                "trunk": "main",
+                "branches": [{"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}],
+            }), encoding="utf-8")
+            sha_a, sha_b = "a" * 40, "b" * 40
+            base_r6 = td_p / "base_r6.json"
+            base_r6.write_text(json.dumps({"feat/l1": sha_a}), encoding="utf-8")
+            conflict_cases = [
+                ("repeat_diff", ["--pre-merge-oids", f"feat/l1={sha_a}", "--pre-merge-oids", f"feat/l1={sha_b}"]),
+                ("comma_diff", ["--pre-merge-oids", f"feat/l1={sha_a},feat/l1={sha_b}"]),
+                ("baseline_conflict", ["--pre-merge-baseline", str(base_r6), "--pre-merge-oids", f"feat/l1={sha_b}"]),
+            ]
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                for cname, extra_args in conflict_cases:
+                    r_cf = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(done_sj)] + extra_args,
+                        cwd=str(REPO_ROOT), text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_cf.returncode, 1, f"[R6-Q2 {lbl}/{cname}] expected rc=1, got {r_cf.returncode} out={r_cf.stdout}")
+                self.assertEqual(self._git(local, "rev-parse", "feat/l2"), srv_l2)
+                self.assertEqual(self._git(local, "rev-parse", "feat/l3"), srv_l3)
+
+            # [R6-Q3] Stack branches[] containing effective trunk (explicit JSON trunk, auto-detected trunk, or CLI --trunk) MUST fail closed!
+            trunk_branch_cases = [
+                ("json_trunk_merged", {"trunk": "main", "branches": [{"name": "main", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}]}, []),
+                ("auto_trunk_merged", {"branches": [{"name": "main", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}]}, []),
+                ("cli_trunk_override", {"trunk": "main", "branches": [{"name": "release", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}]}, ["--trunk", "release"]),
+            ]
+            for tname, t_sd, t_flags in trunk_branch_cases:
+                t_file = td_p / f"trunk_self_{tname}.json"
+                t_file.write_text(json.dumps(t_sd), encoding="utf-8")
+                t_kw = {"trunk": "release"} if t_flags else {}
+                r_py = YH.evaluate_post_merge_stack_sync(local, stack_data=t_sd, fetch_remote=False, align_local=True, **t_kw)
+                self.assertEqual(r_py["action"], "abort_invalid_stack", f"[R6-Q3 py/{tname}] {r_py}")
+                self.assertFalse(r_py["safe_to_skip_sync"])
+                with self.assertRaises(ValueError, msg=f"[R6-Q3 snap py/{tname}]"):
+                    YH.snapshot_stack_pre_merge_oids(local, stack_data=t_sd, **t_kw)
+                for lbl, base_cmd in (
+                    ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                    ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+                ):
+                    r_te = subprocess.run(
+                        base_cmd + ["--target", str(local), "--no-fetch", "--stack-json", str(t_file)] + t_flags,
+                        cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                    )
+                    j_te = json.loads(r_te.stdout)
+                    self.assertEqual(j_te["action"], "abort_invalid_stack", f"[R6-Q3 {lbl}/{tname}] {j_te}")
+                    self.assertFalse(j_te["safe_to_skip_sync"])
+                    r_ts = subprocess.run(
+                        base_cmd + ["--target", str(local), "--stack-json", str(t_file), "--snapshot-baseline", str(td_p / f"ts_{lbl}_{tname}.json")] + t_flags,
+                        cwd=str(REPO_ROOT), text=True, capture_output=True,
+                    )
+                    self.assertEqual(r_ts.returncode, 1, f"[R6-Q3 snap {lbl}/{tname}] expected rc=1")
 
 
 def run_all() -> None:
