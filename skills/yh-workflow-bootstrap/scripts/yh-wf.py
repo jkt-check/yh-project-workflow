@@ -6094,10 +6094,18 @@ def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
             if jid in guarded_ids:
                 continue
             jv = norm_jobs[jid]
-            j_if = str(jv.get("if") or "").strip()
+            j_if_low = re.sub(r"\s+", " ", str(jv.get("if") or "").strip().lower())
+            m_if_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", j_if_low)
+            if m_if_expr:
+                j_if_low = m_if_expr.group(1).strip()
+            preserves_implicit_success = (
+                not j_if_low
+                or j_if_low == "success()"
+                or not re.search(r"\b(?:always|failure|cancelled|success)\s*\(", j_if_low)
+            )
             j_needs = _normalize_job_needs(jv.get("needs"))
             if (
-                not j_if
+                preserves_implicit_success
                 and j_needs
                 and any(dep in guarded_ids for dep in j_needs)
                 and all(dep in guarded_ids or dep in tier_job_ids for dep in j_needs)

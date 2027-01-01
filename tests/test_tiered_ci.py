@@ -678,6 +678,10 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: top-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  j1:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j1\n  j2:\n    concurrency:\n      group: j2-${{ github.ref }}\n      cancel-in-progress: false\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j2\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-job-override-cancel-str.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: top-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  j1:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j1\n  j2:\n    concurrency: job-${{ github.ref }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo j2\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-guarded-downstream-implicit.yml").write_text(
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n  gate:\n    if: github.event_name != 'pull_request' || (github.base_ref == 'main' && !github.event.pull_request.draft)\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n  deploy:\n    needs: gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo deploy\n",
                 encoding="utf-8",
@@ -740,6 +744,18 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
                 + tier_job_yaml
                 + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  always-post:\n    needs: [tier, verify-light]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo always-runs\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-downstream-plain-if.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  plain-cond-post:\n    needs: verify-light\n    if: github.event.pull_request.draft == false\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain-cond\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-tiered-downstream-status-override.yml").write_text(
+                "on:\n  pull_request:\n    paths: ['src/**']\njobs:\n"
+                + tier_job_yaml
+                + "\n  verify-light:\n    needs: tier\n    if: needs.tier.outputs.tier == 'light'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo light\n  status-override-post:\n    needs: verify-light\n    if: success() || true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo override\n",
                 encoding="utf-8",
             )
 
@@ -844,6 +860,10 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIs(jover_e["cancels_main_push"], False, f"[{bk}] job-level cancel-in-progress:false override must fail cancels_main_push!")
                 self.assertIn("main_cancel_disabled", jover_e["findings"])
 
+                jstr_e = by_f[".github/workflows/ci-job-override-cancel-str.yml"]
+                self.assertIs(jstr_e["cancels_main_push"], False, f"[{bk}] job-level string concurrency override must fail cancels_main_push!")
+                self.assertIn("main_cancel_disabled", jstr_e["findings"])
+
                 imp_e = by_f[".github/workflows/ci-guarded-downstream-implicit.yml"]
                 self.assertTrue(imp_e["has_bottom_stack_guard"], f"[{bk}] implicit success() downstream job of guarded upstream should pass!")
                 self.assertEqual(imp_e["findings"], [])
@@ -897,9 +917,15 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 mix_alw = by_f[".github/workflows/ci-tiered-mixed-needs-always.yml"]
                 self.assertFalse(mix_alw["has_bottom_stack_guard"], f"[{bk}] mixed needs with if:always() must fail!")
                 self.assertIn("missing_bottom_stack_guard", mix_alw["findings"])
+                plain_if = by_f[".github/workflows/ci-tiered-downstream-plain-if.yml"]
+                self.assertTrue(plain_if["has_bottom_stack_guard"], f"[{bk}] downstream with plain condition preserving implicit success() must pass!")
+                self.assertEqual(plain_if["findings"], [])
+                stat_ov = by_f[".github/workflows/ci-tiered-downstream-status-override.yml"]
+                self.assertFalse(stat_ov["has_bottom_stack_guard"], f"[{bk}] downstream with status check override (success() || true) must fail!")
+                self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 24)
+                self.assertEqual(res["actionable_workflows_count"], 26)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
