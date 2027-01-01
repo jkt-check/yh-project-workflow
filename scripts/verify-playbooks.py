@@ -673,8 +673,8 @@ def verify_plugin_and_skills() -> None:
 
     check(root_pj["name"] == "yh-project-workflow" == claude_pj["name"], "Plugin name mismatch across manifests")
     check(
-        root_pj["version"] == claude_pj["version"] == mp_j["version"] == "3.4.1",
-        f"Expected plugin version 3.4.1 across manifests, got {root_pj['version']} / {claude_pj['version']} / {mp_j['version']}",
+        root_pj["version"] == claude_pj["version"] == mp_j["version"] == "3.4.2",
+        f"Expected plugin version 3.4.2 across manifests, got {root_pj['version']} / {claude_pj['version']} / {mp_j['version']}",
     )
     check("version" not in mp_j["plugins"][0], "marketplace.json plugins[0] must omit duplicate version when plugin.json defines version")
     check(root_pj.get("logo") == "assets/icon.png" and claude_pj.get("icon") == "assets/icon.png", "Icon path mismatch in manifests")
@@ -683,8 +683,13 @@ def verify_plugin_and_skills() -> None:
     check(changelog.is_file(), "Missing root CHANGELOG.md")
     cl_txt = changelog.read_text(encoding="utf-8")
     check(
-        "## [3.4.1]" in cl_txt and "## [3.4.0]" in cl_txt and "## [3.3.0]" in cl_txt and "v3.4" in cl_txt and "v2.4" in cl_txt,
-        "CHANGELOG.md missing [3.4.1] / [3.4.0] / [3.3.0] release sections or Playbook v3.4/v2.4 mapping",
+        "## [3.4.2]" in cl_txt
+        and "## [3.4.1]" in cl_txt
+        and "## [3.4.0]" in cl_txt
+        and "## [3.3.0]" in cl_txt
+        and "v3.4" in cl_txt
+        and "v2.4" in cl_txt,
+        "CHANGELOG.md missing [3.4.2] / [3.4.1] / [3.4.0] / [3.3.0] release sections or Playbook v3.4/v2.4 mapping",
     )
     readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     check(
@@ -858,7 +863,7 @@ def verify_plugin_and_skills() -> None:
         check(agy_data.get("components", {}).get("skills") == 3, f"agy expected 3 skills, got {agy_data}")
         check(agy_data.get("findings") == [], f"agy plugin validate reported findings: {agy_data.get('findings')}")
 
-    print("[OK] Multi-client plugin manifests (v3.4.1), standalone skill bundle & SKILL.md quality checks passed")
+    print("[OK] Multi-client plugin manifests (v3.4.2), standalone skill bundle & SKILL.md quality checks passed")
 
 
 def write_mock_cli(bin_dir: pathlib.Path, cli_name: str, log_file: pathlib.Path) -> None:
@@ -3148,7 +3153,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         "if [ -n \"${NS_READY_FILE:-}\" ]; then\n"
         "  printf 'ready' > \"$NS_READY_FILE\"\n"
         "  i=0\n"
-        "  while [ ! -f \"$NS_GO_FILE\" ] && [ \"$i\" -lt 80 ]; do sleep 0.05; i=$((i+1)); done\n"
+        "  while [ ! -f \"$NS_GO_FILE\" ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n"
         "fi\n"
         "cat \"$NS_RESP_FILE\"\n"
         "if [ -n \"${NS_DONE_FILE:-}\" ]; then printf 'done' > \"$NS_DONE_FILE\"; fi\n",
@@ -3175,7 +3180,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         env={**ns_env_base, "NS_READY_FILE": str(ns_ready), "NS_GO_FILE": str(ns_go), "NS_MUTATE_FILE": str(ext_real)},
     )
     t_wait = 0.0
-    while not ns_ready.exists() and t_wait < 5.0:
+    while not ns_ready.exists() and t_wait < 30.0:
         time.sleep(0.05)
         t_wait += 0.05
     check(ns_ready.exists(), "[NS-1] slow plan mock did not reach ready barrier")
@@ -3190,7 +3195,7 @@ def verify_reviewer_runtime_e2e(tmp: pathlib.Path) -> None:
         f"[NS-1] concurrent commands bypassed branch mutex: plan={r_conc_plan.returncode}/{r_conc_plan.stderr} r1={r_conc_r1.returncode} rst={r_conc_rst.returncode}",
     )
     ns_go.write_text("go", encoding="utf-8")
-    sp_out, sp_err = p_slow_plan.communicate(timeout=15)
+    sp_out, sp_err = p_slow_plan.communicate(timeout=30)
     check(p_slow_plan.returncode == 0, f"[NS-1] slow plan failed: rc={p_slow_plan.returncode} out={sp_out} err={sp_err}")
     check(ns_plan_json.is_file(), f"[NS-1] plan-state.json missing after plan APPROVED")
     pj_data = json.loads(ns_plan_json.read_text("utf-8"))

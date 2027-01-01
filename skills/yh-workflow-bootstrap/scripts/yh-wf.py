@@ -5682,8 +5682,43 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
         try:
             import yaml as _yaml  # type: ignore
 
+            class _StrictGhaYamlLoader(_yaml.SafeLoader):
+                pass
+
+            def _construct_strict_mapping(loader: object, node: object, deep: bool = False) -> Dict[str, object]:
+                if not isinstance(node, _yaml.MappingNode):
+                    raise _yaml.constructor.ConstructorError(None, None, "expected mapping", getattr(node, "start_mark", None))
+                mapping: Dict[str, object] = {}
+                merged: Dict[str, object] = {}
+                explicit_keys: Set[str] = set()
+                for key_node, value_node in node.value:
+                    if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                        val = loader.construct_object(value_node, deep=True)  # type: ignore[attr-defined]
+                        if isinstance(val, dict):
+                            for mk, mv in val.items():
+                                merged.setdefault(str(mk), mv)
+                        elif isinstance(val, list):
+                            for item in val:
+                                if not isinstance(item, dict):
+                                    raise _yaml.constructor.ConstructorError(None, None, "invalid merge item", value_node.start_mark)
+                                for mk, mv in item.items():
+                                    merged.setdefault(str(mk), mv)
+                        else:
+                            raise _yaml.constructor.ConstructorError(None, None, "invalid merge value", value_node.start_mark)
+                        continue
+                    key = key_node.value if isinstance(key_node, _yaml.ScalarNode) else str(loader.construct_object(key_node, deep=deep))  # type: ignore[attr-defined]
+                    if key in explicit_keys:
+                        raise _yaml.constructor.ConstructorError(None, None, f"duplicate mapping key {key!r}", key_node.start_mark)
+                    explicit_keys.add(key)
+                    mapping[key] = loader.construct_object(value_node, deep=deep)  # type: ignore[attr-defined]
+                for mk, mv in merged.items():
+                    if mk not in mapping:
+                        mapping[mk] = mv
+                return mapping
+
+            _StrictGhaYamlLoader.add_constructor(_yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_strict_mapping)
             try:
-                doc = _normalize_workflow_yaml_root(_yaml.safe_load(txt))
+                doc = _normalize_workflow_yaml_root(_yaml.load(txt, Loader=_StrictGhaYamlLoader))
                 try:
                     _YAML_DOC_CACHE[cache_key] = (True, json.dumps(doc))
                 except TypeError:
@@ -5700,9 +5735,31 @@ def _load_yaml_doc_best_effort(txt: str, *, force_backend: Optional[str] = None)
         if ruby_bin:
             try:
                 rb_code = (
-                    "doc = YAML.safe_load(STDIN.read, permitted_classes: [Symbol], aliases: true); "
-                    "if doc.is_a?(Hash) && doc.key?(true) && !doc.key?('on'); doc['on'] = doc.delete(true); end; "
-                    "puts JSON.generate(doc)"
+                    "to_ruby = Psych::Visitors::ToRuby.create; "
+                    "conv = lambda do |node, anchors| "
+                    "  case node "
+                    "  when Psych::Nodes::Document then conv.call(node.root, anchors) "
+                    "  when Psych::Nodes::Alias then (raise 'unknown alias' unless anchors.key?(node.anchor); anchors[node.anchor]) "
+                    "  when Psych::Nodes::Sequence then (arr = []; anchors[node.anchor] = arr if node.anchor; node.children.each { |c| arr << conv.call(c, anchors) }; arr) "
+                    "  when Psych::Nodes::Mapping then ("
+                    "    h = {}; merged = {}; explicit = {}; anchors[node.anchor] = h if node.anchor; "
+                    "    node.children.each_slice(2) do |kn, vn| "
+                    "      if kn.is_a?(Psych::Nodes::Scalar) && kn.value == '<<' && !kn.quoted && (kn.tag.nil? || kn.tag == 'tag:yaml.org,2002:merge'); "
+                    "        mv = conv.call(vn, anchors); "
+                    "        if mv.is_a?(Hash); mv.each { |mk, mval| merged[mk.to_s] = mval unless merged.key?(mk.to_s) }; "
+                    "        elsif mv.is_a?(Array); mv.each { |it| raise 'bad merge' unless it.is_a?(Hash); it.each { |mk, mval| merged[mk.to_s] = mval unless merged.key?(mk.to_s) } }; "
+                    "        else raise 'bad merge'; end; next; "
+                    "      end; "
+                    "      k = kn.is_a?(Psych::Nodes::Scalar) ? kn.value.to_s : conv.call(kn, anchors).to_s; "
+                    "      raise \"dup key #{k}\" if explicit.key?(k); explicit[k] = true; h[k] = conv.call(vn, anchors) "
+                    "    end; "
+                    "    merged.each { |mk, mv| h[mk] = mv unless h.key?(mk) }; h) "
+                    "  when Psych::Nodes::Scalar then (val = to_ruby.accept(node); anchors[node.anchor] = val if node.anchor; val) "
+                    "  else nil end "
+                    "end; "
+                    "stream = Psych.parse_stream(STDIN.read); docs = stream ? stream.children : []; "
+                    "raise 'invalid_doc_count' unless docs.length == 1 && docs[0].root; "
+                    "puts JSON.generate(conv.call(docs[0], {}))"
                 )
                 r = subprocess.run([ruby_bin, "-ryaml", "-rjson", "-e", rb_code], input=txt, text=True, capture_output=True, timeout=10)
                 if r.returncode == 0 and r.stdout.strip():
@@ -5746,15 +5803,22 @@ _CANCEL_MAIN_TRUE_EXPRS = frozenset({
     "github.event_name != 'push' || github.ref_type != 'tag'",
     "github.ref_type != 'tag' || github.event_name != 'push'",
 })
-_CANCEL_MAIN_FALSE_ATOMS = frozenset({
-    "false",
-    "github.ref != 'refs/heads/main'",
-    "github.ref != 'refs/heads/master'",
-    "github.ref_name != 'main'",
-    "github.ref_name != 'master'",
-    "github.event_name != 'push'",
-    "github.event_name == 'pull_request'",
-})
+
+
+def _cancel_atom_for_trunk(atom: str, eff_trunk: str) -> Optional[bool]:
+    if atom in _CANCEL_MAIN_TRUE_EXPRS:
+        return True
+    if atom in ("false", "github.event_name != 'push'", "github.event_name == 'pull_request'"):
+        return False
+    m_ref = re.fullmatch(r"github\.ref ([!=]=) 'refs/heads/([^']+)'", atom)
+    if m_ref:
+        eq = m_ref.group(2) == eff_trunk
+        return eq if m_ref.group(1) == "==" else (not eq)
+    m_rn = re.fullmatch(r"github\.ref_name ([!=]=) '([^']+)'", atom)
+    if m_rn:
+        eq = m_rn.group(2) == eff_trunk
+        return eq if m_rn.group(1) == "==" else (not eq)
+    return None
 
 
 def _strip_outer_parens(expr: str) -> str:
@@ -5776,8 +5840,102 @@ def _strip_outer_parens(expr: str) -> str:
     return s
 
 
-def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool]]:
+def _normalize_gh_expr_access(expr: str) -> str:
+    s = re.sub(r"(?<=[A-Za-z0-9_\]\)])\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", r".\1", expr)
+    return re.sub(r"(?<=[A-Za-z0-9_\)])\s*\.\s*(?=[A-Za-z0-9_])", ".", s)
+
+
+_CONC_GROUP_STABLE_ATOMS = frozenset({
+    "github.workflow",
+    "github.workflow_ref",
+    "github.ref",
+    "github.ref_name",
+    "github.ref_type",
+    "github.head_ref",
+    "github.base_ref",
+    "github.event_name",
+    "github.job",
+    "github.repository",
+    "github.repository_id",
+    "github.repository_owner",
+    "github.event.pull_request.number",
+    "github.event.number",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.base.ref",
+    "github.event.repository.default_branch",
+})
+_CONC_GROUP_MATRIX_ATOM_RE = re.compile(r"^matrix\.([a-z0-9_-]+)$")
+_CONC_GROUP_STR_LIT_RE = re.compile(r"^'[^']*'$")
+
+
+def _is_static_matrix_scalar(val: object) -> bool:
+    if isinstance(val, (int, float, bool)):
+        return True
+    return isinstance(val, str) and "${{" not in val and "}}" not in val
+
+
+def _is_proven_static_matrix_dim(job_obj: object, dim: str) -> bool:
+    if not isinstance(job_obj, dict):
+        return False
+    strat = job_obj.get("strategy")
+    if not isinstance(strat, dict):
+        return False
+    mat = strat.get("matrix")
+    if not isinstance(mat, dict):
+        return False
+    mat_ci = {k.lower(): v for k, v in mat.items() if isinstance(k, str) and k.lower() not in ("include", "exclude")}
+    found = False
+    if dim in mat_ci:
+        vals = mat_ci[dim]
+        if not isinstance(vals, list) or not vals or not all(_is_static_matrix_scalar(x) for x in vals):
+            return False
+        found = True
+    if "include" in mat and mat["include"] is not None:
+        inc = mat["include"]
+        if not isinstance(inc, list):
+            return False
+        for entry in inc:
+            if not isinstance(entry, dict):
+                return False
+            for ek, ev in entry.items():
+                if isinstance(ek, str) and ek.lower() == dim:
+                    if not _is_static_matrix_scalar(ev):
+                        return False
+                    found = True
+    return found
+
+
+def _is_stable_main_concurrency_group(raw_group: object, job_obj: object = None) -> bool:
+    if not isinstance(raw_group, str) or not raw_group.strip():
+        return False
+    pos = 0
+    while True:
+        start = raw_group.find("${{", pos)
+        if start == -1:
+            return "}}" not in raw_group[pos:]
+        if "}}" in raw_group[pos:start]:
+            return False
+        end = raw_group.find("}}", start + 3)
+        if end == -1:
+            return False
+        inner = _normalize_gh_expr_access(raw_group[start + 3:end].strip().lower())
+        if not inner:
+            return False
+        parts = [_strip_outer_parens(p) for p in _split_top_level_or(re.sub(r"\s*\|\|\s*", " || ", inner))]
+        for p in parts:
+            if p in _CONC_GROUP_STABLE_ATOMS or _CONC_GROUP_STR_LIT_RE.fullmatch(p):
+                continue
+            m_mat = _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p)
+            if m_mat and _is_proven_static_matrix_dim(job_obj, m_mat.group(1)):
+                continue
+            return False
+        pos = end + 2
+
+
+def _eval_cancel_in_progress_expr(conc_obj: object, job_obj: object = None, trunk_name: str = "") -> Tuple[bool, Optional[bool]]:
     if not isinstance(conc_obj, dict) or "cancel-in-progress" not in conc_obj:
+        return False, False
+    if not _is_stable_main_concurrency_group(conc_obj.get("group"), job_obj=job_obj):
         return False, False
     val = conc_obj.get("cancel-in-progress")
     if isinstance(val, bool):
@@ -5792,21 +5950,91 @@ def _eval_cancel_in_progress_expr(conc_obj: object) -> Tuple[bool, Optional[bool
     m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", sl)
     if not m_expr:
         return False, False
-    norm = _strip_outer_parens(m_expr.group(1).replace('"', "'"))
+    norm = _strip_outer_parens(_normalize_gh_expr_access(m_expr.group(1).replace('"', "'")))
     norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
-    if norm in _CANCEL_MAIN_TRUE_EXPRS:
-        return True, True
-    if norm in _CANCEL_MAIN_FALSE_ATOMS:
-        return True, False
+    eff_trunk = (trunk_name or "main").lower()
+    v0 = _cancel_atom_for_trunk(norm, eff_trunk)
+    if v0 is not None:
+        return True, v0
     if " || " not in norm:
-        conjuncts = [_strip_outer_parens(p) for p in norm.split(" && ")]
-        if any(c in _CANCEL_MAIN_FALSE_ATOMS for c in conjuncts):
+        vals = [_cancel_atom_for_trunk(_strip_outer_parens(p), eff_trunk) for p in norm.split(" && ")]
+        if any(v is False for v in vals):
             return True, False
+        if vals and all(v is True for v in vals):
+            return True, True
     return True, None
 
 
-def _workflow_triggers_push_trunk(on_val: object) -> bool:
+def _gh_branch_glob_match(pat: str, branch: str) -> bool:
+    if not pat:
+        return False
+    out: List[str] = ["^"]
+    i, n = 0, len(pat)
+    has_prev_atom = False
+    while i < n:
+        ch = pat[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(re.escape(pat[i + 1]))
+            has_prev_atom = True
+            i += 2
+        elif ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                while i < n and pat[i] == "*":
+                    i += 1
+                out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+            has_prev_atom = False
+        elif ch in ("?", "+") and has_prev_atom:
+            out.append(ch)
+            has_prev_atom = False
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                cls_body = pat[i + 1:j]
+                if cls_body.startswith("!"):
+                    cls_body = "^" + cls_body[1:]
+                out.append("[" + cls_body + "]")
+                has_prev_atom = True
+                i = j + 1
+            else:
+                out.append(re.escape(ch))
+                has_prev_atom = True
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            has_prev_atom = True
+            i += 1
+    out.append("$")
+    try:
+        return bool(re.match("".join(out), branch))
+    except re.error:
+        return False
+
+
+def _gh_branch_filters_match(patterns: List[str], branch: str) -> bool:
+    matched = False
+    for raw_p in patterns:
+        p = str(raw_p)
+        if p.startswith("!"):
+            if _gh_branch_glob_match(p[1:], branch):
+                matched = False
+        else:
+            if _gh_branch_glob_match(p, branch):
+                matched = True
+    return matched
+
+
+def _workflow_triggers_push_trunk(on_val: object, trunk_name: str = "") -> bool:
     if on_val == "push" or (isinstance(on_val, list) and "push" in on_val):
         return True
     if not (isinstance(on_val, dict) and "push" in on_val):
@@ -5814,14 +6042,23 @@ def _workflow_triggers_push_trunk(on_val: object) -> bool:
     pcfg = on_val.get("push")
     if not isinstance(pcfg, dict):
         return True
-    branches, tags, b_ign = pcfg.get("branches"), pcfg.get("tags"), pcfg.get("branches-ignore")
-    if tags and not branches:
+    branches, tags, b_ign, t_ign = pcfg.get("branches"), pcfg.get("tags"), pcfg.get("branches-ignore"), pcfg.get("tags-ignore")
+    if (tags is not None or t_ign is not None) and branches is None and b_ign is None:
         return False
-    if branches is None:
-        ign = [str(b_ign)] if isinstance(b_ign, str) else ([str(b) for b in b_ign] if isinstance(b_ign, list) else [])
-        return not any(b in ("main", "master", "*", "**") for b in ign)
-    blist = [str(branches)] if isinstance(branches, str) else ([str(b) for b in branches] if isinstance(branches, list) else [])
-    return (not blist) or any(b in ("main", "master", "*", "**") or b.startswith("*") for b in blist)
+    blist = [str(branches)] if isinstance(branches, str) else ([str(b) for b in branches] if isinstance(branches, list) else None)
+    ign = [str(b_ign)] if isinstance(b_ign, str) else ([str(b) for b in b_ign] if isinstance(b_ign, list) else None)
+    all_pats = (blist or []) + (ign or [])
+    if trunk_name:
+        target_trunk = trunk_name
+    elif any("master" in p for p in all_pats) and not any("main" in p for p in all_pats):
+        target_trunk = "master"
+    else:
+        target_trunk = "main"
+    if blist is not None:
+        return _gh_branch_filters_match(blist, target_trunk)
+    if ign is not None:
+        return not _gh_branch_filters_match(ign, target_trunk)
+    return True
 
 
 def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
@@ -5834,27 +6071,31 @@ def _workflow_extract_tool_families(doc: Dict[str, object]) -> Set[str]:
 
 
 _GUARD_NON_PR_ATOMS = frozenset({"github.event_name != 'pull_request'"})
-_GUARD_BASE_ATOMS = frozenset({
+_GUARD_DYNAMIC_BASE_ATOMS = frozenset({
     "github.base_ref == github.event.repository.default_branch",
-    "github.base_ref == 'main'",
-    "github.base_ref == 'master'",
     "github.event.pull_request.base.ref == github.event.repository.default_branch",
-    "github.event.pull_request.base.ref == 'main'",
-    "github.event.pull_request.base.ref == 'master'",
 })
 _GUARD_NON_DRAFT_ATOMS = frozenset({
     "!github.event.pull_request.draft",
     "github.event.pull_request.draft == false",
     "github.event.pull_request.draft != true",
 })
-_GUARD_PR_BOTTOM_CONJUNCTIONS = frozenset(
-    {f"{b} && {d}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
-    | {f"{d} && {b}" for b in _GUARD_BASE_ATOMS for d in _GUARD_NON_DRAFT_ATOMS}
-)
 
 
-def _split_top_level_or(expr: str) -> List[str]:
-    parts, buf, depth, i, n = [], [], 0, 0, len(expr)
+def _guard_pr_bottom_conjunctions(trunk_name: str = "") -> Set[str]:
+    eff_trunk = (trunk_name or "main").lower()
+    base_atoms = set(_GUARD_DYNAMIC_BASE_ATOMS) | {
+        f"github.base_ref == '{eff_trunk}'",
+        f"github.event.pull_request.base.ref == '{eff_trunk}'",
+    }
+    return (
+        {f"{b} && {d}" for b in base_atoms for d in _GUARD_NON_DRAFT_ATOMS}
+        | {f"{d} && {b}" for b in base_atoms for d in _GUARD_NON_DRAFT_ATOMS}
+    )
+
+
+def _split_top_level_op(expr: str, op: str) -> List[str]:
+    parts, buf, depth, i, n, olen = [], [], 0, 0, len(expr), len(op)
     while i < n:
         ch = expr[i]
         if ch == "(":
@@ -5865,10 +6106,10 @@ def _split_top_level_or(expr: str) -> List[str]:
             depth = max(0, depth - 1)
             buf.append(ch)
             i += 1
-        elif depth == 0 and expr[i:i + 4] == " || ":
+        elif depth == 0 and expr[i:i + olen] == op:
             parts.append("".join(buf).strip())
             buf = []
-            i += 4
+            i += olen
         else:
             buf.append(ch)
             i += 1
@@ -5876,7 +6117,43 @@ def _split_top_level_or(expr: str) -> List[str]:
     return parts
 
 
-def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
+def _split_top_level_or(expr: str) -> List[str]:
+    return _split_top_level_op(expr, " || ")
+
+
+def _is_canonical_tier_gate_if(raw_if: str, j_needs: List[str], tier_job_ids: Set[str]) -> bool:
+    s = re.sub(r"\s+", " ", raw_if.strip().lower())
+    if not s or re.search(r"\b(?:always|failure|cancelled)\s*\(", s):
+        return False
+    m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s)
+    if m_expr:
+        s = m_expr.group(1)
+    norm = _strip_outer_parens(s.replace('"', "'"))
+    norm = re.sub(r"!\s+(?=github\.|needs\.)", "!", norm)
+    norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
+    norm = _strip_outer_parens(re.sub(r"\s+", " ", norm).strip())
+    needs_low = {n.lower() for n in j_needs}
+    allowed_atoms: Set[str] = set()
+    for tid in tier_job_ids:
+        tl = tid.lower()
+        if tl in needs_low:
+            ref = f"needs.{tl}.outputs.tier"
+            for tier_val in ("'light'", "'heavy'"):
+                allowed_atoms.add(f"{ref} == {tier_val}")
+                allowed_atoms.add(f"{tier_val} == {ref}")
+    if not allowed_atoms:
+        return False
+    or_branches = [_strip_outer_parens(p) for p in _split_top_level_op(norm, " || ")]
+    if not or_branches:
+        return False
+    for br in or_branches:
+        conjuncts = [_strip_outer_parens(c) for c in _split_top_level_op(br, " && ")]
+        if not any(c in allowed_atoms for c in conjuncts):
+            return False
+    return True
+
+
+def _is_canonical_bottom_stack_guard_if(raw_if: str, trunk_name: str = "") -> bool:
     s = re.sub(r"\s+", " ", raw_if.strip().lower())
     if not s:
         return False
@@ -5887,39 +6164,252 @@ def _is_canonical_bottom_stack_guard_if(raw_if: str) -> bool:
     norm = re.sub(r"!\s+(?=github\.)", "!", norm)
     norm = re.sub(r"\s*([!=]=|\|\||&&)\s*", r" \1 ", norm)
     norm = _strip_outer_parens(re.sub(r"\s+", " ", norm).strip())
-    if norm in _GUARD_PR_BOTTOM_CONJUNCTIONS:
+    pr_conj = _guard_pr_bottom_conjunctions(trunk_name)
+    if norm in pr_conj:
         return True
     branches = [_strip_outer_parens(p) for p in _split_top_level_or(norm)]
     if len(branches) == 2:
         a, b = branches[0], branches[1]
-        return (a in _GUARD_NON_PR_ATOMS and b in _GUARD_PR_BOTTOM_CONJUNCTIONS) or (
-            b in _GUARD_NON_PR_ATOMS and a in _GUARD_PR_BOTTOM_CONJUNCTIONS
+        return (a in _GUARD_NON_PR_ATOMS and b in pr_conj) or (
+            b in _GUARD_NON_PR_ATOMS and a in pr_conj
         )
     return False
 
 
-def _workflow_has_bottom_stack_guard(doc: Dict[str, object]) -> bool:
+def _normalize_job_needs(raw_needs: object) -> List[str]:
+    if isinstance(raw_needs, str) and raw_needs.strip():
+        return [raw_needs.strip()]
+    if isinstance(raw_needs, list):
+        return [x.strip() for x in raw_needs if isinstance(x, str) and x.strip()]
+    return []
+
+
+def _extract_matrix_runson_strings(val: object) -> Tuple[bool, List[str]]:
+    if isinstance(val, str):
+        if "${{" in val or "}}" in val:
+            return False, []
+        return True, [val]
+    if isinstance(val, list):
+        out: List[str] = []
+        ok = True
+        for x in val:
+            if isinstance(x, str) and "${{" not in x and "}}" not in x:
+                out.append(x)
+            elif isinstance(x, (int, float, bool)):
+                out.append(str(x))
+            else:
+                ok = False
+        return ok, out
+    if isinstance(val, (int, float, bool)):
+        return True, [str(val)]
+    return False, []
+
+
+def _resolve_job_matrix_runson_dim(jv: Dict[str, object], dim: str) -> Tuple[bool, List[str]]:
+    strat = jv.get("strategy")
+    if not isinstance(strat, dict):
+        return False, []
+    mat = strat.get("matrix")
+    if not isinstance(mat, dict):
+        return False, []
+    mat_ci = {k.lower(): v for k, v in mat.items() if isinstance(k, str) and k.lower() not in ("include", "exclude")}
+    vals: List[str] = []
+    all_ok = True
+    found = False
+    if dim in mat_ci:
+        raw_list = mat_ci[dim]
+        if isinstance(raw_list, list) and raw_list:
+            found = True
+            for item in raw_list:
+                ok_i, ss = _extract_matrix_runson_strings(item)
+                vals.extend(ss)
+                if not ok_i:
+                    all_ok = False
+        else:
+            all_ok = False
+    if "include" in mat and mat["include"] is not None:
+        inc = mat["include"]
+        if not isinstance(inc, list):
+            all_ok = False
+        else:
+            for entry in inc:
+                if not isinstance(entry, dict):
+                    all_ok = False
+                    continue
+                for ek, ev in entry.items():
+                    if isinstance(ek, str) and ek.lower() == dim:
+                        found = True
+                        ok_i, ss = _extract_matrix_runson_strings(ev)
+                        vals.extend(ss)
+                        if not ok_i:
+                            all_ok = False
+    return (all_ok and found), vals
+
+
+def _job_uses_self_hosted(jv: Dict[str, object]) -> Optional[bool]:
+    ro = jv.get("runs-on")
+    if isinstance(ro, dict):
+        if ro.get("labels") is not None:
+            ro = ro.get("labels")
+        elif ro.get("group") is not None:
+            return None
+        else:
+            return False
+    items: List[object] = [ro] if isinstance(ro, str) else (list(ro) if isinstance(ro, list) else [])
+    if not items:
+        return False
+    has_undetermined = False
+    for raw_item in items:
+        if not isinstance(raw_item, str):
+            continue
+        s = raw_item.strip()
+        if "self-hosted" in s.lower():
+            return True
+        if "${{" not in s and "}}" not in s:
+            continue
+        m_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", s)
+        if not m_expr:
+            has_undetermined = True
+            continue
+        inner = _strip_outer_parens(_normalize_gh_expr_access(m_expr.group(1).strip().lower()))
+        parts = [_strip_outer_parens(p) for p in _split_top_level_or(re.sub(r"\s*\|\|\s*", " || ", inner))]
+        for p in parts:
+            if _CONC_GROUP_STR_LIT_RE.fullmatch(p):
+                if "self-hosted" in p[1:-1].lower():
+                    return True
+                continue
+            m_mat = _CONC_GROUP_MATRIX_ATOM_RE.fullmatch(p)
+            if not m_mat:
+                has_undetermined = True
+                continue
+            ok_m, m_vals = _resolve_job_matrix_runson_dim(jv, m_mat.group(1))
+            if any("self-hosted" in mv.lower() for mv in m_vals):
+                return True
+            if not ok_m:
+                has_undetermined = True
+    return None if has_undetermined else False
+
+
+_CANONICAL_TIER_RESOLVER_RUN_SHA256S = frozenset({
+    "177f2833f7d3889eb2352d296421ae1e6e0f78c58a3e28c477b51a209ff2cc99",
+})
+_CANONICAL_TIER_RESOLVER_ENV_BINDINGS: Dict[str, str] = {
+    "GITHUB_TOKEN": "${{ github.token }}",
+    "GITHUB_API_URL": "${{ github.api_url }}",
+    "GITHUB_REPOSITORY": "${{ github.repository }}",
+    "EVENT_NAME": "${{ github.event_name }}",
+    "PR_NUMBER": "${{ github.event.pull_request.number }}",
+    "EVENT_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+}
+
+
+def _is_valid_tier_resolver_job(jv: Dict[str, object]) -> bool:
+    if _job_uses_self_hosted(jv) is not False:
+        return False
+    outputs = jv.get("outputs")
+    if not isinstance(outputs, dict):
+        return False
+    raw_tier_out = outputs.get("tier")
+    if not isinstance(raw_tier_out, str):
+        return False
+    m_out = re.fullmatch(r"\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.tier\s*\}\}", raw_tier_out.strip())
+    if not m_out:
+        return False
+    target_step_id = m_out.group(1)
+    steps = jv.get("steps")
+    if not isinstance(steps, list):
+        return False
+    matched_steps = [st for st in steps if isinstance(st, dict) and str(st.get("id") or "").strip() == target_step_id]
+    if len(matched_steps) != 1:
+        return False
+    st = matched_steps[0]
+    if st.get("if") is not None and str(st.get("if")).strip():
+        return False
+    raw_shell = st.get("shell")
+    if raw_shell is not None and str(raw_shell).strip().lower() not in ("", "bash", "sh"):
+        return False
+    st_env = st.get("env")
+    if not isinstance(st_env, dict):
+        return False
+    for ek, expected_expr in _CANONICAL_TIER_RESOLVER_ENV_BINDINGS.items():
+        actual_v = st_env.get(ek)
+        if not isinstance(actual_v, str) or re.sub(r"\s+", " ", actual_v.strip()) != expected_expr:
+            return False
+    run_s = st.get("run")
+    if not isinstance(run_s, str):
+        return False
+    run_norm = run_s.replace("\r\n", "\n").strip()
+    if hashlib.sha256(run_norm.encode("utf-8")).hexdigest() not in _CANONICAL_TIER_RESOLVER_RUN_SHA256S:
+        return False
+    for other in steps:
+        if not isinstance(other, dict):
+            return False
+        if other is st:
+            continue
+        if other.get("run") is not None:
+            return False
+        uses_s = str(other.get("uses") or "").strip()
+        if not uses_s.startswith("actions/checkout@"):
+            return False
+    return True
+
+
+def _workflow_has_bottom_stack_guard(doc: Dict[str, object], trunk_name: str = "") -> bool:
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         return False
-    has_tier_core = any(
-        isinstance(st, dict) and isinstance(st.get("run"), str) and ("YH_TIERED_CI_SHARED_CORE_START" in st["run"] or "classify_pr_tier(" in st["run"])
-        for jv in jobs.values() if isinstance(jv, dict) for st in (jv.get("steps") if isinstance(jv.get("steps"), list) else ())
-    )
-    if has_tier_core and any(isinstance(jv, dict) and re.search(r"needs\.[A-Za-z0-9_-]+\.outputs\.tier\b", str(jv.get("if") or "")) for jv in jobs.values()):
-        return True
-    guarded_any = False
-    for jv in jobs.values():
+    norm_jobs: Dict[str, Dict[str, object]] = {}
+    for raw_k, jv in jobs.items():
         if not isinstance(jv, dict):
-            continue
-        j_if = str(jv.get("if") or "")
-        if _is_canonical_bottom_stack_guard_if(j_if):
-            guarded_any = True
-        elif "always()" in j_if and jv.get("needs"):
-            continue
-        else:
             return False
-    return guarded_any
+        sk = str(raw_k)
+        if sk in norm_jobs:
+            return False
+        norm_jobs[sk] = jv
+    tier_job_ids: Set[str] = {jid for jid, jv in norm_jobs.items() if _is_valid_tier_resolver_job(jv)}
+    non_resolver_ids = [jid for jid in norm_jobs.keys() if jid not in tier_job_ids]
+    if not non_resolver_ids:
+        return False
+    guarded_ids: Set[str] = set()
+    used_tier_gate = False
+    for jid in non_resolver_ids:
+        jv = norm_jobs[jid]
+        j_if = str(jv.get("if") or "")
+        j_needs = _normalize_job_needs(jv.get("needs"))
+        if _is_canonical_bottom_stack_guard_if(j_if, trunk_name=trunk_name):
+            guarded_ids.add(jid)
+        elif tier_job_ids and _is_canonical_tier_gate_if(j_if, j_needs, tier_job_ids):
+            guarded_ids.add(jid)
+            used_tier_gate = True
+    changed = True
+    while changed:
+        changed = False
+        for jid in non_resolver_ids:
+            if jid in guarded_ids:
+                continue
+            jv = norm_jobs[jid]
+            j_if_low = re.sub(r"\s+", " ", str(jv.get("if") or "").strip().lower())
+            m_if_expr = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", j_if_low)
+            if m_if_expr:
+                j_if_low = m_if_expr.group(1).strip()
+            preserves_implicit_success = (
+                not j_if_low
+                or j_if_low == "success()"
+                or not re.search(r"\b(?:always|failure|cancelled|success)\s*\(", j_if_low)
+            )
+            j_needs = _normalize_job_needs(jv.get("needs"))
+            if (
+                preserves_implicit_success
+                and j_needs
+                and any(dep in guarded_ids for dep in j_needs)
+                and all(dep in guarded_ids or dep in tier_job_ids for dep in j_needs)
+            ):
+                guarded_ids.add(jid)
+                changed = True
+    if tier_job_ids and not used_tier_gate:
+        return False
+    return all(jid in guarded_ids for jid in non_resolver_ids)
 
 
 def detect_contract_path_candidates(target_root: pathlib.Path) -> List[str]:
@@ -5951,6 +6441,7 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
         av_ok, av_doc = _load_yaml_doc_best_effort(av_path.read_text(encoding="utf-8", errors="replace"), force_backend=force_backend)
         if av_ok and isinstance(av_doc, dict):
             verify_families = _workflow_extract_tool_families(av_doc)
+    repo_trunk = detect_trunk_branch(target_root, True) if (target_root / ".git").exists() else ""
     if is_safe_repo_dir(target_root, wf_dir):
         try:
             wf_names = sorted(os.listdir(wf_dir))
@@ -5969,32 +6460,46 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
                 continue
             on_val = doc.get("on")
             trig_pr = (on_val == "pull_request") if isinstance(on_val, str) else (("pull_request" in on_val) if isinstance(on_val, (list, dict)) else False)
-            trig_push_trunk = _workflow_triggers_push_trunk(on_val)
+            trig_push_trunk = _workflow_triggers_push_trunk(on_val, trunk_name=repo_trunk)
             pr_cfg = on_val.get("pull_request") if isinstance(on_val, dict) else None
             has_paths = isinstance(pr_cfg, dict) and bool(pr_cfg.get("paths") or pr_cfg.get("paths-ignore"))
             pr_t = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
             pr_types = [str(pr_t).lower()] if isinstance(pr_t, str) else ([str(t).lower() for t in pr_t] if isinstance(pr_t, list) else [])
             trig_meta = bool(trig_pr and any(t in ("edited", "labeled", "unlabeled") for t in pr_types))
             jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-            if isinstance(doc.get("concurrency"), dict):
-                has_cancel, cancels_main_raw = _eval_cancel_in_progress_expr(doc["concurrency"])
+            has_top_conc = "concurrency" in doc and doc.get("concurrency") is not None
+            top_eval = _eval_cancel_in_progress_expr(doc.get("concurrency"), trunk_name=repo_trunk) if has_top_conc else None
+            job_vals = list(jobs.values())
+            if job_vals:
+                j_evals = []
+                if top_eval is not None:
+                    j_evals.append(top_eval)
+                for jv in job_vals:
+                    if not isinstance(jv, dict):
+                        j_evals.append((False, False))
+                    elif "concurrency" in jv and jv.get("concurrency") is not None:
+                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency"), job_obj=jv, trunk_name=repo_trunk))
+                    elif top_eval is not None:
+                        j_evals.append(top_eval)
+                    else:
+                        j_evals.append((False, False))
+                has_cancel = all(x[0] for x in j_evals)
+                cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if all(x[1] is True for x in j_evals) else None)
+            elif top_eval is not None:
+                has_cancel, cancels_main_raw = top_eval
             else:
-                j_evals = [_eval_cancel_in_progress_expr(jv.get("concurrency")) for jv in jobs.values() if isinstance(jv, dict) and isinstance(jv.get("concurrency"), dict)]
-                has_cancel = any(x[0] for x in j_evals)
-                cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if j_evals and all(x[1] is True for x in j_evals) else (None if j_evals else False))
+                has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
-            has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc) if trig_pr else None
-            uses_self_hosted = any(
-                "self-hosted" in ([str(jv.get("runs-on")).lower()] if isinstance(jv.get("runs-on"), str) else ([str(x).lower() for x in jv.get("runs-on")] if isinstance(jv.get("runs-on"), list) else []))
-                for jv in jobs.values() if isinstance(jv, dict)
-            )
+            has_bottom_guard: Optional[bool] = _workflow_has_bottom_stack_guard(doc, trunk_name=repo_trunk) if trig_pr else None
+            sh_evals = [_job_uses_self_hosted(jv) for jv in jobs.values() if isinstance(jv, dict)]
+            uses_self_hosted: Optional[bool] = True if any(x is True for x in sh_evals) else (None if any(x is None for x in sh_evals) else False)
             overlaps_verify = bool(trig_pr and verify_families and bool(verify_families & _workflow_extract_tool_families(doc)))
             findings = [f for cond, f in (
                 (trig_pr and not has_bottom_guard, "missing_bottom_stack_guard"),
                 (trig_meta, "triggers_metadata_events"),
                 (trig_push_trunk and cancels_main_push is False, "main_cancel_disabled"),
                 (trig_pr and not has_paths and not has_bottom_guard, "unfiltered_pr_ci"),
-                (uses_self_hosted and ((trig_pr and not has_bottom_guard) or (trig_push_trunk and cancels_main_push is False)), "self_hosted_contention_risk"),
+                (uses_self_hosted is True and ((trig_pr and not has_bottom_guard) or (trig_push_trunk and cancels_main_push is False)), "self_hosted_contention_risk"),
                 (overlaps_verify, "overlaps_tiered_verify"),
             ) if cond]
             entries.append({
@@ -6055,33 +6560,149 @@ def _read_exact_ref_oid(cwd: pathlib.Path, ref_name: str) -> Tuple[str, str]:
     return "ok", exact[0]
 
 
-def _load_stack_open_entries(target_root: pathlib.Path, stack_data: Optional[Dict[str, object]]) -> Tuple[Dict[str, object], List[Dict[str, object]]]:
-    if stack_data is None:
+_STACK_DATA_UNSET = object()
+
+
+def _strict_json_loads(raw_txt: str) -> object:
+    def _no_dup_pairs(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+        obj: Dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"malformed_stack_json:duplicate_json_key:{k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_const(tok: str) -> object:
+        raise ValueError(f"malformed_stack_json:invalid_json_constant:{tok!r}")
+
+    try:
+        return json.loads(raw_txt, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
+
+
+def _detect_stack_trunk(target_root: pathlib.Path, remote: str = "origin") -> str:
+    rc, sym, _ = _git_capture(target_root, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    if rc == 0 and sym.startswith(f"{remote}/"):
+        return sym[len(remote) + 1:]
+    for cand in ("main", "master"):
+        if _read_exact_ref_oid(target_root, f"refs/remotes/{remote}/{cand}")[0] == "ok":
+            return cand
+    return "main"
+
+
+def _load_stack_open_entries(
+    target_root: pathlib.Path,
+    stack_data: object = _STACK_DATA_UNSET,
+    *,
+    stack_json_path: str = "",
+    effective_trunk: str = "",
+    remote: str = "origin",
+) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]], str]:
+    if stack_json_path:
+        raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
+        stack_data = _strict_json_loads(raw_txt)
+    elif stack_data is _STACK_DATA_UNSET:
         r = subprocess.run(["gh", "stack", "view", "--json"], cwd=str(target_root), text=True, capture_output=True)
         if r.returncode != 0:
             raise RuntimeError(f"gh stack view --json failed: {r.stderr.strip() or r.stdout.strip()}")
-        stack_data = json.loads(r.stdout)
-    open_entries = [
-        br for br in (stack_data.get("branches") or [])
-        if isinstance(br, dict) and not br.get("isMerged")
-        and str((br.get("pr") if isinstance(br.get("pr"), dict) else {}).get("state", "")).upper() not in ("MERGED", "CLOSED")
-        and str(br.get("name") or "").strip() and not str(br.get("name") or "").strip().startswith("-")
-    ]
-    return stack_data, open_entries
+        stack_data = _strict_json_loads(r.stdout)
+    if not isinstance(stack_data, dict):
+        raise ValueError("malformed_stack_json:root_not_object")
+    json_trunk = ""
+    if "trunk" in stack_data:
+        raw_trunk = stack_data["trunk"]
+        if not isinstance(raw_trunk, str) or raw_trunk != raw_trunk.strip() or not _is_valid_branch_name(target_root, raw_trunk):
+            raise ValueError(f"malformed_stack_json:invalid_trunk:{raw_trunk!r}")
+        json_trunk = raw_trunk
+    resolved_trunk = (effective_trunk or json_trunk or _detect_stack_trunk(target_root, remote)).strip()
+    if not _is_valid_branch_name(target_root, resolved_trunk):
+        raise ValueError(f"malformed_stack_json:invalid_trunk:{resolved_trunk!r}")
+    raw_branches = stack_data.get("branches")
+    if not isinstance(raw_branches, list) or not raw_branches:
+        raise ValueError("malformed_stack_json:branches_missing_or_empty")
+    open_entries: List[Dict[str, object]] = []
+    closed_unmerged_entries: List[Dict[str, object]] = []
+    seen_names: Set[str] = set()
+    for idx, br in enumerate(raw_branches):
+        if not isinstance(br, dict):
+            raise ValueError(f"malformed_stack_entry:{idx}:not_object")
+        raw_name = br.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"malformed_stack_entry:{idx}:missing_branch_name")
+        if raw_name != raw_name.strip() or not _is_valid_branch_name(target_root, raw_name):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_branch_name:{raw_name!r}")
+        bname = raw_name
+        if bname == resolved_trunk or (json_trunk and bname == json_trunk):
+            raise ValueError(f"malformed_stack_entry:{idx}:branch_matches_trunk:{bname}")
+        if bname in seen_names:
+            raise ValueError(f"malformed_stack_entry:{idx}:duplicate_branch:{bname}")
+        seen_names.add(bname)
+        if "isMerged" in br and not isinstance(br["isMerged"], bool):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_isMerged")
+        if "needsRebase" in br and not isinstance(br["needsRebase"], bool):
+            raise ValueError(f"malformed_stack_entry:{idx}:invalid_needsRebase")
+        state_up = ""
+        if "pr" in br:
+            pr_obj = br["pr"]
+            if not isinstance(pr_obj, dict):
+                raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr")
+            if "state" in pr_obj:
+                raw_state = pr_obj["state"]
+                if not isinstance(raw_state, str) or not raw_state.strip():
+                    raise ValueError(f"malformed_stack_entry:{idx}:invalid_pr_state")
+                state_up = raw_state.strip().upper()
+                if state_up not in ("OPEN", "QUEUED", "MERGED", "CLOSED"):
+                    raise ValueError(f"malformed_stack_entry:{idx}:unknown_pr_state:{state_up}")
+        is_merged = br.get("isMerged", False)
+        if is_merged is True and state_up in ("OPEN", "QUEUED", "CLOSED"):
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_isMerged_{state_up.lower()}_pr")
+        if "isMerged" in br and br["isMerged"] is False and state_up == "MERGED":
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_unmerged_merged_pr")
+        is_confirmed_merged = is_merged is True or state_up == "MERGED"
+        is_closed_unmerged = state_up == "CLOSED"
+        if (is_confirmed_merged or is_closed_unmerged) and br.get("needsRebase") is True:
+            raise ValueError(f"malformed_stack_entry:{idx}:contradictory_merged_needs_rebase")
+        if is_confirmed_merged:
+            continue
+        if is_closed_unmerged:
+            closed_unmerged_entries.append(br)
+            continue
+        open_entries.append(br)
+    return stack_data, open_entries, closed_unmerged_entries, resolved_trunk
 
 
-def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "origin", stack_data: Optional[Dict[str, object]] = None) -> Dict[str, str]:
+def _validate_pre_merge_oids_map(target_root: pathlib.Path, pre_oids: Dict[str, str]) -> Dict[str, str]:
+    validated: Dict[str, str] = {}
+    for raw_bn, raw_sha in pre_oids.items():
+        if not isinstance(raw_bn, str) or raw_bn != raw_bn.strip() or not _is_valid_branch_name(target_root, raw_bn):
+            raise ValueError(f"Invalid pre-merge OID branch name: {raw_bn!r}")
+        if not isinstance(raw_sha, str) or not _HEX40_OID_RE.match(raw_sha):
+            raise ValueError(f"Invalid pre-merge OID SHA for {raw_bn!r} (expected 40-char lowercase hex): {raw_sha!r}")
+        validated[raw_bn] = raw_sha
+    return validated
+
+
+def snapshot_stack_pre_merge_oids(
+    target_root: pathlib.Path,
+    *,
+    remote: str = "origin",
+    trunk: str = "",
+    stack_data: object = _STACK_DATA_UNSET,
+    stack_json_path: str = "",
+) -> Dict[str, str]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
-    _, open_entries = _load_stack_open_entries(target_root, stack_data)
+    if trunk and (trunk != trunk.strip() or not _is_valid_branch_name(target_root, trunk)):
+        raise ValueError(f"Invalid trunk branch name: {trunk!r}")
+    _, open_entries, closed_unmerged_entries, _ = _load_stack_open_entries(
+        target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk, remote=remote
+    )
+    if closed_unmerged_entries:
+        raise ValueError(f"closed_unmerged_pr:{','.join(str(br['name']) for br in closed_unmerged_entries)}")
     if not open_entries:
         return {}
-    bnames: List[str] = []
-    for br in open_entries:
-        bn = str(br["name"]).strip()
-        if not _is_valid_branch_name(target_root, bn):
-            raise ValueError(f"Invalid stack branch name: {bn!r}")
-        bnames.append(bn)
+    bnames: List[str] = [str(br["name"]) for br in open_entries]
     ref_args = [f"refs/heads/{bn}" for bn in bnames]
     rc, out, err = _git_capture(target_root, "ls-remote", "--heads", "--", remote, *ref_args)
     if rc != 0:
@@ -6099,33 +6720,63 @@ def snapshot_stack_pre_merge_oids(target_root: pathlib.Path, *, remote: str = "o
 
 def evaluate_post_merge_stack_sync(
     target_root: pathlib.Path, *, remote: str = "origin", trunk: str = "",
-    stack_data: Optional[Dict[str, object]] = None, pre_merge_oids: Optional[Dict[str, str]] = None,
+    stack_data: object = _STACK_DATA_UNSET, stack_json_path: str = "",
+    pre_merge_oids: Optional[Dict[str, str]] = None,
     fetch_remote: bool = True, align_local: bool = False,
 ) -> Dict[str, object]:
     if not remote or remote.startswith("-"):
         raise ValueError(f"Invalid git remote name: {remote!r}")
+    if trunk and (trunk != trunk.strip() or not _is_valid_branch_name(target_root, trunk)):
+        raise ValueError(f"Invalid trunk branch name: {trunk!r}")
+    if pre_merge_oids is not None:
+        pre_merge_oids = _validate_pre_merge_oids_map(target_root, pre_merge_oids)
     rc_st, st_out, st_err = _git_capture(target_root, "status", "--porcelain")
     if rc_st != 0:
         return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": st_err or f"git_status_rc_{rc_st}"}
     if st_out:
         return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": "dirty_worktree"}
     if fetch_remote:
-        rc_f, _, f_err = _git_capture(target_root, "fetch", "--", remote)
+        rc_f, _, f_err = _git_capture(target_root, "fetch", "--no-prune", "--", remote)
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
-    stack_data, open_entries = _load_stack_open_entries(target_root, stack_data)
-    trunk_name = (trunk or str(stack_data.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
-    if not _is_valid_branch_name(target_root, trunk_name):
-        raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
+    try:
+        stack_data_d, open_entries, closed_unmerged_entries, trunk_name = _load_stack_open_entries(
+            target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk, remote=remote
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        return {"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}
+    if closed_unmerged_entries:
+        return {
+            "action": "abort_closed_unmerged",
+            "safe_to_skip_sync": False,
+            "aligned_branches": [],
+            "branches": [{"branch": str(br["name"]), "status": "closed_unmerged", "reason": "pr_closed_not_merged"} for br in closed_unmerged_entries],
+            "reason": "closed_unmerged_pr",
+        }
     if not open_entries:
         return {"action": "stack_complete_prune", "safe_to_skip_sync": True, "aligned_branches": [], "branches": [], "reason": "all_merged"}
+    live_remote_oids: Optional[Dict[str, str]] = None
+    if fetch_remote:
+        live_refs = list(dict.fromkeys([f"refs/heads/{trunk_name}"] + [f"refs/heads/{str(br['name']).strip()}" for br in open_entries]))
+        rc_ls, ls_out, ls_err = _git_capture(target_root, "ls-remote", "--heads", "--", remote, *live_refs)
+        if rc_ls != 0:
+            return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": ls_err or f"git_ls_remote_rc_{rc_ls}"}
+        live_remote_oids = {}
+        for ln in ls_out.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2 and _HEX40_OID_RE.match(parts[0].strip()) and parts[1].startswith("refs/heads/"):
+                live_remote_oids[parts[1][len("refs/heads/"):]] = parts[0].strip()
     trunk_ref = f"refs/remotes/{remote}/{trunk_name}"
     t_state, t_oid = _read_exact_ref_oid(target_root, trunk_ref)
     if t_state == "error":
         return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": t_oid}
-    if t_state == "missing":
-        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"missing_remote_trunk:{trunk_ref}"}
-    br_reports, prev_remote_oid = [], t_oid
+    if live_remote_oids is not None:
+        if trunk_name not in live_remote_oids:
+            t_state, t_oid = "missing", ""
+        elif t_state != "ok" or t_oid != live_remote_oids[trunk_name]:
+            return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f"stale_remote_tracking_ref:{trunk_ref}"}
+    missing_trunk_reason = f"missing_remote_trunk:{trunk_ref}" if t_state == "missing" else ""
+    br_reports, prev_remote_oid = [], (t_oid if t_state == "ok" else "")
     for idx, br in enumerate(open_entries):
         bname = str(br["name"]).strip()
         if not _is_valid_branch_name(target_root, bname):
@@ -6134,29 +6785,50 @@ def evaluate_post_merge_stack_sync(
         r_state, rem_oid = _read_exact_ref_oid(target_root, rem_ref)
         if r_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": rem_oid}
-        if br.get("needsRebase") is not False or r_state == "missing":
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "needs_rebase" if br.get("needsRebase") is not False else "remote_branch_missing"})
-            prev_remote_oid = rem_oid if r_state == "ok" else ""
-            continue
-        if not prev_remote_oid:
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_remote_oid = rem_oid
-            continue
-        rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
-        if rc_anc > 1 or rc_anc < 0:
-            return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}
-        if rc_anc == 1:
-            br_reports.append({"branch": bname, "status": "needs_sync", "reason": "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"})
-            prev_remote_oid = rem_oid
-            continue
-        prev_remote_oid = rem_oid
+        if live_remote_oids is not None:
+            if bname not in live_remote_oids:
+                r_state, rem_oid = "missing", ""
+            elif r_state != "ok" or rem_oid != live_remote_oids[bname]:
+                return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": f"stale_remote_tracking_ref:{rem_ref}"}
+        sync_reason: Optional[str] = None
+        if br.get("needsRebase") is not False:
+            sync_reason = "needs_rebase"
+        elif r_state == "missing":
+            sync_reason = "remote_branch_missing"
+        elif not prev_remote_oid:
+            sync_reason = missing_trunk_reason or ("remote_not_on_trunk" if idx == 0 else "remote_chain_broken")
+        else:
+            rc_anc, _, anc_err = _git_capture(target_root, "merge-base", "--is-ancestor", prev_remote_oid, rem_oid)
+            if rc_anc > 1 or rc_anc < 0:
+                return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": anc_err or f"merge_base_rc_{rc_anc}"}
+            if rc_anc == 1:
+                sync_reason = "remote_not_on_trunk" if idx == 0 else "remote_chain_broken"
+        prev_remote_oid = rem_oid if r_state == "ok" else ""
         l_state, loc_oid = _read_exact_ref_oid(target_root, loc_ref)
         if l_state == "error":
             return {"action": "abort_ref_read_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": loc_oid}
+        if r_state == "missing":
+            if l_state == "ok":
+                pre_oid = str((pre_merge_oids or {}).get(bname, "")).strip()
+                if not _HEX40_OID_RE.match(pre_oid):
+                    br_reports.append({"branch": bname, "status": "unverified_local", "reason": "missing_pre_merge_oid", "local_oid": loc_oid, "remote_oid": ""})
+                elif loc_oid != pre_oid:
+                    br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": ""})
+                else:
+                    br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing", "local_oid": loc_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason or "remote_branch_missing"})
+            continue
         if l_state == "missing":
-            br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "local_missing", "remote_oid": rem_oid})
         elif loc_oid == rem_oid:
-            br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
+            if sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
+            else:
+                br_reports.append({"branch": bname, "status": "already_aligned", "local_oid": loc_oid, "remote_oid": rem_oid})
         else:
             rc_lt, loc_tree, lt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{loc_oid}^{{tree}}")
             rc_rt, rem_tree, rt_err = _git_capture(target_root, "rev-parse", "--verify", "--quiet", f"{rem_oid}^{{tree}}")
@@ -6169,12 +6841,17 @@ def evaluate_post_merge_stack_sync(
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "local_oid_mismatch", "local_oid": loc_oid, "pre_merge_oid": pre_oid, "remote_oid": rem_oid})
             elif loc_tree != rem_tree:
                 br_reports.append({"branch": bname, "status": "unverified_local", "reason": "tree_mismatch", "local_tree": loc_tree, "remote_tree": rem_tree})
+            elif sync_reason:
+                br_reports.append({"branch": bname, "status": "needs_sync", "reason": sync_reason, "local_oid": loc_oid, "remote_oid": rem_oid})
             else:
                 br_reports.append({"branch": bname, "status": "safe_align_non_ff", "local_oid": loc_oid, "remote_oid": rem_oid, "tree_oid": rem_tree})
-    if any(b["status"] == "needs_sync" for b in br_reports):
-        return {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
     if any(b["status"] == "unverified_local" for b in br_reports):
         return {"action": "abort_unverified_local", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+    if any(b["status"] == "needs_sync" for b in br_reports):
+        res_sync: Dict[str, object] = {"action": "run_stack_sync", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports}
+        if missing_trunk_reason:
+            res_sync["reason"] = missing_trunk_reason
+        return res_sync
     if all(b["status"] == "already_aligned" for b in br_reports):
         return {"action": "skip_sync_already_aligned", "safe_to_skip_sync": True, "aligned_branches": [], "branches": br_reports}
     aligned: List[str] = []
@@ -6184,15 +6861,20 @@ def evaluate_post_merge_stack_sync(
             return {"action": "abort_status_error", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": st_err2 or f"git_status_recheck_rc_{rc_st2}"}
         if st_out2:
             return {"action": "abort_dirty", "safe_to_skip_sync": False, "aligned_branches": [], "branches": br_reports, "reason": "dirty_worktree_recheck"}
-        tx_lines = ["start"]
+        tx_lines = ["start", f"verify {trunk_ref} {t_oid}"]
         to_align: List[str] = []
         for b in br_reports:
+            rem_b_ref = f"refs/remotes/{remote}/{b['branch']}"
+            if rem_b_ref != trunk_ref:
+                tx_lines.append(f"verify {rem_b_ref} {b['remote_oid']}")
             if b["status"] == "safe_align_non_ff":
                 tx_lines.append(f"update refs/heads/{b['branch']} {b['remote_oid']} {b['local_oid']}")
                 to_align.append(str(b["branch"]))
             elif b["status"] == "local_missing":
                 tx_lines.append(f"create refs/heads/{b['branch']} {b['remote_oid']}")
                 to_align.append(str(b["branch"]))
+            elif b["status"] == "already_aligned":
+                tx_lines.append(f"verify refs/heads/{b['branch']} {b['local_oid']}")
         tx_lines.extend(["prepare", "commit"])
         rc_tx, _, tx_err = _git_capture(target_root, "update-ref", "--stdin", input_text="\n".join(tx_lines) + "\n")
         if rc_tx != 0:
@@ -9804,9 +10486,8 @@ def main() -> None:
     try:
         if args.subcmd == "post-merge-sync-check":
             target_root, _ = resolve_target_root(args.target)
-            stack_data = json.loads(pathlib.Path(args.stack_json).read_text("utf-8")) if args.stack_json else None
             if args.snapshot_baseline:
-                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, stack_data=stack_data)
+                snap = snapshot_stack_pre_merge_oids(target_root, remote=args.remote, trunk=args.trunk, stack_json_path=args.stack_json)
                 txt = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
                 if args.snapshot_baseline == "-":
                     sys.stdout.write(txt)
@@ -9816,24 +10497,39 @@ def main() -> None:
             else:
                 pre_oids: Dict[str, str] = {}
                 if args.pre_merge_baseline:
-                    raw_b = json.loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
+                    raw_b = _strict_json_loads(pathlib.Path(args.pre_merge_baseline).read_text("utf-8"))
                     if not isinstance(raw_b, dict):
                         raise ValueError("--pre-merge-baseline must be a JSON object mapping branch -> sha")
-                    pre_oids.update({str(k): str(v) for k, v in raw_b.items()})
+                    for rk, rv in raw_b.items():
+                        if not isinstance(rk, str) or rk != rk.strip() or not _is_valid_branch_name(target_root, rk):
+                            raise ValueError(f"Invalid --pre-merge-baseline branch name: {rk!r}")
+                        if not isinstance(rv, str) or not _HEX40_OID_RE.match(rv):
+                            raise ValueError(f"Invalid --pre-merge-baseline SHA for {rk!r}: {rv!r}")
+                        pre_oids[rk] = rv
                 for item in args.pre_merge_oids:
-                    for part in str(item).split(","):
-                        part = part.strip()
-                        if not part:
-                            continue
+                    raw_parts = str(item).split(",")
+                    if not raw_parts or any(not p.strip() for p in raw_parts):
+                        raise ValueError(f"Invalid empty --pre-merge-oids entry: {item!r}")
+                    for raw_part in raw_parts:
+                        part = raw_part.strip()
                         if "=" not in part:
                             raise ValueError(f"Invalid --pre-merge-oids entry (expected branch=sha): {part!r}")
                         bn, sha = part.split("=", 1)
-                        pre_oids[bn.strip()] = sha.strip()
+                        bn_s, sha_s = bn.strip(), sha.strip()
+                        if not bn_s or not _is_valid_branch_name(target_root, bn_s):
+                            raise ValueError(f"Invalid --pre-merge-oids branch name: {bn_s!r}")
+                        if not _HEX40_OID_RE.match(sha_s):
+                            raise ValueError(f"Invalid --pre-merge-oids SHA (expected 40-char lowercase hex): {bn_s}={sha_s!r}")
+                        if bn_s in pre_oids:
+                            raise ValueError(f"Duplicate/conflicting pre-merge OID for branch {bn_s!r}")
+                        pre_oids[bn_s] = sha_s
+                if pre_oids:
+                    pre_oids = _validate_pre_merge_oids_map(target_root, pre_oids)
                 res = evaluate_post_merge_stack_sync(
                     target_root,
                     remote=args.remote,
                     trunk=args.trunk,
-                    stack_data=stack_data,
+                    stack_json_path=args.stack_json,
                     pre_merge_oids=pre_oids or None,
                     fetch_remote=not args.no_fetch,
                     align_local=args.align_local,

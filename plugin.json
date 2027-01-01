@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "yh-project-workflow",
   "displayName": "YH Project Workflow",
-  "version": "3.4.1",
+  "version": "3.4.2",
   "description": "Multi-agent parallel development, configurable self/cross 3-tier effort review & 6D contract spine deep-audit (/ship-stack), 4D verified release governance (/ship-release), and bare-machine zero-drift bootstrap/hot-upgrade (/yh-workflow-bootstrap).",
   "logo": "assets/icon.png",
   "suggestedPrompts": [

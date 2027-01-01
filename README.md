@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | `MULTI_AGENT_BOOTSTRAP_PLAYBOOK.md` | `v3.4` | Pure-CLI（`Worktrunk` + `Antigravity (agy)` / `Claude Code` / `Codex` / `OpenCode` / `Cursor`） | 裸机自动补装依赖（零登录介入）、默认 `self` 无状态独立自审开箱闭环（可选 `cross` 双重异构评审）、三档 `effort` 路由、四维实机一图一测发版 |
 | `ORCA_FLEET_GOVERNANCE_PLAYBOOK.md` | `v2.4` | Orca Fleet（`orca.yaml` 多 Agent 桌面看板与远程 SSH Workspace） | 与 Pure-CLI `v3.4` 评审/门禁/发版内核 100% 同构，原生联动 Orca 看板状态与 Annotate AI Diff |
-| `skills/` + `scripts/yh-wf.py` | `v3.4.1` | 跨客户端插件与技能（`/yh-workflow-bootstrap`、`/ship-stack`、`/ship-release`） | 零 Token 转录漂移的只读探测、裸机安装脚本渲染、`configure-reviewer` 四层实时继承配置管理、分级 CI Expand-Contract、分客户端 Skill 去重（`--skills-mode plugin`）与无损热升级 |
+| `skills/` + `scripts/yh-wf.py` | `v3.4.2` | 跨客户端插件与技能（`/yh-workflow-bootstrap`、`/ship-stack`、`/ship-release`） | 零 Token 转录漂移的只读探测、裸机安装脚本渲染、`configure-reviewer` 四层实时继承配置管理、分级 CI Expand-Contract、存量 CI 深度体检（Option A）、合后栈同步防重推守卫、分客户端 Skill 去重（`--skills-mode plugin`）与无损热升级 |
 
 ## 一、 一键安装（支持主流 Agent 客户端）
 
@@ -94,7 +94,7 @@ python3 yh-project-workflow/scripts/yh-wf.py install-skills
        --target /path/to/your-repo --flavor auto --contract-gate5
      ```
 
-## 二、 核心设计亮点（`v3.4.1`）
+## 二、 核心设计亮点（`v3.4.2`）
 
 ### 1. 裸机自动补齐依赖 + 严格「只管安装、绝不介入登录」边界
 
