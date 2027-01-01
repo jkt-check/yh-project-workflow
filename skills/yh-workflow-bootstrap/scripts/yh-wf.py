@@ -6225,23 +6225,26 @@ def audit_legacy_ci_workflows(target_root: pathlib.Path, *, force_backend: Optio
             pr_types = [str(pr_t).lower()] if isinstance(pr_t, str) else ([str(t).lower() for t in pr_t] if isinstance(pr_t, list) else [])
             trig_meta = bool(trig_pr and any(t in ("edited", "labeled", "unlabeled") for t in pr_types))
             jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-            top_conc = doc.get("concurrency") if isinstance(doc.get("concurrency"), dict) else None
+            has_top_conc = "concurrency" in doc and doc.get("concurrency") is not None
+            top_eval = _eval_cancel_in_progress_expr(doc.get("concurrency")) if has_top_conc else None
             job_vals = list(jobs.values())
             if job_vals:
                 j_evals = []
+                if top_eval is not None:
+                    j_evals.append(top_eval)
                 for jv in job_vals:
                     if not isinstance(jv, dict):
                         j_evals.append((False, False))
-                    elif "concurrency" in jv:
-                        j_evals.append(_eval_cancel_in_progress_expr(jv["concurrency"]) if isinstance(jv.get("concurrency"), dict) else (False, False))
-                    elif top_conc is not None:
-                        j_evals.append(_eval_cancel_in_progress_expr(top_conc))
+                    elif "concurrency" in jv and jv.get("concurrency") is not None:
+                        j_evals.append(_eval_cancel_in_progress_expr(jv.get("concurrency")))
+                    elif top_eval is not None:
+                        j_evals.append(top_eval)
                     else:
                         j_evals.append((False, False))
                 has_cancel = all(x[0] for x in j_evals)
                 cancels_main_raw = False if any(x[1] is False for x in j_evals) else (True if all(x[1] is True for x in j_evals) else None)
-            elif top_conc is not None:
-                has_cancel, cancels_main_raw = _eval_cancel_in_progress_expr(top_conc)
+            elif top_eval is not None:
+                has_cancel, cancels_main_raw = top_eval
             else:
                 has_cancel, cancels_main_raw = False, False
             cancels_main_push: Optional[bool] = cancels_main_raw if trig_push_trunk else None
@@ -6332,13 +6335,24 @@ def _strict_json_loads(raw_txt: str) -> object:
         raise ValueError(f"malformed_stack_json:invalid_json:{exc}") from exc
 
 
+def _detect_stack_trunk(target_root: pathlib.Path, remote: str = "origin") -> str:
+    rc, sym, _ = _git_capture(target_root, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    if rc == 0 and sym.startswith(f"{remote}/"):
+        return sym[len(remote) + 1:]
+    for cand in ("main", "master"):
+        if _read_exact_ref_oid(target_root, f"refs/remotes/{remote}/{cand}")[0] == "ok":
+            return cand
+    return "main"
+
+
 def _load_stack_open_entries(
     target_root: pathlib.Path,
     stack_data: object = _STACK_DATA_UNSET,
     *,
     stack_json_path: str = "",
     effective_trunk: str = "",
-) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
+    remote: str = "origin",
+) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]], str]:
     if stack_json_path:
         raw_txt = pathlib.Path(stack_json_path).read_text("utf-8")
         stack_data = _strict_json_loads(raw_txt)
@@ -6355,7 +6369,7 @@ def _load_stack_open_entries(
         if not isinstance(raw_trunk, str) or raw_trunk != raw_trunk.strip() or not _is_valid_branch_name(target_root, raw_trunk):
             raise ValueError(f"malformed_stack_json:invalid_trunk:{raw_trunk!r}")
         json_trunk = raw_trunk
-    resolved_trunk = (effective_trunk or json_trunk or detect_trunk_branch(target_root, True)).strip()
+    resolved_trunk = (effective_trunk or json_trunk or _detect_stack_trunk(target_root, remote)).strip()
     if not _is_valid_branch_name(target_root, resolved_trunk):
         raise ValueError(f"malformed_stack_json:invalid_trunk:{resolved_trunk!r}")
     raw_branches = stack_data.get("branches")
@@ -6409,7 +6423,7 @@ def _load_stack_open_entries(
             closed_unmerged_entries.append(br)
             continue
         open_entries.append(br)
-    return stack_data, open_entries, closed_unmerged_entries
+    return stack_data, open_entries, closed_unmerged_entries, resolved_trunk
 
 
 def _validate_pre_merge_oids_map(target_root: pathlib.Path, pre_oids: Dict[str, str]) -> Dict[str, str]:
@@ -6435,8 +6449,8 @@ def snapshot_stack_pre_merge_oids(
         raise ValueError(f"Invalid git remote name: {remote!r}")
     if trunk and (trunk != trunk.strip() or not _is_valid_branch_name(target_root, trunk)):
         raise ValueError(f"Invalid trunk branch name: {trunk!r}")
-    _, open_entries, closed_unmerged_entries = _load_stack_open_entries(
-        target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk
+    _, open_entries, closed_unmerged_entries, _ = _load_stack_open_entries(
+        target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk, remote=remote
     )
     if closed_unmerged_entries:
         raise ValueError(f"closed_unmerged_pr:{','.join(str(br['name']) for br in closed_unmerged_entries)}")
@@ -6480,14 +6494,11 @@ def evaluate_post_merge_stack_sync(
         if rc_f != 0:
             return {"action": "abort_fetch_failed", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": f_err or "git_fetch_failed"}
     try:
-        stack_data_d, open_entries, closed_unmerged_entries = _load_stack_open_entries(
-            target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk
+        stack_data_d, open_entries, closed_unmerged_entries, trunk_name = _load_stack_open_entries(
+            target_root, stack_data, stack_json_path=stack_json_path, effective_trunk=trunk, remote=remote
         )
     except (ValueError, json.JSONDecodeError) as exc:
         return {"action": "abort_invalid_stack", "safe_to_skip_sync": False, "aligned_branches": [], "branches": [], "reason": str(exc)}
-    trunk_name = (trunk or str(stack_data_d.get("trunk") or "") or detect_trunk_branch(target_root, True)).strip()
-    if not _is_valid_branch_name(target_root, trunk_name):
-        raise ValueError(f"Invalid trunk branch name: {trunk_name!r}")
     if closed_unmerged_entries:
         return {
             "action": "abort_closed_unmerged",

@@ -749,6 +749,14 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
                 encoding="utf-8",
             )
+            (wfd / "ci-conc-top-false-all-jobs-true.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: wf-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n  j1:\n    concurrency:\n      group: j1-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo 1\n  j2:\n    concurrency:\n      group: j2-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 2\n",
+                encoding="utf-8",
+            )
+            (wfd / "ci-conc-top-true-all-jobs-true.yml").write_text(
+                "on:\n  push:\n    branches: [main]\nconcurrency:\n  group: wf-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  j1:\n    concurrency:\n      group: j1-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: self-hosted\n    steps:\n      - run: echo 1\n  j2:\n    concurrency:\n      group: j2-${{ github.ref }}\n      cancel-in-progress: true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo 2\n",
+                encoding="utf-8",
+            )
             (wfd / "ci-tiered-static-heavy-output.yml").write_text(
                 real_verify_txt.replace("tier: ${{ steps.resolve.outputs.tier }}", "tier: heavy", 1),
                 encoding="utf-8",
@@ -984,6 +992,15 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIs(stab_e["cancels_main_push"], True, f"[{bk}] stable event_name/pr.number||ref group must pass cancels_main_push!")
                 self.assertEqual(stab_e["findings"], [])
 
+                # [R6-B1] Workflow-level cancel-in-progress:false still blocks even when ALL jobs set cancel-in-progress:true; both true passes!
+                tf_jt = by_f[".github/workflows/ci-conc-top-false-all-jobs-true.yml"]
+                self.assertIs(tf_jt["cancels_main_push"], False, f"[{bk}] top-level cancel-in-progress:false must override all-jobs true!")
+                self.assertIn("main_cancel_disabled", tf_jt["findings"])
+                self.assertIn("self_hosted_contention_risk", tf_jt["findings"])
+                tt_jt = by_f[".github/workflows/ci-conc-top-true-all-jobs-true.yml"]
+                self.assertIs(tt_jt["cancels_main_push"], True, f"[{bk}] top-level true + all-jobs true must pass cancels_main_push!")
+                self.assertEqual(tt_jt["findings"], [])
+
                 # [Q3 & R3-Q1] Tier output wiring & canonical resolver hash mutations MUST fail closed; valid wiring MUST pass!
                 for mut_name in (
                     ".github/workflows/ci-tiered-static-heavy-output.yml",
@@ -1016,7 +1033,7 @@ class TestLegacyCiAuditGolden(unittest.TestCase):
                 self.assertIn("missing_bottom_stack_guard", stat_ov["findings"])
 
                 self.assertEqual(res["unfiltered_pr_ci_count"], 8)
-                self.assertEqual(res["actionable_workflows_count"], 37)
+                self.assertEqual(res["actionable_workflows_count"], 38)
 
                 # Verify real repo verify.yml detection under BOTH PyYAML and Ruby!
                 real_res = YH.audit_legacy_ci_workflows(REPO_ROOT, force_backend=bk)
@@ -3323,6 +3340,49 @@ class TestPostMergeStackSyncGuard(unittest.TestCase):
                         cwd=str(REPO_ROOT), text=True, capture_output=True,
                     )
                     self.assertEqual(r_ts.returncode, 1, f"[R6-Q3 snap {lbl}/{tname}] expected rc=1")
+
+            # [R6-B2] Multi-remote trunk detection (origin/HEAD -> main, upstream/HEAD -> master): --remote upstream must resolve master across Python, bundled, & Bash!
+            up_bare = td_p / "upstream.git"
+            self._git(td_p, "init", "--bare", str(up_bare))
+            self._git(local, "remote", "add", "upstream", str(up_bare))
+            self._git(local, "push", "upstream", "refs/remotes/origin/main:refs/heads/master")
+            self._git(up_bare, "symbolic-ref", "HEAD", "refs/heads/master")
+            self._git(local, "fetch", "upstream")
+            self._git(local, "remote", "set-head", "upstream", "master")
+            self._git(local, "remote", "set-head", "origin", "main")
+            up_self_file = td_p / "upstream_master_self.json"
+            up_self_file.write_text(json.dumps({
+                "branches": [{"name": "master", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}],
+            }), encoding="utf-8")
+            up_ok_file = td_p / "upstream_feat_ok.json"
+            up_ok_file.write_text(json.dumps({
+                "branches": [{"name": "feat/l1", "isMerged": True, "needsRebase": False, "pr": {"state": "MERGED"}}],
+            }), encoding="utf-8")
+            bun_wf = REPO_ROOT / "skills" / "yh-workflow-bootstrap" / "scripts" / "yh-wf.py"
+            for lbl, base_cmd in (
+                ("yh-wf", [sys.executable, str(yh_wf), "post-merge-sync-check"]),
+                ("bundled", [sys.executable, str(bun_wf), "post-merge-sync-check"]),
+                ("lpr", ["/bin/bash", str(lpr_sh), "post-merge-sync-check"]),
+            ):
+                r_ue = subprocess.run(
+                    base_cmd + ["--target", str(local), "--remote", "upstream", "--no-fetch", "--stack-json", str(up_self_file)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_ue = json.loads(r_ue.stdout)
+                self.assertEqual(j_ue["action"], "abort_invalid_stack", f"[R6-B2 self {lbl}] {j_ue}")
+                self.assertFalse(j_ue["safe_to_skip_sync"])
+                r_us = subprocess.run(
+                    base_cmd + ["--target", str(local), "--remote", "upstream", "--stack-json", str(up_self_file), "--snapshot-baseline", str(td_p / f"us_{lbl}.json")],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True,
+                )
+                self.assertEqual(r_us.returncode, 1, f"[R6-B2 snap self {lbl}] expected rc=1")
+                r_uok = subprocess.run(
+                    base_cmd + ["--target", str(local), "--remote", "upstream", "--no-fetch", "--stack-json", str(up_ok_file)],
+                    cwd=str(REPO_ROOT), text=True, capture_output=True, check=True,
+                )
+                j_uok = json.loads(r_uok.stdout)
+                self.assertEqual(j_uok["action"], "stack_complete_prune", f"[R6-B2 valid {lbl}] {j_uok}")
+                self.assertTrue(j_uok["safe_to_skip_sync"])
 
 
 def run_all() -> None:
